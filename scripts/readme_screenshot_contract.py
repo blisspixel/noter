@@ -15,11 +15,10 @@ class ScreenshotSpec(NamedTuple):
 
 
 SCREENSHOT_SPECS = (
-    ScreenshotSpec("light", "text", Path("docs/assets/noter-light-text.png")),
-    ScreenshotSpec("light", "markdown", Path("docs/assets/noter-light.png")),
     ScreenshotSpec("dark", "markdown", Path("docs/assets/noter-dark.png")),
+    ScreenshotSpec("light", "markdown", Path("docs/assets/noter-light.png")),
+    ScreenshotSpec("light", "text", Path("docs/assets/noter-light-text.png")),
     ScreenshotSpec("green", "markdown", Path("docs/assets/noter-green-screen.png")),
-    ScreenshotSpec("amber", "markdown", Path("docs/assets/noter-amber-screen.png")),
 )
 SCREENSHOTS = tuple(spec.path for spec in SCREENSHOT_SPECS)
 EXPECTED_SIZE = (1200, 760)

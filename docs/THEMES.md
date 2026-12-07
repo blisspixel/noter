@@ -1,62 +1,86 @@
 # Theme Contract
 
-**Reviewed:** 2026-07-30
+**Reviewed:** 2026-12-07
 
-**Status:** Five built-in themes and the validated contributor extension path
-are implemented. Loading user-authored theme files at runtime remains planned.
+**Status:** Dark-by-default appearance, paired dark and light slots, one unified
+`ThemePalette` shape and validator, live preview Theme menu, declarative user
+theme files (`<config dir>/noter/themes/<slug>.toml`), and the offline
+`noter theme list` / `noter theme check FILE` commands are implemented.
 
 ## Principles
 
 Themes may change presentation, never document semantics or privacy behavior.
 Every theme uses the same native text shaping, bundled document font, editing
-model, accessibility tree, and local-only data path.
+model, accessibility tree, and local-only data path. Switching themes repaints
+the window without mutating the document or triggering a document re-layout.
 
-Noter currently provides System, Light, Dark, Green Screen, and Amber Screen.
-Under the System theme on Linux, Noter adapts to the desktop session: when an
-Omarchy session palette (`colors.toml`) is present, Noter applies its colors
-within 4.5:1 contrast bounds without executing external programs or network
-access. Selecting any explicit theme replaces that overlay.
+## Default, appearance, and slots
 
-## Adding a built-in theme
+- **Dark is the default.** A clean configuration opens in Dark even on a light
+  desktop. Existing configurations with `theme = "system"` remain System.
+- **Appearance (`System`, `Dark`, `Light`):** `Dark` shows the dark-slot theme,
+  `Light` shows the light-slot theme, and `System` follows the desktop
+  appearance live by swapping between the configured dark slot and light slot.
+- **Built-in themes:** Dark, Light, Green Screen, and Amber Screen. Green
+  Screen and Amber Screen keep their bright phosphor body text (`#AEFFB5` and
+  `#FFD789`) and white strong text (`#FFFFFF`), are selectable for the dark
+  slot, and are never the default.
+- **Follow Omarchy (Linux):** On Linux, either slot can select `Follow Omarchy`
+  to adapt to the session `colors.toml` palette within 4.5:1 contrast bounds
+  without executing external programs or making network requests.
 
-Built-in specialty themes are ordinary palette data in `src/theme.rs`. A new
-theme requires all of the following:
+## Unified palette shape and validator
 
-1. add one stable `AppTheme` value, label, compact label, and storage value;
-2. include it in `AppTheme::ALL` so the existing menu and round-trip tests own
-   the choice;
-3. define one complete opaque palette rather than mutating a previous theme;
-4. pass the shared fail-closed validator and semantic menu tests; and
-5. add native visual evidence on every supported platform before claiming the
-   theme is verified.
+Every built-in theme and every user theme file produces one complete opaque
+`ThemePalette` (`bg`, `surface`, `window`, `raised`, `active`, `outline`,
+`text`, `strong_text`, `muted`, `accent`, `success`, `warning`, `error`,
+`info`, `selection`, `selected_text`) and passes through one shared fail-closed
+validator (`ThemePalette::validate` in `src/theme.rs`). No color literals exist
+in `src/theme.rs` outside the four built-in palette constants.
 
 The shared validator requires:
 
-- primary text against the editor at 7:1 or better;
-- secondary text, links, warnings, and errors against the editor at 4.5:1 or
+- `text` and `strong_text` against `bg` at 7:1 or better;
+- `success` against `surface` and `window` at 7:1 or better;
+- `muted`, `accent`, `info`, `warning`, and `error` against `bg` (plus `warning`
+  and `error` against `surface`, and `error` against `window`) at 4.5:1 or
   better;
-- selected text against selection and active-control backgrounds at 4.5:1 or
-  better;
-- ordinary text against raised controls at 4.5:1 or better;
-- control outlines against the panel at 3:1 or better; and
+- `selected_text` against `selection` and `active`, `text` against `raised`,
+  and `strong_text` against `active` at 4.5:1 or better;
+- `outline` against `surface` at 3:1 or better; and
 - opaque colors for every palette field.
 
-An invalid palette falls back to the standard Dark palette. Validation is a
-runtime boundary as well as a test assertion, so a future external loader
-cannot bypass it accidentally.
+Built-in accents are additionally tested to exclude saturated magenta or neon
+hues. An invalid palette fails closed to the slot's built-in (`Dark` or
+`Light`) with a one-line reason naming the failing role and measured ratio.
 
-## Safe custom-theme boundary
+## Declarative user theme files
 
-The planned custom-theme format is declarative data, not a plugin system. Its
-loader must be versioned, size-bounded, strict about unknown fields, and routed
-through the same palette validator. A theme may select colors. It may not
-contain or reference:
+User themes are plain local TOML files placed in the platform themes folder:
 
-- executable code, scripts, shaders, or dynamic libraries;
-- local or remote images, fonts, sounds, HTML, or CSS;
-- URLs, network requests, document paths, or environment variables;
-- commands, key bindings, editor behavior, or accessibility overrides.
+- Linux / BSD: `$XDG_CONFIG_HOME/noter/themes/<slug>.toml` (or
+  `~/.config/noter/themes/<slug>.toml`)
+- macOS: `~/Library/Application Support/noter/themes/<slug>.toml`
+- Windows: `%APPDATA%\noter\themes\<slug>.toml`
 
-Theme files are not loaded by the current development build. This keeps the
-extension surface honest while the schema, path rules, persistence behavior,
-error UX, and cross-platform evidence are completed under M2.
+Opening the Theme menu rescans this folder so newly added files appear without
+a restart, and offers **Open themes folder**. Each card previews the theme on
+hover or keyboard focus and commits on click or Enter.
+
+Format rules:
+
+- Slug matches `^[a-z0-9_][a-z0-9._+-]*$` (at most 64 ASCII bytes, no `..`).
+- Regular file only (symlinks are refused), maximum size 16 KiB (16,384 bytes).
+- Required fields: `schema = 1`, `name = "..."`, and strict `#rrggbb` values
+  for `bg`, `surface`, `text`, `muted`, `accent`, `success`, `warning`,
+  `error`, `info`, and `selection`.
+- Optional fields: `slot = "dark" | "light"` and strict `#rrggbb` overrides for
+  `window`, `raised`, `active`, `outline`, `strong_text`, and `selected_text`.
+- Unknown keys, duplicate keys, unknown tables, non-`#rrggbb` values, and
+  unsupported schema versions are refused with a one-line error.
+- No scripts, shaders, assets, fonts, URLs, commands, key bindings, or network
+  access are accepted.
+
+From the terminal, `noter theme list` lists built-in and local user themes and
+`noter theme check FILE` prints the validator report without making any network
+request.

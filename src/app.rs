@@ -63,7 +63,11 @@ use crate::keyboard_nav::{
     modal_event_may_complete_action, resolve_navigation_gesture,
 };
 use crate::markdown_ui::{MarkdownEditor, MarkdownProjectionLimit, markdown_projection_limit};
-use crate::theme::{self, AppTheme, THEME_STORAGE_KEY};
+use crate::theme::{
+    self, AppTheme, BuiltInTheme, ThemeAppearance, ThemeChoice, ThemePalette, ThemePreferences,
+    ThemeSlot,
+};
+use crate::user_themes::{self, UserTheme};
 
 #[cfg(test)]
 mod measurement;
@@ -649,6 +653,21 @@ impl RecoveryOffNotice {
     }
 }
 
+#[derive(Default)]
+struct ThemeMenuState {
+    slot: Option<ThemeSlot>,
+    was_open: bool,
+    open_this_frame: bool,
+    preview: Option<(ThemeSlot, ThemeChoice)>,
+    hovered_this_frame: Option<(ThemeSlot, ThemeChoice)>,
+}
+
+impl ThemeMenuState {
+    fn selected_slot(&self, fallback: ThemeSlot) -> ThemeSlot {
+        self.slot.unwrap_or(fallback)
+    }
+}
+
 pub struct NoterApp {
     text: String,
     text_ime_composition: Option<TextImeComposition>,
@@ -662,7 +681,14 @@ pub struct NoterApp {
     deferred_input_events: Vec<egui::Event>,
     deferred_blocking_modal_events: Vec<egui::Event>,
     view: DocumentView,
-    theme: AppTheme,
+    theme_prefs: ThemePreferences,
+    user_themes: Vec<UserTheme>,
+    theme_errors: Vec<String>,
+    theme_notice: Option<String>,
+    theme_menu: ThemeMenuState,
+    applied_crt_font: Option<bool>,
+    omarchy_colors: Option<desktop_session::SessionColors>,
+    themes_dir: Option<PathBuf>,
     text_wrap: TextWrap,
     editor_zoom: EditorZoom,
     pointer_zoom: PointerZoomAccumulator,
@@ -740,7 +766,14 @@ impl NoterApp {
             deferred_input_events: Vec::new(),
             deferred_blocking_modal_events: Vec::new(),
             view: DocumentView::Text,
-            theme: AppTheme::System,
+            theme_prefs: ThemePreferences::default(),
+            user_themes: Vec::new(),
+            theme_errors: Vec::new(),
+            theme_notice: None,
+            theme_menu: ThemeMenuState::default(),
+            applied_crt_font: None,
+            omarchy_colors: None,
+            themes_dir: None,
             text_wrap: TextWrap::default(),
             editor_zoom: EditorZoom::default(),
             pointer_zoom: PointerZoomAccumulator::default(),
@@ -794,22 +827,24 @@ impl NoterApp {
         theme::configure_styles(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        let selected_theme = options
-            .theme
-            .unwrap_or_else(|| AppTheme::from_storage(cc.storage));
-        selected_theme.apply(&cc.egui_ctx);
+        let theme_prefs = options.theme.map_or_else(
+            || ThemePreferences::from_storage(cc.storage),
+            AppTheme::into_preferences,
+        );
 
         let mut app = Self::with_crash_recovery(CrashRecoverySession::open_default());
         app.font_fallback = Some(FontFallback::new(cc.egui_ctx.clone()));
-        app.theme = selected_theme;
+        app.theme_prefs = theme_prefs;
+        app.themes_dir = user_themes::default_themes_dir();
         app.desktop_session.hold_session = options.screenshot_path.is_some();
-        // Session colors are a Linux file. Other platforms keep the theme that
-        // was just applied, including System's built-in light and dark pair.
+        app.refresh_user_themes(&cc.egui_ctx);
         if cfg!(target_os = "linux")
-            && app.theme == AppTheme::System
+            && app.uses_omarchy_session()
             && !app.desktop_session.hold_session
         {
             app.refresh_session_palette(&cc.egui_ctx, true);
+        } else {
+            app.apply_active_themes(&cc.egui_ctx);
         }
         app.text_wrap = TextWrap::from_storage(cc.storage);
         app.editor_zoom = EditorZoom::from_storage(cc.storage);
@@ -2374,6 +2409,8 @@ impl NoterApp {
         edit_command: &mut Option<EditCommand>,
         view_command: &mut Option<ViewCommandRequest>,
     ) {
+        self.theme_menu.open_this_frame = false;
+        self.theme_menu.hovered_this_frame = None;
         egui::Panel::top("menu_bar")
             .exact_size(MENU_BAR_HEIGHT)
             .show(ui, |ui| {
@@ -2423,13 +2460,16 @@ impl NoterApp {
                 );
                 self.show_top_controls(&mut controls_ui, expanded);
             });
+        self.finish_theme_menu_frame(ui.ctx());
     }
 
     fn show_top_controls(&mut self, ui: &mut egui::Ui, expanded: bool) {
         ui.spacing_mut().item_spacing.x = TOP_CONTROL_SPACING;
+        let resolved = ui.ctx().theme();
+        let compact_theme = self.active_theme_compact_label(resolved);
         if !expanded {
             self.show_document_mode_menu_button(ui);
-            let theme_label = format!("Theme: {}", self.theme.compact_label());
+            let theme_label = format!("Theme: {compact_theme}");
             self.show_theme_menu_button(ui, &theme_label);
             return;
         }
@@ -2463,7 +2503,7 @@ impl NoterApp {
                 .text_style(egui::TextStyle::Button)
                 .weak(),
         );
-        self.show_theme_menu_button(ui, self.theme.compact_label());
+        self.show_theme_menu_button(ui, &compact_theme);
     }
 
     fn show_document_mode_menu_button(&mut self, ui: &mut egui::Ui) {
@@ -2478,18 +2518,15 @@ impl NoterApp {
     }
 
     fn show_theme_menu_button(&mut self, ui: &mut egui::Ui, label: &str) {
+        let full_label = self.active_theme_label(ui.ctx().theme());
         let response = ui
             .menu_button(label, |ui| {
-                ui.set_min_width(120.0);
+                ui.set_min_width(220.0);
                 self.show_theme_choices(ui);
             })
             .response;
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::ComboBox,
-                true,
-                format!("Theme: {}", self.theme.label()),
-            )
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Theme: {full_label}"))
         });
         response.on_hover_text("Choose the application theme");
     }
@@ -2817,15 +2854,446 @@ impl NoterApp {
         }
     }
 
+    fn active_theme_label(&self, resolved: egui::Theme) -> String {
+        if self.theme_prefs.appearance == ThemeAppearance::System
+            && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+            && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        {
+            return "System".to_owned();
+        }
+        match self.theme_prefs.active_choice(resolved) {
+            ThemeChoice::BuiltIn(built_in) => built_in.label().to_owned(),
+            ThemeChoice::Omarchy => "Follow Omarchy".to_owned(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slug.clone(), |theme| theme.name.clone()),
+        }
+    }
+
+    fn active_theme_compact_label(&self, resolved: egui::Theme) -> String {
+        if self.theme_prefs.appearance == ThemeAppearance::System
+            && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+            && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        {
+            return "System".to_owned();
+        }
+        match self.theme_prefs.active_choice(resolved) {
+            ThemeChoice::BuiltIn(built_in) => built_in.compact_label().to_owned(),
+            ThemeChoice::Omarchy => "Omarchy".to_owned(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slug.clone(), |theme| theme.name.clone()),
+        }
+    }
+
+    fn find_user_theme(&self, slug: &str) -> Option<&UserTheme> {
+        self.user_themes.iter().find(|theme| theme.slug == slug)
+    }
+
+    fn uses_omarchy_session(&self) -> bool {
+        self.theme_prefs.uses_omarchy()
+            || (self.theme_prefs.appearance == ThemeAppearance::System
+                && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+                && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light))
+    }
+
+    const fn active_choice_for_render(&self, resolved: egui::Theme) -> &ThemeChoice {
+        if let Some((_, choice)) = &self.theme_menu.preview {
+            return choice;
+        }
+        self.theme_prefs.active_choice(resolved)
+    }
+
+    fn active_palette(&self, resolved: egui::Theme) -> ThemePalette {
+        let slot = self
+            .theme_menu
+            .preview
+            .as_ref()
+            .map_or_else(|| self.theme_prefs.active_slot(resolved), |(slot, _)| *slot);
+        let choice = self.active_choice_for_render(resolved);
+        self.palette_for_choice(slot, choice)
+    }
+
+    fn palette_for_choice(&self, slot: ThemeSlot, choice: &ThemeChoice) -> ThemePalette {
+        match choice {
+            ThemeChoice::BuiltIn(built_in) => built_in.palette(),
+            ThemeChoice::Omarchy => slot.fallback_built_in().palette(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slot.fallback_built_in().palette(), |theme| theme.palette),
+        }
+    }
+
+    fn refresh_user_themes(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.themes_dir.clone() else {
+            return;
+        };
+        let scan = user_themes::scan_user_themes(&dir);
+        self.user_themes = scan.themes;
+        self.theme_errors = scan.errors;
+        self.apply_active_themes(ctx);
+    }
+
     fn show_theme_choices(&mut self, ui: &mut egui::Ui) {
-        for theme in AppTheme::ALL {
-            if ui
-                .selectable_label(self.theme == theme, theme.label())
-                .clicked()
-            {
-                self.select_theme(theme, ui.ctx());
+        self.theme_menu.open_this_frame = true;
+        if !self.theme_menu.was_open {
+            self.refresh_user_themes(ui.ctx());
+            self.theme_menu.slot = Some(self.theme_prefs.active_slot(ui.ctx().theme()));
+        }
+
+        ui.horizontal(|ui| {
+            for appearance in ThemeAppearance::ALL {
+                if ui
+                    .selectable_label(
+                        self.theme_prefs.appearance == appearance,
+                        appearance.label(),
+                    )
+                    .clicked()
+                {
+                    self.select_appearance(appearance, ui.ctx());
+                    ui.close();
+                }
+            }
+        });
+
+        let target_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+            let current_slot = self.theme_menu.selected_slot(ThemeSlot::Dark);
+            ui.horizontal(|ui| {
+                ui.weak("Slot");
+                for slot in [ThemeSlot::Dark, ThemeSlot::Light] {
+                    let label = format!("{} slot", slot.label());
+                    if ui.selectable_label(current_slot == slot, label).clicked() {
+                        self.theme_menu.slot = Some(slot);
+                    }
+                }
+            });
+            self.theme_menu.selected_slot(ThemeSlot::Dark)
+        } else {
+            self.theme_prefs.active_slot(ui.ctx().theme())
+        };
+
+        ui.separator();
+
+        for built_in in BuiltInTheme::ALL {
+            let choice = ThemeChoice::BuiltIn(built_in);
+            let is_selected = self.is_choice_selected(target_slot, &choice);
+            let card_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+                target_slot
+            } else {
+                built_in.default_slot()
+            };
+            if self.show_theme_preview_card(
+                ui,
+                built_in.label(),
+                built_in.palette(),
+                is_selected,
+                card_slot,
+                choice.clone(),
+            ) {
+                self.commit_theme_choice(card_slot, choice, ui.ctx());
                 ui.close();
             }
+        }
+
+        if cfg!(target_os = "linux") {
+            let choice = ThemeChoice::Omarchy;
+            let is_selected = self.theme_prefs.slot(target_slot) == &choice;
+            if self.show_theme_preview_card(
+                ui,
+                "Follow Omarchy",
+                target_slot.fallback_built_in().palette(),
+                is_selected,
+                target_slot,
+                choice.clone(),
+            ) {
+                self.commit_theme_choice(target_slot, choice, ui.ctx());
+                ui.close();
+            }
+        }
+
+        self.show_theme_user_cards_and_footer(ui, target_slot);
+    }
+
+    fn show_theme_user_cards_and_footer(&mut self, ui: &mut egui::Ui, target_slot: ThemeSlot) {
+        let user_entries: Vec<(String, String, ThemeSlot, ThemePalette)> = self
+            .user_themes
+            .iter()
+            .map(|theme| {
+                (
+                    theme.slug.clone(),
+                    theme.name.clone(),
+                    theme.slot,
+                    theme.palette,
+                )
+            })
+            .collect();
+        if !user_entries.is_empty() {
+            ui.separator();
+            for (slug, name, preferred_slot, palette) in user_entries {
+                let choice = ThemeChoice::User(slug);
+                let is_selected = self.is_choice_selected(target_slot, &choice);
+                let card_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+                    target_slot
+                } else {
+                    preferred_slot
+                };
+                if self.show_theme_preview_card(
+                    ui,
+                    &name,
+                    palette,
+                    is_selected,
+                    card_slot,
+                    choice.clone(),
+                ) {
+                    self.commit_theme_choice(card_slot, choice, ui.ctx());
+                    ui.close();
+                }
+            }
+        }
+
+        if let Some(first_error) = self.theme_errors.first() {
+            ui.separator();
+            let suffix = if self.theme_errors.len() > 1 {
+                format!(" (+{} more)", self.theme_errors.len() - 1)
+            } else {
+                String::new()
+            };
+            ui.label(
+                egui::RichText::new(format!("Skipped: {first_error}{suffix}"))
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+
+        ui.separator();
+        if ui.button("Open themes folder").clicked() {
+            if let Some(dir) = &self.themes_dir {
+                if let Err(error) = user_themes::open_themes_folder(dir) {
+                    self.theme_notice = Some(error);
+                }
+            } else {
+                self.theme_notice = Some("Could not locate the user themes folder.".to_owned());
+            }
+            ui.close();
+        }
+    }
+
+    fn is_choice_selected(&self, target_slot: ThemeSlot, choice: &ThemeChoice) -> bool {
+        if self.theme_prefs.appearance == ThemeAppearance::System {
+            self.theme_prefs.slot(target_slot) == choice
+        } else {
+            self.theme_prefs.slot(target_slot) == choice
+                && match choice {
+                    ThemeChoice::BuiltIn(built_in) => built_in.default_slot() == target_slot,
+                    ThemeChoice::Omarchy | ThemeChoice::User(_) => true,
+                }
+        }
+    }
+
+    fn show_theme_preview_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        palette: ThemePalette,
+        selected: bool,
+        preview_slot: ThemeSlot,
+        choice: ThemeChoice,
+    ) -> bool {
+        let mut clicked = false;
+        let row = ui
+            .horizontal(|ui| {
+                let swatch_size = egui::vec2(54.0, 20.0);
+                let (rect, swatch_response) =
+                    ui.allocate_exact_size(swatch_size, egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 3.0, palette.surface);
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    egui::Stroke::new(1.0, palette.outline),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Aa",
+                    egui::FontId::proportional(11.0),
+                    palette.text,
+                );
+                for (index, dot_color) in [
+                    palette.accent,
+                    palette.success,
+                    palette.warning,
+                    palette.error,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let cx = (index as f32).mul_add(7.0, rect.left() + 27.0);
+                    painter.circle_filled(egui::pos2(cx, rect.center().y), 2.5, dot_color);
+                }
+
+                let button = ui.selectable_label(selected, label);
+                if swatch_response.clicked() || button.clicked() {
+                    clicked = true;
+                }
+                if swatch_response.hovered() || button.hovered() || button.has_focus() {
+                    self.theme_menu.hovered_this_frame = Some((preview_slot, choice));
+                }
+            })
+            .response;
+        let _ = row;
+        clicked
+    }
+
+    fn select_appearance(&mut self, appearance: ThemeAppearance, context: &egui::Context) {
+        self.theme_prefs.appearance = appearance;
+        self.theme_menu.preview = None;
+        self.theme_menu.hovered_this_frame = None;
+        self.theme_menu.open_this_frame = false;
+        if cfg!(target_os = "linux")
+            && self.uses_omarchy_session()
+            && !self.desktop_session.hold_session
+        {
+            self.desktop_session.palette_stamp = None;
+            self.refresh_session_palette(context, true);
+            return;
+        }
+        self.desktop_session.palette_applied = false;
+        self.apply_active_themes(context);
+    }
+
+    fn commit_theme_choice(
+        &mut self,
+        slot: ThemeSlot,
+        choice: ThemeChoice,
+        context: &egui::Context,
+    ) {
+        if self.theme_prefs.appearance != ThemeAppearance::System {
+            self.theme_prefs.appearance = match slot {
+                ThemeSlot::Dark => ThemeAppearance::Dark,
+                ThemeSlot::Light => ThemeAppearance::Light,
+            };
+        }
+        *self.theme_prefs.slot_mut(slot) = choice;
+        self.theme_menu.preview = None;
+        self.theme_menu.hovered_this_frame = None;
+        self.theme_menu.open_this_frame = false;
+        if cfg!(target_os = "linux")
+            && self.uses_omarchy_session()
+            && !self.desktop_session.hold_session
+        {
+            self.desktop_session.palette_stamp = None;
+            self.refresh_session_palette(context, true);
+            return;
+        }
+        self.desktop_session.palette_applied = false;
+        self.apply_active_themes(context);
+    }
+
+    fn finish_theme_menu_frame(&mut self, ctx: &egui::Context) {
+        self.theme_menu.was_open = self.theme_menu.open_this_frame;
+        if !self.theme_menu.open_this_frame {
+            if self.theme_menu.preview.take().is_some() {
+                self.apply_active_themes(ctx);
+            }
+        } else if self.theme_menu.preview != self.theme_menu.hovered_this_frame {
+            self.theme_menu.preview = self.theme_menu.hovered_this_frame.clone();
+            self.apply_active_themes(ctx);
+        }
+        self.sync_active_ui_font(ctx);
+    }
+
+    fn apply_active_themes(&mut self, context: &egui::Context) {
+        let mut missing_notice = None;
+        for slot in [ThemeSlot::Dark, ThemeSlot::Light] {
+            let choice = match &self.theme_menu.preview {
+                Some((preview_slot, preview_choice)) if *preview_slot == slot => {
+                    preview_choice.clone()
+                }
+                _ => self.theme_prefs.slot(slot).clone(),
+            };
+            self.apply_choice_to_slot(context, slot, &choice, &mut missing_notice);
+        }
+        if self.theme_menu.preview.is_none() {
+            if let Some(notice) = missing_notice {
+                self.theme_notice = Some(notice);
+            }
+            let preference = match self.theme_prefs.appearance {
+                ThemeAppearance::System => egui::ThemePreference::System,
+                ThemeAppearance::Dark => egui::ThemePreference::Dark,
+                ThemeAppearance::Light => egui::ThemePreference::Light,
+            };
+            context.set_theme(preference);
+        } else if let Some((preview_slot, _)) = &self.theme_menu.preview {
+            context.set_theme(match preview_slot {
+                ThemeSlot::Dark => egui::ThemePreference::Dark,
+                ThemeSlot::Light => egui::ThemePreference::Light,
+            });
+        }
+        self.sync_active_ui_font(context);
+    }
+
+    fn apply_choice_to_slot(
+        &self,
+        context: &egui::Context,
+        slot: ThemeSlot,
+        choice: &ThemeChoice,
+        missing_notice: &mut Option<String>,
+    ) {
+        match choice {
+            ThemeChoice::BuiltIn(built_in) => {
+                theme::apply_built_in_to_slot(context, slot, *built_in);
+            }
+            ThemeChoice::Omarchy => {
+                if let Some(colors) = &self.omarchy_colors {
+                    theme::apply_session_palette_to_slot(context, slot, colors);
+                } else {
+                    theme::apply_built_in_to_slot(context, slot, slot.fallback_built_in());
+                }
+            }
+            ThemeChoice::User(slug) => {
+                if let Some(user_theme) = self.find_user_theme(slug) {
+                    theme::apply_palette_to_slot(context, slot, user_theme.palette, false);
+                } else {
+                    theme::apply_built_in_to_slot(context, slot, slot.fallback_built_in());
+                    if missing_notice.is_none() {
+                        *missing_notice = Some(format!(
+                            "Theme `{slug}` is unavailable; using {} default.",
+                            slot.fallback_built_in().label()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_active_ui_font(&mut self, ctx: &egui::Context) {
+        let crt = self.active_choice_for_render(ctx.theme()).uses_crt_chrome();
+        if self.applied_crt_font != Some(crt) {
+            theme::apply_ui_font_family(ctx, crt);
+            self.applied_crt_font = Some(crt);
+        }
+    }
+
+    fn show_theme_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.theme_notice.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Frame::NONE
+            .fill(ui.visuals().faint_bg_color)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(notice);
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if dismiss {
+            self.theme_notice = None;
         }
     }
 
@@ -2867,20 +3335,6 @@ impl NoterApp {
         }
     }
 
-    fn select_theme(&mut self, theme: AppTheme, context: &egui::Context) {
-        self.theme = theme;
-        if cfg!(target_os = "linux")
-            && theme == AppTheme::System
-            && !self.desktop_session.hold_session
-        {
-            self.desktop_session.palette_stamp = None;
-            self.refresh_session_palette(context, true);
-            return;
-        }
-        self.desktop_session.palette_applied = false;
-        theme.apply(context);
-    }
-
     fn refresh_linux_desktop_session(&mut self, ctx: &egui::Context) {
         if !cfg!(target_os = "linux") || self.desktop_session.hold_session {
             return;
@@ -2910,7 +3364,7 @@ impl NoterApp {
             return;
         }
         self.desktop_session.last_probe_at = Some(now);
-        if self.theme == AppTheme::System {
+        if self.uses_omarchy_session() {
             self.refresh_session_palette(ctx, false);
         }
         self.start_text_scale_probe(ctx);
@@ -2957,8 +3411,9 @@ impl NoterApp {
 
     fn refresh_session_palette(&mut self, ctx: &egui::Context, force: bool) {
         let Some(path) = desktop_session::default_omarchy_colors_path() else {
+            self.omarchy_colors = None;
             if force || self.desktop_session.palette_applied {
-                AppTheme::System.apply(ctx);
+                self.apply_active_themes(ctx);
             }
             self.desktop_session.palette_applied = false;
             self.desktop_session.palette_stamp = None;
@@ -2970,12 +3425,18 @@ impl NoterApp {
         }
         self.desktop_session.palette_stamp = Some(stamp);
         if let Some(colors) = desktop_session::read_session_palette(&path) {
-            theme::apply_session_palette(ctx, &colors);
+            self.omarchy_colors = Some(colors);
+            if self.theme_prefs.uses_omarchy() {
+                self.apply_active_themes(ctx);
+            } else if let Some(colors) = &self.omarchy_colors {
+                theme::apply_session_palette(ctx, colors);
+            }
             self.desktop_session.palette_applied = true;
             return;
         }
+        self.omarchy_colors = None;
         if force || self.desktop_session.palette_applied {
-            AppTheme::System.apply(ctx);
+            self.apply_active_themes(ctx);
         }
         self.desktop_session.palette_applied = false;
     }
@@ -3373,6 +3834,22 @@ impl NoterApp {
         word_count.label
     }
 
+    fn show_persistence_cell(&mut self, ui: &mut egui::Ui, persistence: PersistenceText) {
+        match persistence {
+            PersistenceText::Steady(label) => {
+                ui.label(label);
+            }
+            PersistenceText::Receipt { text, remaining } => {
+                if let Some(fonts) = &mut self.font_fallback {
+                    fonts.observe(&text);
+                }
+                ui.ctx().request_repaint_after(remaining);
+                let palette = self.active_palette(ui.ctx().theme());
+                ui.colored_label(theme::save_receipt_color_for_palette(&palette), text);
+            }
+        }
+    }
+
     fn show_status(&mut self, ui: &mut egui::Ui) {
         let available_width = ui.available_width();
         let show_extended = available_width >= 680.0;
@@ -3428,21 +3905,7 @@ impl NoterApp {
                             ui.label(words);
                             ui.separator();
                         }
-                        match persistence {
-                            PersistenceText::Steady(label) => {
-                                ui.label(label);
-                            }
-                            PersistenceText::Receipt { text, remaining } => {
-                                if let Some(fonts) = &mut self.font_fallback {
-                                    fonts.observe(&text);
-                                }
-                                ui.ctx().request_repaint_after(remaining);
-                                ui.colored_label(
-                                    theme::save_receipt_color(self.theme, ui.visuals()),
-                                    text,
-                                );
-                            }
-                        }
+                        self.show_persistence_cell(ui, persistence);
                         ui.separator();
                         if let Some(issue_count) = markdown_issue_count {
                             let label = if issue_count == 0 {
@@ -4276,6 +4739,7 @@ impl NoterApp {
         self.show_pending_legacy_recovery_cleanup(ui);
         self.show_pending_legacy_recovery_review(ui);
         self.show_recovery_notice(ui);
+        self.show_theme_notice(ui);
         self.show_save_recovery_notice(ui);
         let recovery_offer_open = self.crash_recovery.active_offer().is_some();
         let commands_enabled = !blocking_modal_at_start;
@@ -5024,16 +5488,20 @@ const fn dialog_remains_open(window_open: bool, close_clicked: bool) -> bool {
 impl eframe::App for NoterApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.refresh_linux_desktop_session(ui.ctx());
-        if !self.idle_screen.show(ui.ctx(), self.theme.idle_effect()) {
+        let idle_effect = self
+            .active_choice_for_render(ui.ctx().theme())
+            .idle_effect();
+        if !self.idle_screen.show(ui.ctx(), idle_effect) {
             self.render_frame_with_parent(ui, Some(frame));
         }
-        theme::paint_crt_overlay(ui.ctx(), self.theme);
+        let active_choice = self.active_choice_for_render(ui.ctx().theme()).clone();
+        theme::paint_crt_overlay_for_choice(ui.ctx(), &active_choice);
         #[cfg(feature = "screenshot-qa")]
         self.advance_screenshot_capture(ui.ctx());
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(THEME_STORAGE_KEY, self.theme.storage_value().to_owned());
+        self.theme_prefs.save(storage);
         storage.set_string(
             WORD_WRAP_STORAGE_KEY,
             self.text_wrap.storage_value().to_owned(),
@@ -6425,7 +6893,7 @@ mod tests {
         theme::configure_styles(&context);
 
         for theme in [AppTheme::Light, AppTheme::GreenScreen] {
-            app.theme = theme;
+            app.theme_prefs = theme.into_preferences();
             theme.apply(&context);
             let output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.show_status(ui);
@@ -10068,7 +10536,7 @@ mod tests {
     fn top_menu_aligns_mode_and_theme_controls_opposite_the_application_menus() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::System,
+            theme_prefs: AppTheme::System.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10131,10 +10599,10 @@ mod tests {
         let file = text_position(&text, "File");
         let more_menu_position = text_position(&text, "More");
         let mode_control_position = text_position(&text, "Mode: Markdown");
-        let theme = text_position(&text, "Theme: System");
+        let theme = text_position(&text, "Theme: Dark");
         let more_menu_bounds = accesskit_bounds(&output, "More");
         let mode_control_bounds = accesskit_bounds(&output, "Mode: Markdown");
-        let theme_bounds = accesskit_bounds(&output, "Theme: System");
+        let theme_bounds = accesskit_bounds(&output, "Theme: Dark");
 
         assert!(file.x < more_menu_position.x);
         assert!(more_menu_position.x < mode_control_position.x);
@@ -10212,7 +10680,7 @@ mod tests {
     fn narrow_top_controls_keep_specialty_theme_labels_inside_the_viewport() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::AmberScreen,
+            theme_prefs: AppTheme::AmberScreen.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10284,7 +10752,7 @@ mod tests {
     fn top_mode_switch_and_theme_menu_execute_from_normal_pointer_clicks() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::Light,
+            theme_prefs: AppTheme::Light.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10328,15 +10796,128 @@ mod tests {
             click_input(1_200.0, 760.0, 0.3, dark_choice),
         );
 
-        assert_eq!(app.theme, AppTheme::Dark);
+        assert_eq!(app.theme_prefs, AppTheme::Dark.into_preferences());
         assert_eq!(context.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn theme_slots_swap_live_user_themes_load_without_restart_and_switching_avoids_document_relayout()
+     {
+        let dir = tempdir().expect("tempdir");
+        let mut app = NoterApp {
+            text: "Hello theme switching".to_owned(),
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("fixture text loads");
+        let initial_revision = app.document.revision();
+        app.themes_dir = Some(dir.path().to_path_buf());
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+        app.apply_active_themes(&context);
+        assert_eq!(
+            context.theme(),
+            egui::Theme::Dark,
+            "clean default must open in Dark"
+        );
+
+        // Assign Green Screen to Dark slot and Light to Light slot under System appearance.
+        app.theme_prefs = ThemePreferences {
+            appearance: ThemeAppearance::System,
+            dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::GreenScreen),
+            light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+        };
+        app.apply_active_themes(&context);
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::GreenScreen.palette().text)
+        );
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Light)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::Light.palette().text)
+        );
+
+        // Drop a valid user theme file after startup and verify it appears in the menu without restart.
+        let user_toml = "\
+schema = 1
+name = \"Ocean Ink\"
+slot = \"dark\"
+bg = \"#0f1722\"
+surface = \"#162130\"
+text = \"#e6eef8\"
+muted = \"#9cb0c8\"
+accent = \"#74b2f0\"
+success = \"#78d49a\"
+warning = \"#e8c066\"
+error = \"#ffb3ab\"
+info = \"#7bc7e4\"
+selection = \"#2b4f7a\"
+";
+        let theme_file = dir.path().join("ocean-ink.toml");
+        fs::write(&theme_file, user_toml).expect("write user theme");
+
+        let closed = show_menu_frame(&mut app, &context, ui_input(1_200.0, 760.0, 0.0));
+        let theme_btn = text_position(&rendered_text(&closed), "Green") + egui::vec2(4.0, 4.0);
+        show_menu_frame(
+            &mut app,
+            &context,
+            click_input(1_200.0, 760.0, 0.1, theme_btn),
+        );
+        let menu = show_menu_frame(&mut app, &context, ui_input(1_200.0, 760.0, 0.15));
+        let menu_labels = rendered_text(&menu);
+        assert!(
+            menu_labels.iter().any(|(label, _)| label == "Ocean Ink"),
+            "user theme must appear without restart: {menu_labels:?}"
+        );
+        assert!(
+            menu_labels
+                .iter()
+                .any(|(label, _)| label == "Open themes folder"),
+            "Theme menu must offer Open themes folder: {menu_labels:?}"
+        );
+
+        // Clicking the user theme commits it to the dark slot without touching document revision.
+        let ocean_pos = text_position(&menu_labels, "Ocean Ink") + egui::vec2(4.0, 4.0);
+        show_menu_frame(
+            &mut app,
+            &context,
+            click_input(1_200.0, 760.0, 0.2, ocean_pos),
+        );
+        assert_eq!(
+            app.theme_prefs.dark_slot,
+            ThemeChoice::User("ocean-ink".to_owned())
+        );
+        assert_eq!(app.document.revision(), initial_revision);
+
+        // Removing the active user theme falls back to the slot's built-in with a notice.
+        fs::remove_file(&theme_file).expect("remove user theme");
+        app.refresh_user_themes(&context);
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::Dark.palette().text)
+        );
+        assert!(
+            app.theme_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("ocean-ink"))
+        );
     }
 
     #[test]
     fn top_menu_accessibility_order_matches_visual_order() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::Light,
+            theme_prefs: AppTheme::Light.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();

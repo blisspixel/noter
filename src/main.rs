@@ -21,6 +21,7 @@ mod markdown_ui;
 mod save_status;
 mod theme;
 mod tui;
+mod user_themes;
 
 #[cfg(test)]
 pub(crate) trait HeadlessRunUiExt {
@@ -52,7 +53,7 @@ use noter::core::file_observation::preflight_regular_file;
 use noter::core::terminal_text::escaped_cli_path;
 use theme::AppTheme;
 
-const HELP: &str = "Noter\n\nUsage:\n  noter [OPTIONS] [--] [FILE]\n  noter update\n\nOptions:\n  --gui            open a desktop window\n  --tui            open the terminal editor\n  --theme NAME     startup theme: system, light, dark, green, amber\n  --view NAME      text (exact source) or markdown\n  -h, --help       show this help\n  -V, --version    show the version\n\nWindow defaults: saved theme or System; view follows the file type.\nThe terminal follows the host colors and ignores --theme.\nIt starts in Text Mode. A non-empty NO_COLOR turns color off.\nFILE must name an existing readable file; Noter never creates it for you.\n`noter update` shows the local update status and makes no network request.\nOption values are case-insensitive.\n\nWithout --gui or --tui, Noter opens a window. On non-macOS Unix, such as\nLinux or BSD, with no DISPLAY, WAYLAND_DISPLAY, or WAYLAND_SOCKET and a\nterminal on standard input and output, it opens the terminal interface\ninstead. `noter update` prints its status whenever that window cannot open.\nA missing display with no terminal, or a named display that cannot be\nreached, prints a short explanation instead of a toolkit error. `--gui`\ndoes not open the terminal interface when no display is available.";
+const HELP: &str = "Noter\n\nUsage:\n  noter [OPTIONS] [--] [FILE]\n  noter theme list\n  noter theme check FILE\n  noter update\n\nOptions:\n  --gui            open a desktop window\n  --tui            open the terminal editor\n  --theme NAME     startup theme: system, light, dark, green, amber\n  --view NAME      text (exact source) or markdown\n  -h, --help       show this help\n  -V, --version    show the version\n\nWindow defaults: saved theme or Dark; view follows the file type.\nThe terminal follows the host colors and ignores --theme.\nIt starts in Text Mode. A non-empty NO_COLOR turns color off.\nFILE must name an existing readable file; Noter never creates it for you.\n`noter theme list` and `noter theme check FILE` inspect local theme files.\n`noter update` shows the local update status and makes no network request.\nOption values are case-insensitive.\n\nWithout --gui or --tui, Noter opens a window. On non-macOS Unix, such as\nLinux or BSD, with no DISPLAY, WAYLAND_DISPLAY, or WAYLAND_SOCKET and a\nterminal on standard input and output, it opens the terminal interface\ninstead. `noter update` prints its status whenever that window cannot open.\nA missing display with no terminal, or a named display that cannot be\nreached, prints a short explanation instead of a toolkit error. `--gui`\ndoes not open the terminal interface when no display is available.";
 const THEME_ERROR_VALUES: &str = "system, light, dark, green, or amber";
 
 fn main() -> eframe::Result {
@@ -79,6 +80,28 @@ fn main() -> eframe::Result {
             );
             return Ok(());
         }
+        LaunchRequest::ThemeList => {
+            write_line(std::io::stdout().lock(), &format_theme_list());
+            return Ok(());
+        }
+        LaunchRequest::ThemeCheck(path) => match user_themes::load_user_theme_file(&path) {
+            Ok(theme) => {
+                write_line(
+                    std::io::stdout().lock(),
+                    &format!(
+                        "ok: {} ({}, {} slot)",
+                        theme.name,
+                        theme.slug,
+                        theme.slot.as_str()
+                    ),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                write_line(std::io::stderr().lock(), &format!("noter: {error}"));
+                std::process::exit(2);
+            }
+        },
     };
 
     if let Some(path) = launch.initial_path.as_deref()
@@ -214,10 +237,82 @@ enum LaunchRequest {
     Run(LaunchOptions),
     Help,
     Version,
+    ThemeList,
+    ThemeCheck(PathBuf),
+}
+
+fn format_theme_list() -> String {
+    let mut lines = Vec::new();
+    lines.push("Built-in themes:".to_owned());
+    for built_in in theme::BuiltInTheme::ALL {
+        lines.push(format!(
+            "  {} ({}, {} slot)",
+            built_in.slug(),
+            built_in.label(),
+            built_in.default_slot().as_str()
+        ));
+    }
+    if let Some(dir) = user_themes::default_themes_dir() {
+        let scan = user_themes::scan_user_themes(&dir);
+        lines.push(format!("User themes ({}):", escaped_cli_path(&dir)));
+        if scan.themes.is_empty() && scan.errors.is_empty() {
+            lines.push("  (none)".to_owned());
+        } else {
+            for user in scan.themes {
+                lines.push(format!(
+                    "  {} ({}, {} slot)",
+                    user.slug,
+                    user.name,
+                    user.slot.as_str()
+                ));
+            }
+            for error in scan.errors {
+                lines.push(format!("  rejected: {error}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn parse_theme_subcommand(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<LaunchRequest, String> {
+    let Some(subcommand) = args.next() else {
+        return Err("`noter theme` requires `list` or `check FILE`".to_owned());
+    };
+    if subcommand == OsStr::new("-h") || subcommand == OsStr::new("--help") {
+        return Ok(LaunchRequest::Help);
+    }
+    if subcommand == OsStr::new("list") {
+        if args.next().is_some() {
+            return Err("`noter theme list` does not accept additional arguments".to_owned());
+        }
+        return Ok(LaunchRequest::ThemeList);
+    }
+    if subcommand == OsStr::new("check") {
+        let Some(path) = args.next() else {
+            return Err("`noter theme check` requires a theme file path".to_owned());
+        };
+        if path == OsStr::new("-h") || path == OsStr::new("--help") {
+            return Ok(LaunchRequest::Help);
+        }
+        if args.next().is_some() {
+            return Err("`noter theme check` accepts only one file path".to_owned());
+        }
+        return Ok(LaunchRequest::ThemeCheck(PathBuf::from(path)));
+    }
+    Err("`noter theme` expects `list` or `check FILE`".to_owned())
 }
 
 fn parse_launch_request(args: impl IntoIterator<Item = OsString>) -> Result<LaunchRequest, String> {
     let mut args = args.into_iter().peekable();
+    if args
+        .peek()
+        .is_some_and(|argument| argument == OsStr::new("theme"))
+    {
+        args.next();
+        return parse_theme_subcommand(&mut args);
+    }
     if args
         .peek()
         .is_some_and(|argument| argument == OsStr::new("update"))

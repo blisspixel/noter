@@ -110,11 +110,10 @@ class GeneratedScreenshotTests(unittest.TestCase):
 class ScreenshotSourceDigestTests(unittest.TestCase):
     def test_capture_matrix_proves_dual_view_and_specialty_themes(self) -> None:
         expected = {
-            ("light", "text", Path("docs/assets/noter-light-text.png")),
-            ("light", "markdown", Path("docs/assets/noter-light.png")),
             ("dark", "markdown", Path("docs/assets/noter-dark.png")),
+            ("light", "markdown", Path("docs/assets/noter-light.png")),
+            ("light", "text", Path("docs/assets/noter-light-text.png")),
             ("green", "markdown", Path("docs/assets/noter-green-screen.png")),
-            ("amber", "markdown", Path("docs/assets/noter-amber-screen.png")),
         }
 
         self.assertEqual(

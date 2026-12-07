@@ -6,6 +6,15 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Overhaul window themes: make Dark the clean-config default while preserving
+  existing `theme = "system"` preferences; add paired Dark and Light slots with
+  Appearance (`System`, `Dark`, `Light`) and Linux `Follow Omarchy`; unify all
+  built-in palettes into one `ThemePalette` shape and fail-closed validator
+  with accent hue checks and zero color literals outside palette values; load
+  declarative `<config dir>/noter/themes/<slug>.toml` user themes (16 KiB cap,
+  `schema = 1`, strict `#rrggbb`, unknown keys refused, live rescan without
+  restart); add hover/focus preview cards and "Open themes folder" in the Theme
+  menu plus `noter theme list` and `noter theme check FILE` (#78, #83).
 - Scope the eight-copy retained `.noter-save-*.tmp` limit per destination file
   by tagging each sibling with a short BLAKE3 hash of the destination filename
   while still counting legacy untagged siblings conservatively, so one note's

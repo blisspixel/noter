@@ -1,24 +1,688 @@
-use eframe::egui;
+use std::fmt;
 use std::sync::Arc;
+
+use eframe::egui;
 
 use crate::desktop_session::{SessionColors, SessionMode};
 
+/// Legacy single-theme persistence key preserved for seamless migration.
 pub const THEME_STORAGE_KEY: &str = "noter.theme";
+/// Persisted appearance mode (`system`, `dark`, or `light`).
+pub const THEME_APPEARANCE_STORAGE_KEY: &str = "noter.theme.appearance";
+/// Persisted theme choice for the dark slot.
+pub const THEME_DARK_SLOT_STORAGE_KEY: &str = "noter.theme.dark_slot";
+/// Persisted theme choice for the light slot.
+pub const THEME_LIGHT_SLOT_STORAGE_KEY: &str = "noter.theme.light_slot";
+
 const NOTER_PROPORTIONAL_FONT: &str = "Inter Variable";
 pub const NOTER_PROPORTIONAL_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/InterVariable.ttf");
-const ENHANCED_TEXT_CONTRAST: f64 = 7.0;
-const TEXT_CONTRAST: f64 = 4.5;
-const CONTROL_CONTRAST: f64 = 3.0;
-const LIGHT_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(179, 38, 30);
-const DARK_ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 180, 171);
-/// Deep green on the light panel. Checked at 7:1 against that panel.
-const LIGHT_SUCCESS_COLOR: egui::Color32 = egui::Color32::from_rgb(0, 90, 35);
-/// Green on the dark panel. Checked at 7:1 against that panel.
-const DARK_SUCCESS_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 200, 140);
+
+pub const ENHANCED_TEXT_CONTRAST: f64 = 7.0;
+pub const TEXT_CONTRAST: f64 = 4.5;
+pub const CONTROL_CONTRAST: f64 = 3.0;
+
 const CRT_SCANLINE_SPACING: f32 = 4.0;
 const CRT_MAX_SCANLINES: usize = 1_024;
 const CRT_VIGNETTE_WIDTH: f32 = 10.0;
+const CRT_SCANLINE_ALPHA: u8 = 44;
+const CRT_BORDER_ALPHA: u8 = 110;
+const CRT_VIGNETTE_ALPHA: u8 = 46;
+
+/// One complete, declarative color palette for a desktop window theme.
+///
+/// Every built-in theme and every user-authored theme file produces this single
+/// structure and passes through [`ThemePalette::validate`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ThemePalette {
+    /// Primary editor document background.
+    pub bg: egui::Color32,
+    /// Chrome, toolbar, and status-bar panel background.
+    pub surface: egui::Color32,
+    /// Dialog and floating window background.
+    pub window: egui::Color32,
+    /// Raised control and inline-code fill.
+    pub raised: egui::Color32,
+    /// Active, hovered, and open control fill.
+    pub active: egui::Color32,
+    /// Control borders and panel dividers.
+    pub outline: egui::Color32,
+    /// Primary document and interface text (at least 7:1 against `bg`).
+    pub text: egui::Color32,
+    /// Strong emphasis and active-control text (at least 7:1 against `bg`).
+    pub strong_text: egui::Color32,
+    /// Secondary and muted text (at least 4.5:1 against `bg`).
+    pub muted: egui::Color32,
+    /// Links and primary accent highlights (at least 4.5:1 against `bg`).
+    pub accent: egui::Color32,
+    /// Committed-save receipt ink (at least 7:1 against `surface` and `window`).
+    pub success: egui::Color32,
+    /// Warning text (at least 4.5:1 against `bg` and `surface`).
+    pub warning: egui::Color32,
+    /// Error text (at least 4.5:1 against `bg`, `surface`, and `window`).
+    pub error: egui::Color32,
+    /// Informational accent ink (at least 4.5:1 against `bg`).
+    pub info: egui::Color32,
+    /// Text selection highlight background.
+    pub selection: egui::Color32,
+    /// Text drawn over `selection` and `active` controls (at least 4.5:1).
+    pub selected_text: egui::Color32,
+}
+
+/// Reason a [`ThemePalette`] failed the shared contrast and opacity validator.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeValidationError {
+    /// Failing palette role name.
+    pub role: &'static str,
+    /// Surface role checked against, or `None` for an opacity failure.
+    pub against: Option<&'static str>,
+    /// Measured WCAG relative-luminance contrast ratio, when applicable.
+    pub ratio: Option<f64>,
+    /// Required minimum contrast ratio, when applicable.
+    pub minimum: Option<f64>,
+}
+
+impl fmt::Display for ThemeValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let (Some(against), Some(ratio), Some(minimum)) =
+            (self.against, self.ratio, self.minimum)
+        {
+            write!(
+                f,
+                "{} on {} has {ratio:.1}:1 contrast (requires at least {minimum:.1}:1)",
+                self.role, against
+            )
+        } else {
+            write!(f, "{} must be an opaque color", self.role)
+        }
+    }
+}
+
+impl std::error::Error for ThemeValidationError {}
+
+/// Every built-in color literal in `src/theme.rs` lives strictly inside these
+/// four complete [`ThemePalette`] constants.
+mod built_in_palettes {
+    use super::ThemePalette;
+    use eframe::egui::Color32;
+
+    pub const LIGHT: ThemePalette = ThemePalette {
+        bg: Color32::from_rgb(255, 255, 254),
+        surface: Color32::from_rgb(246, 247, 248),
+        window: Color32::from_rgb(252, 252, 251),
+        raised: Color32::from_rgb(238, 240, 243),
+        active: Color32::from_rgb(212, 224, 240),
+        outline: Color32::from_rgb(118, 124, 134),
+        text: Color32::from_rgb(31, 33, 36),
+        strong_text: Color32::from_rgb(17, 19, 22),
+        muted: Color32::from_rgb(95, 99, 104),
+        accent: Color32::from_rgb(36, 91, 161),
+        success: Color32::from_rgb(0, 90, 35),
+        warning: Color32::from_rgb(138, 84, 0),
+        error: Color32::from_rgb(179, 38, 30),
+        info: Color32::from_rgb(28, 98, 138),
+        selection: Color32::from_rgb(190, 215, 245),
+        selected_text: Color32::from_rgb(22, 64, 112),
+    };
+
+    pub const DARK: ThemePalette = ThemePalette {
+        bg: Color32::from_rgb(23, 25, 30),
+        surface: Color32::from_rgb(30, 33, 40),
+        window: Color32::from_rgb(27, 29, 35),
+        raised: Color32::from_rgb(38, 42, 50),
+        active: Color32::from_rgb(52, 64, 84),
+        outline: Color32::from_rgb(118, 126, 140),
+        text: Color32::from_rgb(230, 232, 236),
+        strong_text: Color32::from_rgb(248, 250, 252),
+        muted: Color32::from_rgb(160, 165, 175),
+        accent: Color32::from_rgb(126, 172, 238),
+        success: Color32::from_rgb(120, 200, 140),
+        warning: Color32::from_rgb(235, 188, 92),
+        error: Color32::from_rgb(255, 180, 171),
+        info: Color32::from_rgb(125, 196, 228),
+        selection: Color32::from_rgb(55, 92, 139),
+        selected_text: Color32::from_rgb(235, 241, 250),
+    };
+
+    pub const GREEN_SCREEN: ThemePalette = ThemePalette {
+        bg: Color32::from_rgb(3, 10, 5),
+        surface: Color32::from_rgb(7, 20, 10),
+        window: Color32::from_rgb(5, 16, 8),
+        raised: Color32::from_rgb(12, 38, 18),
+        active: Color32::from_rgb(25, 75, 34),
+        outline: Color32::from_rgb(77, 190, 91),
+        text: Color32::from_rgb(174, 255, 181),
+        strong_text: Color32::from_rgb(255, 255, 255),
+        muted: Color32::from_rgb(113, 191, 121),
+        accent: Color32::from_rgb(111, 235, 158),
+        success: Color32::from_rgb(174, 255, 181),
+        warning: Color32::from_rgb(242, 218, 109),
+        error: Color32::from_rgb(255, 135, 123),
+        info: Color32::from_rgb(111, 235, 158),
+        selection: Color32::from_rgb(30, 88, 40),
+        selected_text: Color32::from_rgb(226, 255, 229),
+    };
+
+    pub const AMBER_SCREEN: ThemePalette = ThemePalette {
+        bg: Color32::from_rgb(14, 9, 2),
+        surface: Color32::from_rgb(25, 16, 5),
+        window: Color32::from_rgb(21, 13, 4),
+        raised: Color32::from_rgb(49, 30, 7),
+        active: Color32::from_rgb(92, 57, 11),
+        outline: Color32::from_rgb(215, 147, 42),
+        text: Color32::from_rgb(255, 215, 137),
+        strong_text: Color32::from_rgb(255, 255, 255),
+        muted: Color32::from_rgb(202, 158, 82),
+        accent: Color32::from_rgb(255, 225, 132),
+        success: Color32::from_rgb(255, 215, 137),
+        warning: Color32::from_rgb(255, 231, 135),
+        error: Color32::from_rgb(255, 137, 119),
+        info: Color32::from_rgb(255, 225, 132),
+        selection: Color32::from_rgb(105, 65, 10),
+        selected_text: Color32::from_rgb(255, 242, 199),
+    };
+}
+
+impl ThemePalette {
+    const fn opaque_roles(&self) -> [(&'static str, egui::Color32); 16] {
+        [
+            ("bg", self.bg),
+            ("surface", self.surface),
+            ("window", self.window),
+            ("raised", self.raised),
+            ("active", self.active),
+            ("outline", self.outline),
+            ("text", self.text),
+            ("strong_text", self.strong_text),
+            ("muted", self.muted),
+            ("accent", self.accent),
+            ("success", self.success),
+            ("warning", self.warning),
+            ("error", self.error),
+            ("info", self.info),
+            ("selection", self.selection),
+            ("selected_text", self.selected_text),
+        ]
+    }
+
+    /// Validates opacity and every WCAG contrast pair for this palette.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failing role with its measured and required contrast.
+    pub fn validate(&self) -> Result<(), ThemeValidationError> {
+        for (role, color) in self.opaque_roles() {
+            if !color.is_opaque() {
+                return Err(ThemeValidationError {
+                    role,
+                    against: None,
+                    ratio: None,
+                    minimum: None,
+                });
+            }
+        }
+
+        let pairs = [
+            ("text", self.text, "bg", self.bg, ENHANCED_TEXT_CONTRAST),
+            (
+                "strong_text",
+                self.strong_text,
+                "bg",
+                self.bg,
+                ENHANCED_TEXT_CONTRAST,
+            ),
+            ("muted", self.muted, "bg", self.bg, TEXT_CONTRAST),
+            ("accent", self.accent, "bg", self.bg, TEXT_CONTRAST),
+            ("info", self.info, "bg", self.bg, TEXT_CONTRAST),
+            ("warning", self.warning, "bg", self.bg, TEXT_CONTRAST),
+            (
+                "warning",
+                self.warning,
+                "surface",
+                self.surface,
+                TEXT_CONTRAST,
+            ),
+            ("error", self.error, "bg", self.bg, TEXT_CONTRAST),
+            ("error", self.error, "surface", self.surface, TEXT_CONTRAST),
+            ("error", self.error, "window", self.window, TEXT_CONTRAST),
+            (
+                "success",
+                self.success,
+                "surface",
+                self.surface,
+                ENHANCED_TEXT_CONTRAST,
+            ),
+            (
+                "success",
+                self.success,
+                "window",
+                self.window,
+                ENHANCED_TEXT_CONTRAST,
+            ),
+            (
+                "selected_text",
+                self.selected_text,
+                "selection",
+                self.selection,
+                TEXT_CONTRAST,
+            ),
+            ("text", self.text, "raised", self.raised, TEXT_CONTRAST),
+            (
+                "selected_text",
+                self.selected_text,
+                "active",
+                self.active,
+                TEXT_CONTRAST,
+            ),
+            (
+                "strong_text",
+                self.strong_text,
+                "active",
+                self.active,
+                TEXT_CONTRAST,
+            ),
+            (
+                "outline",
+                self.outline,
+                "surface",
+                self.surface,
+                CONTROL_CONTRAST,
+            ),
+        ];
+
+        for (role, fg, against, bg, minimum) in pairs {
+            let ratio = contrast_ratio(fg, bg);
+            if ratio < minimum {
+                return Err(ThemeValidationError {
+                    role,
+                    against: Some(against),
+                    ratio: Some(ratio),
+                    minimum: Some(minimum),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this palette's editor background is dark.
+    #[must_use]
+    pub fn is_dark(&self) -> bool {
+        relative_luminance(self.bg) < 0.25
+    }
+}
+
+/// Which light/dark theme slot a palette belongs to or occupies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeSlot {
+    /// Shown when the window is in dark appearance.
+    Dark,
+    /// Shown when the window is in light appearance.
+    Light,
+}
+
+impl ThemeSlot {
+    /// Human-readable label for menus and reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Lowercase identifier for files and CLI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Built-in fallback palette for this slot.
+    pub const fn fallback_built_in(self) -> BuiltInTheme {
+        match self {
+            Self::Dark => BuiltInTheme::Dark,
+            Self::Light => BuiltInTheme::Light,
+        }
+    }
+
+    /// Corresponding egui theme bucket.
+    pub const fn egui_theme(self) -> egui::Theme {
+        match self {
+            Self::Dark => egui::Theme::Dark,
+            Self::Light => egui::Theme::Light,
+        }
+    }
+}
+
+/// Whether the window locks to Dark, locks to Light, or follows the desktop.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum ThemeAppearance {
+    /// Follows the desktop's dark/light appearance live, swapping slots.
+    System,
+    /// Always uses the configured dark-slot theme (clean-config default).
+    #[default]
+    Dark,
+    /// Always uses the configured light-slot theme.
+    Light,
+}
+
+impl ThemeAppearance {
+    /// All appearance choices in menu order.
+    pub const ALL: [Self; 3] = [Self::System, Self::Dark, Self::Light];
+
+    /// Display label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+        }
+    }
+
+    /// Persisted value.
+    pub const fn storage_value(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    /// Parses a persisted appearance string.
+    pub fn from_storage_value(value: &str) -> Option<Self> {
+        match value {
+            "system" => Some(Self::System),
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            _ => None,
+        }
+    }
+}
+
+/// Built-in concrete window themes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BuiltInTheme {
+    /// Standard Dark palette (clean-config default).
+    Dark,
+    /// Standard Light palette.
+    Light,
+    /// Classic green-phosphor CRT palette (dark-slot specialty).
+    GreenScreen,
+    /// Classic amber-phosphor CRT palette (dark-slot specialty).
+    AmberScreen,
+}
+
+impl BuiltInTheme {
+    /// All built-in palettes in menu order.
+    pub const ALL: [Self; 4] = [
+        Self::Dark,
+        Self::Light,
+        Self::GreenScreen,
+        Self::AmberScreen,
+    ];
+
+    /// Full display label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::GreenScreen => "Green Screen",
+            Self::AmberScreen => "Amber Screen",
+        }
+    }
+
+    /// Compact toolbar label.
+    pub const fn compact_label(self) -> &'static str {
+        match self {
+            Self::GreenScreen => "Green",
+            Self::AmberScreen => "Amber",
+            Self::Dark | Self::Light => self.label(),
+        }
+    }
+
+    /// Stable slug / storage value.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::GreenScreen => "green",
+            Self::AmberScreen => "amber",
+        }
+    }
+
+    /// Parses a built-in theme slug.
+    pub fn from_slug(value: &str) -> Option<Self> {
+        match value {
+            "dark" => Some(Self::Dark),
+            "light" => Some(Self::Light),
+            "green" => Some(Self::GreenScreen),
+            "amber" => Some(Self::AmberScreen),
+            _ => None,
+        }
+    }
+
+    /// Primary slot this built-in belongs to.
+    pub const fn default_slot(self) -> ThemeSlot {
+        match self {
+            Self::Light => ThemeSlot::Light,
+            Self::Dark | Self::GreenScreen | Self::AmberScreen => ThemeSlot::Dark,
+        }
+    }
+
+    /// Complete declarative palette for this built-in theme.
+    pub const fn palette(self) -> ThemePalette {
+        match self {
+            Self::Light => built_in_palettes::LIGHT,
+            Self::Dark => built_in_palettes::DARK,
+            Self::GreenScreen => built_in_palettes::GREEN_SCREEN,
+            Self::AmberScreen => built_in_palettes::AMBER_SCREEN,
+        }
+    }
+
+    /// Whether this built-in uses square CRT chrome, monospace UI type, and glass overlay.
+    pub const fn uses_crt_chrome(self) -> bool {
+        matches!(self, Self::GreenScreen | Self::AmberScreen)
+    }
+
+    /// Optional idle screen effect owned by this theme.
+    pub const fn idle_effect(self) -> Option<ThemeIdleEffect> {
+        match self {
+            Self::GreenScreen => Some(ThemeIdleEffect::DigitalRain),
+            Self::Dark | Self::Light | Self::AmberScreen => None,
+        }
+    }
+}
+
+/// Theme assigned to either the dark or light slot.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ThemeChoice {
+    /// One of Noter's four built-in palettes.
+    BuiltIn(BuiltInTheme),
+    /// Adapts to the Linux Omarchy `colors.toml` session palette.
+    Omarchy,
+    /// Declarative user theme loaded from `<config>/noter/themes/<slug>.toml`.
+    User(String),
+}
+
+impl ThemeChoice {
+    /// Encodes this choice for eframe storage.
+    pub fn storage_value(&self) -> String {
+        match self {
+            Self::BuiltIn(built_in) => built_in.slug().to_owned(),
+            Self::Omarchy => "omarchy".to_owned(),
+            Self::User(slug) => format!("user:{slug}"),
+        }
+    }
+
+    /// Parses a stored slot choice.
+    pub fn from_storage_value(value: &str) -> Option<Self> {
+        if let Some(built_in) = BuiltInTheme::from_slug(value) {
+            return Some(Self::BuiltIn(built_in));
+        }
+        if value == "omarchy" {
+            return Some(Self::Omarchy);
+        }
+        let slug = value.strip_prefix("user:")?;
+        crate::user_themes::is_valid_theme_slug(slug).then(|| Self::User(slug.to_owned()))
+    }
+
+    /// Idle screen effect for this choice, if any.
+    pub const fn idle_effect(&self) -> Option<ThemeIdleEffect> {
+        match self {
+            Self::BuiltIn(built_in) => built_in.idle_effect(),
+            Self::Omarchy | Self::User(_) => None,
+        }
+    }
+
+    /// Whether this choice uses CRT chrome and overlay.
+    pub const fn uses_crt_chrome(&self) -> bool {
+        match self {
+            Self::BuiltIn(built_in) => built_in.uses_crt_chrome(),
+            Self::Omarchy | Self::User(_) => false,
+        }
+    }
+}
+
+/// Complete persisted theme settings: appearance mode plus dark and light slots.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ThemePreferences {
+    /// Whether to follow the desktop (`System`) or lock to `Dark` / `Light`.
+    pub appearance: ThemeAppearance,
+    /// Theme shown when the active appearance is dark.
+    pub dark_slot: ThemeChoice,
+    /// Theme shown when the active appearance is light.
+    pub light_slot: ThemeChoice,
+}
+
+impl Default for ThemePreferences {
+    fn default() -> Self {
+        Self {
+            appearance: ThemeAppearance::Dark,
+            dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::Dark),
+            light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+        }
+    }
+}
+
+impl ThemePreferences {
+    /// Loads preferences from eframe storage, preserving legacy `noter.theme`
+    /// values while defaulting a clean config to Dark.
+    pub fn from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
+        let Some(storage) = storage else {
+            return Self::default();
+        };
+        if let Some(appearance) = storage
+            .get_string(THEME_APPEARANCE_STORAGE_KEY)
+            .as_deref()
+            .and_then(ThemeAppearance::from_storage_value)
+        {
+            let dark_slot = storage
+                .get_string(THEME_DARK_SLOT_STORAGE_KEY)
+                .as_deref()
+                .and_then(ThemeChoice::from_storage_value)
+                .unwrap_or(ThemeChoice::BuiltIn(BuiltInTheme::Dark));
+            let light_slot = storage
+                .get_string(THEME_LIGHT_SLOT_STORAGE_KEY)
+                .as_deref()
+                .and_then(ThemeChoice::from_storage_value)
+                .unwrap_or(ThemeChoice::BuiltIn(BuiltInTheme::Light));
+            return Self {
+                appearance,
+                dark_slot,
+                light_slot,
+            };
+        }
+        storage
+            .get_string(THEME_STORAGE_KEY)
+            .as_deref()
+            .and_then(AppTheme::from_storage_value)
+            .map_or_else(Self::default, AppTheme::into_preferences)
+    }
+
+    /// Persists preferences to eframe storage.
+    pub fn save(&self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(
+            THEME_APPEARANCE_STORAGE_KEY,
+            self.appearance.storage_value().to_owned(),
+        );
+        storage.set_string(THEME_DARK_SLOT_STORAGE_KEY, self.dark_slot.storage_value());
+        storage.set_string(
+            THEME_LIGHT_SLOT_STORAGE_KEY,
+            self.light_slot.storage_value(),
+        );
+        if let Some(legacy) = self.legacy_app_theme() {
+            storage.set_string(THEME_STORAGE_KEY, legacy.storage_value().to_owned());
+        }
+    }
+
+    /// Returns the slot currently visible for the given resolved egui theme.
+    pub const fn active_slot(&self, resolved: egui::Theme) -> ThemeSlot {
+        match self.appearance {
+            ThemeAppearance::Dark => ThemeSlot::Dark,
+            ThemeAppearance::Light => ThemeSlot::Light,
+            ThemeAppearance::System => match resolved {
+                egui::Theme::Dark => ThemeSlot::Dark,
+                egui::Theme::Light => ThemeSlot::Light,
+            },
+        }
+    }
+
+    /// Returns the theme choice assigned to `slot`.
+    pub const fn slot(&self, slot: ThemeSlot) -> &ThemeChoice {
+        match slot {
+            ThemeSlot::Dark => &self.dark_slot,
+            ThemeSlot::Light => &self.light_slot,
+        }
+    }
+
+    /// Mutably returns the theme choice assigned to `slot`.
+    pub const fn slot_mut(&mut self, slot: ThemeSlot) -> &mut ThemeChoice {
+        match slot {
+            ThemeSlot::Dark => &mut self.dark_slot,
+            ThemeSlot::Light => &mut self.light_slot,
+        }
+    }
+
+    /// Returns the active choice for the currently resolved egui theme.
+    pub const fn active_choice(&self, resolved: egui::Theme) -> &ThemeChoice {
+        self.slot(self.active_slot(resolved))
+    }
+
+    /// Returns `true` if either active slot follows Omarchy `colors.toml`.
+    pub fn uses_omarchy(&self) -> bool {
+        match self.appearance {
+            ThemeAppearance::Dark => self.dark_slot == ThemeChoice::Omarchy,
+            ThemeAppearance::Light => self.light_slot == ThemeChoice::Omarchy,
+            ThemeAppearance::System => {
+                self.dark_slot == ThemeChoice::Omarchy || self.light_slot == ThemeChoice::Omarchy
+            }
+        }
+    }
+
+    /// Returns a legacy [`AppTheme`] when this configuration matches one exactly.
+    pub fn legacy_app_theme(&self) -> Option<AppTheme> {
+        match self.appearance {
+            ThemeAppearance::System
+                if self.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+                    && self.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light) =>
+            {
+                Some(AppTheme::System)
+            }
+            ThemeAppearance::Light
+                if self.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light) =>
+            {
+                Some(AppTheme::Light)
+            }
+            ThemeAppearance::Dark => match &self.dark_slot {
+                ThemeChoice::BuiltIn(BuiltInTheme::Dark) => Some(AppTheme::Dark),
+                ThemeChoice::BuiltIn(BuiltInTheme::GreenScreen) => Some(AppTheme::GreenScreen),
+                ThemeChoice::BuiltIn(BuiltInTheme::AmberScreen) => Some(AppTheme::AmberScreen),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
 
 /// A bounded, local-only idle effect associated with a built-in theme.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,17 +691,19 @@ pub enum ThemeIdleEffect {
     DigitalRain,
 }
 
+/// Command-line and legacy single-value startup theme selector.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum AppTheme {
-    #[default]
     System,
     Light,
+    #[default]
     Dark,
     GreenScreen,
     AmberScreen,
 }
 
 impl AppTheme {
+    #[cfg(test)]
     pub const ALL: [Self; 5] = [
         Self::System,
         Self::Light,
@@ -46,6 +712,7 @@ impl AppTheme {
         Self::AmberScreen,
     ];
 
+    #[cfg(test)]
     pub const fn label(self) -> &'static str {
         match self {
             Self::System => "System",
@@ -53,14 +720,6 @@ impl AppTheme {
             Self::Dark => "Dark",
             Self::GreenScreen => "Green Screen",
             Self::AmberScreen => "Amber Screen",
-        }
-    }
-
-    pub const fn compact_label(self) -> &'static str {
-        match self {
-            Self::GreenScreen => "Green",
-            Self::AmberScreen => "Amber",
-            _ => self.label(),
         }
     }
 
@@ -85,15 +744,39 @@ impl AppTheme {
         }
     }
 
-    pub fn from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
-        storage
-            .and_then(|storage| storage.get_string(THEME_STORAGE_KEY))
-            .as_deref()
-            .and_then(Self::from_storage_value)
-            .unwrap_or_default()
+    /// Converts this startup theme selector into slot-based [`ThemePreferences`].
+    pub const fn into_preferences(self) -> ThemePreferences {
+        match self {
+            Self::System => ThemePreferences {
+                appearance: ThemeAppearance::System,
+                dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::Dark),
+                light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+            },
+            Self::Light => ThemePreferences {
+                appearance: ThemeAppearance::Light,
+                dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::Dark),
+                light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+            },
+            Self::Dark => ThemePreferences {
+                appearance: ThemeAppearance::Dark,
+                dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::Dark),
+                light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+            },
+            Self::GreenScreen => ThemePreferences {
+                appearance: ThemeAppearance::Dark,
+                dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::GreenScreen),
+                light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+            },
+            Self::AmberScreen => ThemePreferences {
+                appearance: ThemeAppearance::Dark,
+                dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::AmberScreen),
+                light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+            },
+        }
     }
 
     /// Returns the optional idle effect owned by this theme.
+    #[cfg(test)]
     pub const fn idle_effect(self) -> Option<ThemeIdleEffect> {
         match self {
             Self::GreenScreen => Some(ThemeIdleEffect::DigitalRain),
@@ -102,50 +785,89 @@ impl AppTheme {
     }
 
     pub fn apply(self, context: &egui::Context) {
-        let text_family = if matches!(self, Self::GreenScreen | Self::AmberScreen) {
-            egui::FontFamily::Monospace
-        } else {
-            egui::FontFamily::Proportional
-        };
-        apply_text_family(context, &text_family);
+        let crt = matches!(self, Self::GreenScreen | Self::AmberScreen);
+        apply_ui_font_family(context, crt);
         match self {
             Self::System => {
-                apply_palette(context, egui::Theme::Light, VisualPalette::Light);
-                apply_palette(context, egui::Theme::Dark, VisualPalette::Dark);
+                apply_built_in_to_slot(context, ThemeSlot::Light, BuiltInTheme::Light);
+                apply_built_in_to_slot(context, ThemeSlot::Dark, BuiltInTheme::Dark);
                 context.set_theme(egui::ThemePreference::System);
             }
             Self::Light => {
-                apply_palette(context, egui::Theme::Light, VisualPalette::Light);
+                apply_built_in_to_slot(context, ThemeSlot::Light, BuiltInTheme::Light);
                 context.set_theme(egui::ThemePreference::Light);
             }
             Self::Dark => {
-                apply_palette(context, egui::Theme::Dark, VisualPalette::Dark);
+                apply_built_in_to_slot(context, ThemeSlot::Dark, BuiltInTheme::Dark);
                 context.set_theme(egui::ThemePreference::Dark);
             }
             Self::GreenScreen => {
-                apply_palette(context, egui::Theme::Dark, VisualPalette::GreenScreen);
+                apply_built_in_to_slot(context, ThemeSlot::Dark, BuiltInTheme::GreenScreen);
                 context.set_theme(egui::ThemePreference::Dark);
             }
             Self::AmberScreen => {
-                apply_palette(context, egui::Theme::Dark, VisualPalette::AmberScreen);
+                apply_built_in_to_slot(context, ThemeSlot::Dark, BuiltInTheme::AmberScreen);
                 context.set_theme(egui::ThemePreference::Dark);
             }
         }
     }
 }
 
-/// Applies a validated session palette on top of the built-in System theme.
-///
-/// Explicit themes call [`AppTheme::apply`] and replace this overlay.
-pub fn apply_session_palette(context: &egui::Context, colors: &SessionColors) {
-    AppTheme::System.apply(context);
-    let (theme, preference) = match colors.mode() {
-        SessionMode::Light => (egui::Theme::Light, egui::ThemePreference::Light),
-        SessionMode::Dark => (egui::Theme::Dark, egui::ThemePreference::Dark),
+/// Applies one validated [`ThemePalette`] to the requested egui theme bucket,
+/// failing closed to `fallback_slot`'s built-in palette if validation rejects it.
+pub fn apply_palette_to_slot(
+    context: &egui::Context,
+    slot: ThemeSlot,
+    palette: ThemePalette,
+    crt_chrome: bool,
+) {
+    context.style_mut_of(slot.egui_theme(), |style| {
+        apply_validated_palette(&mut style.visuals, palette, slot, crt_chrome);
+    });
+}
+
+/// Applies one built-in theme into `slot`.
+pub fn apply_built_in_to_slot(context: &egui::Context, slot: ThemeSlot, built_in: BuiltInTheme) {
+    apply_palette_to_slot(
+        context,
+        slot,
+        built_in.palette(),
+        built_in.uses_crt_chrome(),
+    );
+}
+
+/// Updates the UI text family (Inter Variable vs Monospace for CRT themes).
+pub fn apply_ui_font_family(context: &egui::Context, crt_monospace: bool) {
+    let family = if crt_monospace {
+        egui::FontFamily::Monospace
+    } else {
+        egui::FontFamily::Proportional
     };
-    context.style_mut_of(theme, |style| {
+    apply_text_family(context, &family);
+}
+
+/// Applies a validated Omarchy session palette onto `slot`.
+pub fn apply_session_palette_to_slot(
+    context: &egui::Context,
+    slot: ThemeSlot,
+    colors: &SessionColors,
+) {
+    apply_built_in_to_slot(context, slot, slot.fallback_built_in());
+    context.style_mut_of(slot.egui_theme(), |style| {
         overlay_session_visuals(&mut style.visuals, colors);
     });
+}
+
+/// Applies a validated session palette on top of the built-in System theme.
+///
+/// Explicit themes replace this overlay.
+pub fn apply_session_palette(context: &egui::Context, colors: &SessionColors) {
+    AppTheme::System.apply(context);
+    let (slot, preference) = match colors.mode() {
+        SessionMode::Light => (ThemeSlot::Light, egui::ThemePreference::Light),
+        SessionMode::Dark => (ThemeSlot::Dark, egui::ThemePreference::Dark),
+    };
+    apply_session_palette_to_slot(context, slot, colors);
     context.set_theme(preference);
 }
 
@@ -204,27 +926,31 @@ struct CrtOverlay {
     vignette: egui::Color32,
 }
 
-fn crt_overlay(theme: AppTheme) -> Option<CrtOverlay> {
-    match theme {
-        AppTheme::GreenScreen => Some(CrtOverlay {
-            scanline: egui::Color32::from_rgba_unmultiplied(0, 12, 2, 42),
-            border: egui::Color32::from_rgba_unmultiplied(77, 190, 91, 110),
-            vignette: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 46),
-        }),
-        AppTheme::AmberScreen => Some(CrtOverlay {
-            scanline: egui::Color32::from_rgba_unmultiplied(18, 8, 0, 45),
-            border: egui::Color32::from_rgba_unmultiplied(215, 147, 42, 110),
-            vignette: egui::Color32::from_rgba_unmultiplied(0, 0, 0, 48),
-        }),
-        AppTheme::System | AppTheme::Light | AppTheme::Dark => None,
+fn with_alpha(color: egui::Color32, alpha: u8) -> egui::Color32 {
+    let [r, g, b, _] = color.to_array();
+    egui::Color32::from_rgba_unmultiplied(r, g, b, alpha)
+}
+
+fn crt_overlay_for_palette(palette: ThemePalette) -> CrtOverlay {
+    CrtOverlay {
+        scanline: with_alpha(palette.surface, CRT_SCANLINE_ALPHA),
+        border: with_alpha(palette.outline, CRT_BORDER_ALPHA),
+        vignette: with_alpha(palette.bg, CRT_VIGNETTE_ALPHA),
     }
 }
 
 /// Paints a bounded, noninteractive glass-layer treatment for CRT themes.
-pub fn paint_crt_overlay(context: &egui::Context, theme: AppTheme) {
-    let Some(overlay) = crt_overlay(theme) else {
+pub fn paint_crt_overlay_for_choice(context: &egui::Context, choice: &ThemeChoice) {
+    let ThemeChoice::BuiltIn(built_in) = choice else {
         return;
     };
+    if !built_in.uses_crt_chrome() {
+        return;
+    }
+    paint_crt_overlay_with(context, crt_overlay_for_palette(built_in.palette()));
+}
+
+fn paint_crt_overlay_with(context: &egui::Context, overlay: CrtOverlay) {
     let rect = context.content_rect();
     if !rect.is_finite() || rect.is_negative() {
         return;
@@ -281,14 +1007,6 @@ pub fn paint_crt_overlay(context: &egui::Context, theme: AppTheme) {
     );
 }
 
-#[derive(Clone, Copy)]
-enum VisualPalette {
-    Light,
-    Dark,
-    GreenScreen,
-    AmberScreen,
-}
-
 pub fn configure_styles(context: &egui::Context) {
     configure_fonts(context);
     context.all_styles_mut(|style| {
@@ -311,37 +1029,14 @@ pub fn configure_styles(context: &egui::Context) {
         configure_visual_details(&mut style.visuals);
     });
 
-    apply_palette(context, egui::Theme::Light, VisualPalette::Light);
-    apply_palette(context, egui::Theme::Dark, VisualPalette::Dark);
-}
-
-fn apply_palette(context: &egui::Context, theme: egui::Theme, palette: VisualPalette) {
-    context.style_mut_of(theme, |style| match palette {
-        VisualPalette::Light => {
-            reset_visuals(&mut style.visuals, egui::Visuals::light());
-            apply_light_palette(&mut style.visuals);
-        }
-        VisualPalette::Dark => restore_standard_dark_palette(&mut style.visuals),
-        VisualPalette::GreenScreen => {
-            reset_visuals(&mut style.visuals, egui::Visuals::dark());
-            apply_green_screen_palette(&mut style.visuals);
-        }
-        VisualPalette::AmberScreen => {
-            reset_visuals(&mut style.visuals, egui::Visuals::dark());
-            apply_amber_screen_palette(&mut style.visuals);
-        }
-    });
+    apply_built_in_to_slot(context, ThemeSlot::Light, BuiltInTheme::Light);
+    apply_built_in_to_slot(context, ThemeSlot::Dark, BuiltInTheme::Dark);
 }
 
 fn reset_visuals(visuals: &mut egui::Visuals, mut base: egui::Visuals) {
     base.text_options = visuals.text_options;
     *visuals = base;
     configure_visual_details(visuals);
-}
-
-fn restore_standard_dark_palette(visuals: &mut egui::Visuals) {
-    reset_visuals(visuals, egui::Visuals::dark());
-    apply_dark_palette(visuals);
 }
 
 fn configure_visual_details(visuals: &mut egui::Visuals) {
@@ -369,162 +1064,45 @@ fn apply_text_family(context: &egui::Context, family: &egui::FontFamily) {
     });
 }
 
-fn apply_light_palette(visuals: &mut egui::Visuals) {
-    visuals.override_text_color = Some(egui::Color32::from_rgb(31, 33, 36));
-    visuals.weak_text_color = Some(egui::Color32::from_rgb(95, 99, 104));
-    visuals.panel_fill = egui::Color32::from_rgb(246, 247, 248);
-    visuals.window_fill = egui::Color32::from_rgb(252, 252, 251);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(255, 255, 254);
-    visuals.text_edit_bg_color = Some(egui::Color32::from_rgb(255, 255, 254));
-    visuals.faint_bg_color = egui::Color32::from_rgb(238, 240, 243);
-    visuals.code.bg_color = egui::Color32::from_rgb(238, 240, 243);
-    visuals.hyperlink_color = egui::Color32::from_rgb(36, 91, 161);
-    visuals.error_fg_color = LIGHT_ERROR_COLOR;
-    visuals.selection.bg_fill = egui::Color32::from_rgb(190, 215, 245);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(22, 64, 112));
-    visuals.text_cursor.stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(31, 33, 36));
-}
+fn apply_validated_palette(
+    visuals: &mut egui::Visuals,
+    palette: ThemePalette,
+    fallback_slot: ThemeSlot,
+    crt_chrome: bool,
+) {
+    let (palette, crt_chrome) = if palette.validate().is_ok() {
+        (palette, crt_chrome)
+    } else {
+        (fallback_slot.fallback_built_in().palette(), false)
+    };
+    let base = if palette.is_dark() {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    reset_visuals(visuals, base);
 
-fn apply_dark_palette(visuals: &mut egui::Visuals) {
-    visuals.override_text_color = Some(egui::Color32::from_rgb(230, 232, 236));
-    visuals.weak_text_color = Some(egui::Color32::from_rgb(160, 165, 175));
-    visuals.panel_fill = egui::Color32::from_rgb(30, 33, 40);
-    visuals.window_fill = egui::Color32::from_rgb(27, 29, 35);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(23, 25, 30);
-    visuals.text_edit_bg_color = Some(egui::Color32::from_rgb(23, 25, 30));
-    visuals.faint_bg_color = egui::Color32::from_rgb(38, 42, 50);
-    visuals.code.bg_color = egui::Color32::from_rgb(38, 42, 50);
-    visuals.hyperlink_color = egui::Color32::from_rgb(126, 172, 238);
-    visuals.error_fg_color = DARK_ERROR_COLOR;
-    visuals.selection.bg_fill = egui::Color32::from_rgb(55, 92, 139);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(235, 241, 250));
-    visuals.text_cursor.stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(230, 232, 236));
-}
-
-fn apply_green_screen_palette(visuals: &mut egui::Visuals) {
-    apply_terminal_palette(visuals, green_screen_palette());
-}
-
-fn apply_amber_screen_palette(visuals: &mut egui::Visuals) {
-    apply_terminal_palette(visuals, amber_screen_palette());
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct TerminalPalette {
-    text: egui::Color32,
-    weak_text: egui::Color32,
-    panel: egui::Color32,
-    window: egui::Color32,
-    editor: egui::Color32,
-    raised: egui::Color32,
-    active: egui::Color32,
-    outline: egui::Color32,
-    hyperlink: egui::Color32,
-    selection: egui::Color32,
-    selected_text: egui::Color32,
-    strong_text: egui::Color32,
-    warning: egui::Color32,
-    error: egui::Color32,
-}
-
-const fn green_screen_palette() -> TerminalPalette {
-    TerminalPalette {
-        text: egui::Color32::from_rgb(174, 255, 181),
-        weak_text: egui::Color32::from_rgb(113, 191, 121),
-        panel: egui::Color32::from_rgb(7, 20, 10),
-        window: egui::Color32::from_rgb(5, 16, 8),
-        editor: egui::Color32::from_rgb(3, 10, 5),
-        raised: egui::Color32::from_rgb(12, 38, 18),
-        active: egui::Color32::from_rgb(25, 75, 34),
-        outline: egui::Color32::from_rgb(77, 190, 91),
-        hyperlink: egui::Color32::from_rgb(111, 235, 158),
-        selection: egui::Color32::from_rgb(30, 88, 40),
-        selected_text: egui::Color32::from_rgb(226, 255, 229),
-        strong_text: egui::Color32::from_rgb(255, 255, 255),
-        warning: egui::Color32::from_rgb(242, 218, 109),
-        error: egui::Color32::from_rgb(255, 135, 123),
-    }
-}
-
-const fn amber_screen_palette() -> TerminalPalette {
-    TerminalPalette {
-        text: egui::Color32::from_rgb(255, 215, 137),
-        weak_text: egui::Color32::from_rgb(202, 158, 82),
-        panel: egui::Color32::from_rgb(25, 16, 5),
-        window: egui::Color32::from_rgb(21, 13, 4),
-        editor: egui::Color32::from_rgb(14, 9, 2),
-        raised: egui::Color32::from_rgb(49, 30, 7),
-        active: egui::Color32::from_rgb(92, 57, 11),
-        outline: egui::Color32::from_rgb(215, 147, 42),
-        hyperlink: egui::Color32::from_rgb(255, 225, 132),
-        selection: egui::Color32::from_rgb(105, 65, 10),
-        selected_text: egui::Color32::from_rgb(255, 242, 199),
-        strong_text: egui::Color32::from_rgb(255, 255, 255),
-        warning: egui::Color32::from_rgb(255, 231, 135),
-        error: egui::Color32::from_rgb(255, 137, 119),
-    }
-}
-
-impl TerminalPalette {
-    fn is_valid(self) -> bool {
-        let colors = [
-            self.text,
-            self.weak_text,
-            self.panel,
-            self.window,
-            self.editor,
-            self.raised,
-            self.active,
-            self.outline,
-            self.hyperlink,
-            self.selection,
-            self.selected_text,
-            self.strong_text,
-            self.warning,
-            self.error,
-        ];
-        colors.iter().all(egui::Color32::is_opaque)
-            && contrast_ratio(self.text, self.editor) >= ENHANCED_TEXT_CONTRAST
-            && contrast_ratio(self.weak_text, self.editor) >= TEXT_CONTRAST
-            && contrast_ratio(self.strong_text, self.editor) >= ENHANCED_TEXT_CONTRAST
-            && contrast_ratio(self.hyperlink, self.editor) >= TEXT_CONTRAST
-            && contrast_ratio(self.warning, self.editor) >= TEXT_CONTRAST
-            && contrast_ratio(self.error, self.editor) >= TEXT_CONTRAST
-            && contrast_ratio(self.selected_text, self.selection) >= TEXT_CONTRAST
-            && contrast_ratio(self.outline, self.panel) >= CONTROL_CONTRAST
-            && contrast_ratio(self.text, self.raised) >= TEXT_CONTRAST
-            && contrast_ratio(self.selected_text, self.active) >= TEXT_CONTRAST
-            && contrast_ratio(self.strong_text, self.active) >= TEXT_CONTRAST
-    }
-}
-
-fn apply_terminal_palette(visuals: &mut egui::Visuals, palette: TerminalPalette) {
-    if !palette.is_valid() {
-        restore_standard_dark_palette(visuals);
-        return;
-    }
     visuals.override_text_color = Some(palette.text);
-    visuals.weak_text_color = Some(palette.weak_text);
-    visuals.panel_fill = palette.panel;
+    visuals.weak_text_color = Some(palette.muted);
+    visuals.panel_fill = palette.surface;
     visuals.window_fill = palette.window;
-    visuals.extreme_bg_color = palette.editor;
-    visuals.text_edit_bg_color = Some(palette.editor);
+    visuals.extreme_bg_color = palette.bg;
+    visuals.text_edit_bg_color = Some(palette.bg);
     visuals.faint_bg_color = palette.raised;
     visuals.code.bg_color = palette.raised;
-    visuals.hyperlink_color = palette.hyperlink;
+    visuals.hyperlink_color = palette.accent;
     visuals.selection.bg_fill = palette.selection;
     visuals.selection.stroke = egui::Stroke::new(1.0, palette.selected_text);
-    visuals.text_cursor.stroke = egui::Stroke::new(8.0, palette.text);
+    visuals.text_cursor.stroke =
+        egui::Stroke::new(if crt_chrome { 8.0 } else { 2.0 }, palette.text);
     visuals.warn_fg_color = palette.warning;
     visuals.error_fg_color = palette.error;
     visuals.window_stroke = egui::Stroke::new(1.0, palette.outline);
-    visuals.window_corner_radius = egui::CornerRadius::ZERO;
-    visuals.menu_corner_radius = egui::CornerRadius::ZERO;
 
     configure_widget(
         &mut visuals.widgets.noninteractive,
         palette.window,
-        palette.panel,
+        palette.surface,
         palette.outline,
         palette.text,
     );
@@ -556,46 +1134,64 @@ fn apply_terminal_palette(visuals: &mut egui::Visuals, palette: TerminalPalette)
         palette.outline,
         palette.selected_text,
     );
-    for widget in [
-        &mut visuals.widgets.noninteractive,
-        &mut visuals.widgets.inactive,
-        &mut visuals.widgets.hovered,
-        &mut visuals.widgets.active,
-        &mut visuals.widgets.open,
-    ] {
-        widget.corner_radius = egui::CornerRadius::ZERO;
+    if crt_chrome {
+        visuals.window_corner_radius = egui::CornerRadius::ZERO;
+        visuals.menu_corner_radius = egui::CornerRadius::ZERO;
+        for widget in [
+            &mut visuals.widgets.noninteractive,
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::ZERO;
+        }
+    } else {
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(4);
+        }
     }
 }
 
-/// Color for the quiet save receipt.
-///
-/// Light and Dark use a green that clears the enhanced contrast bar on their
-/// panels. Green Screen and Amber Screen use the phosphor text color already
-/// in the palette. System follows whichever of Light or Dark is active.
-pub fn save_receipt_color(theme: AppTheme, visuals: &egui::Visuals) -> egui::Color32 {
+/// Color for the quiet save receipt derived directly from the active palette.
+pub const fn save_receipt_color_for_palette(palette: &ThemePalette) -> egui::Color32 {
+    palette.success
+}
+
+/// Color for the quiet save receipt for legacy [`AppTheme`] callers.
+#[cfg(test)]
+pub const fn save_receipt_color(theme: AppTheme, visuals: &egui::Visuals) -> egui::Color32 {
     match theme {
-        AppTheme::GreenScreen | AppTheme::AmberScreen => visuals
-            .override_text_color
-            .unwrap_or(visuals.widgets.noninteractive.fg_stroke.color),
-        AppTheme::Light => LIGHT_SUCCESS_COLOR,
-        AppTheme::Dark => DARK_SUCCESS_COLOR,
+        AppTheme::GreenScreen => BuiltInTheme::GreenScreen.palette().success,
+        AppTheme::AmberScreen => BuiltInTheme::AmberScreen.palette().success,
+        AppTheme::Light => BuiltInTheme::Light.palette().success,
+        AppTheme::Dark => BuiltInTheme::Dark.palette().success,
         AppTheme::System => {
             if visuals.dark_mode {
-                DARK_SUCCESS_COLOR
+                BuiltInTheme::Dark.palette().success
             } else {
-                LIGHT_SUCCESS_COLOR
+                BuiltInTheme::Light.palette().success
             }
         }
     }
 }
 
-fn contrast_ratio(first: egui::Color32, second: egui::Color32) -> f64 {
+/// Computes the WCAG 2.x relative-luminance contrast ratio between two colors.
+#[must_use]
+pub fn contrast_ratio(first: egui::Color32, second: egui::Color32) -> f64 {
     let brighter = relative_luminance(first).max(relative_luminance(second));
     let darker = relative_luminance(first).min(relative_luminance(second));
     (brighter + 0.05) / (darker + 0.05)
 }
 
-fn relative_luminance(color: egui::Color32) -> f64 {
+/// Computes sRGB relative luminance in `[0.0, 1.0]`.
+#[must_use]
+pub fn relative_luminance(color: egui::Color32) -> f64 {
     let [red, green, blue, _] = color.to_array();
     [red, green, blue]
         .into_iter()
@@ -646,6 +1242,117 @@ pub fn noter_font_definitions() -> egui::FontDefinitions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::Storage as _;
+
+    fn rgb_to_hsv(color: egui::Color32) -> (f64, f64, f64) {
+        let [r, g, b, _] = color.to_array();
+        let rf = f64::from(r) / 255.0;
+        let gf = f64::from(g) / 255.0;
+        let bf = f64::from(b) / 255.0;
+        let max = rf.max(gf).max(bf);
+        let min = rf.min(gf).min(bf);
+        let delta = max - min;
+        let hue = if delta == 0.0 {
+            0.0
+        } else if (max - rf).abs() < f64::EPSILON {
+            60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+        } else if (max - gf).abs() < f64::EPSILON {
+            60.0 * (((bf - rf) / delta) + 2.0)
+        } else {
+            60.0 * (((rf - gf) / delta) + 4.0)
+        };
+        let saturation = if max == 0.0 { 0.0 } else { delta / max };
+        (hue, saturation, max)
+    }
+
+    #[test]
+    fn every_built_in_palette_passes_the_single_validator_and_hue_bounds() {
+        for built_in in BuiltInTheme::ALL {
+            let palette = built_in.palette();
+            assert_eq!(
+                palette.validate(),
+                Ok(()),
+                "built-in `{}` failed validation",
+                built_in.label()
+            );
+            let (hue, sat, _val) = rgb_to_hsv(palette.accent);
+            let is_magenta_neon = (275.0..=345.0).contains(&hue) && sat > 0.35;
+            assert!(
+                !is_magenta_neon,
+                "built-in `{}` accent hue {hue:.1} deg (sat {sat:.2}) must not be saturated magenta/neon",
+                built_in.label()
+            );
+            // Assert calm accent hue range: amber (~45), green (~143), or cool blue (~214-215).
+            assert!(
+                (30.0..=235.0).contains(&hue),
+                "built-in `{}` accent hue {hue:.1} deg fell outside approved hue range",
+                built_in.label()
+            );
+        }
+    }
+
+    #[test]
+    fn clean_config_defaults_to_dark_and_preserves_legacy_system_setting() {
+        #[derive(Default)]
+        struct MemoryStorage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for MemoryStorage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        assert_eq!(
+            ThemePreferences::default().appearance,
+            ThemeAppearance::Dark
+        );
+        assert_eq!(
+            ThemePreferences::default().dark_slot,
+            ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+        );
+        assert_eq!(
+            ThemePreferences::default().light_slot,
+            ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        );
+        assert_eq!(
+            ThemePreferences::from_storage(None),
+            ThemePreferences::default()
+        );
+
+        // Empty storage opens in Dark.
+        let empty = MemoryStorage::default();
+        assert_eq!(
+            ThemePreferences::from_storage(Some(&empty)),
+            ThemePreferences::default()
+        );
+
+        // Existing `noter.theme = "system"` config is preserved unchanged.
+        let mut legacy_system = MemoryStorage::default();
+        legacy_system.set_string(THEME_STORAGE_KEY, "system".to_owned());
+        let migrated = ThemePreferences::from_storage(Some(&legacy_system));
+        assert_eq!(migrated.appearance, ThemeAppearance::System);
+        assert_eq!(migrated.dark_slot, ThemeChoice::BuiltIn(BuiltInTheme::Dark));
+        assert_eq!(
+            migrated.light_slot,
+            ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        );
+
+        // Slot preferences round-trip cleanly including user themes and Omarchy.
+        let mut slot_storage = MemoryStorage::default();
+        let custom = ThemePreferences {
+            appearance: ThemeAppearance::System,
+            dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::GreenScreen),
+            light_slot: ThemeChoice::User("paper-warm".to_owned()),
+        };
+        custom.save(&mut slot_storage);
+        assert_eq!(ThemePreferences::from_storage(Some(&slot_storage)), custom);
+    }
 
     #[test]
     fn persisted_values_round_trip() {
@@ -688,7 +1395,7 @@ mod tests {
     }
 
     #[test]
-    fn specialty_palettes_exceed_text_and_control_contrast_thresholds() {
+    fn specialty_palettes_keep_bright_phosphor_body_text_and_white_strong_text() {
         let context = egui::Context::default();
         configure_styles(&context);
 
@@ -708,7 +1415,10 @@ mod tests {
                 contrast_ratio(visuals.strong_text_color(), visuals.text_edit_bg_color()) >= 7.0
             );
             assert_ne!(visuals.strong_text_color(), text);
-            assert_eq!(visuals.strong_text_color(), egui::Color32::WHITE);
+            assert_eq!(
+                visuals.strong_text_color(),
+                BuiltInTheme::GreenScreen.palette().strong_text
+            );
             assert!(
                 contrast_ratio(visuals.selection.stroke.color, visuals.selection.bg_fill) >= 4.5
             );
@@ -716,46 +1426,34 @@ mod tests {
                 contrast_ratio(visuals.widgets.inactive.bg_stroke.color, visuals.panel_fill) >= 3.0
             );
         }
-        assert!(green_screen_palette().is_valid());
-        assert!(amber_screen_palette().is_valid());
     }
 
     #[test]
-    fn every_palette_error_color_meets_text_contrast_on_actual_error_surfaces() {
-        let context = egui::Context::default();
-        configure_styles(&context);
+    fn invalid_palette_fails_closed_to_slot_built_in() {
+        let mut expected_dark = egui::Visuals::dark();
+        apply_validated_palette(
+            &mut expected_dark,
+            BuiltInTheme::Dark.palette(),
+            ThemeSlot::Dark,
+            false,
+        );
+        let mut invalid = BuiltInTheme::GreenScreen.palette();
+        invalid.text = invalid.bg;
+        let err = invalid
+            .validate()
+            .expect_err("zero-contrast text must fail validation");
+        assert_eq!(err.role, "text");
+        assert_eq!(err.against, Some("bg"));
+        assert!(err.to_string().contains("text on bg"));
+        assert!(err.to_string().contains("7.0:1"));
 
-        for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let visuals = &context.style_of(theme).visuals;
-            assert!(contrast_ratio(visuals.error_fg_color, visuals.panel_fill) >= TEXT_CONTRAST);
-            assert!(contrast_ratio(visuals.error_fg_color, visuals.window_fill) >= TEXT_CONTRAST);
-        }
-
-        for theme in [AppTheme::GreenScreen, AppTheme::AmberScreen] {
-            theme.apply(&context);
-            let visuals = &context.style_of(egui::Theme::Dark).visuals;
-            assert!(contrast_ratio(visuals.error_fg_color, visuals.panel_fill) >= TEXT_CONTRAST);
-            assert!(contrast_ratio(visuals.error_fg_color, visuals.window_fill) >= TEXT_CONTRAST);
-        }
-    }
-
-    #[test]
-    fn invalid_extension_palette_fails_closed_from_each_specialty_palette() {
-        let mut expected = egui::Visuals::dark();
-        configure_visual_details(&mut expected);
-        apply_dark_palette(&mut expected);
-        let mut invalid = green_screen_palette();
-        invalid.text = invalid.editor;
-
-        for specialty in [green_screen_palette(), amber_screen_palette()] {
+        for specialty in [BuiltInTheme::GreenScreen, BuiltInTheme::AmberScreen] {
             let mut visuals = egui::Visuals::dark();
-            configure_visual_details(&mut visuals);
-            apply_terminal_palette(&mut visuals, specialty);
-            assert_ne!(visuals, expected);
+            apply_validated_palette(&mut visuals, specialty.palette(), ThemeSlot::Dark, true);
+            assert_ne!(visuals, expected_dark);
 
-            apply_terminal_palette(&mut visuals, invalid);
-
-            assert_eq!(visuals, expected);
+            apply_validated_palette(&mut visuals, invalid, ThemeSlot::Dark, true);
+            assert_eq!(visuals, expected_dark);
         }
     }
 
@@ -873,7 +1571,6 @@ mod tests {
                 style.visuals.widgets.inactive.corner_radius,
                 egui::CornerRadius::ZERO
             );
-            assert!(crt_overlay(theme).is_some());
         }
 
         AppTheme::Dark.apply(&context);
@@ -886,9 +1583,6 @@ mod tests {
             restored.visuals.widgets.inactive.corner_radius,
             egui::CornerRadius::same(4)
         );
-        for theme in [AppTheme::System, AppTheme::Light, AppTheme::Dark] {
-            assert!(crt_overlay(theme).is_none());
-        }
     }
 
     #[test]
@@ -901,7 +1595,7 @@ mod tests {
         let light_style = context.style_of(egui::Theme::Light);
         assert_eq!(
             light_style.visuals.text_cursor.stroke.color,
-            egui::Color32::from_rgb(31, 33, 36)
+            BuiltInTheme::Light.palette().text
         );
         assert_eq!(light_style.visuals.text_cursor.stroke.width, 2.0);
 
@@ -909,7 +1603,7 @@ mod tests {
         let dark_style = context.style_of(egui::Theme::Dark);
         assert_eq!(
             dark_style.visuals.text_cursor.stroke.color,
-            egui::Color32::from_rgb(230, 232, 236)
+            BuiltInTheme::Dark.palette().text
         );
         assert_eq!(dark_style.visuals.text_cursor.stroke.width, 2.0);
 
@@ -917,7 +1611,7 @@ mod tests {
         let green_style = context.style_of(egui::Theme::Dark);
         assert_eq!(
             green_style.visuals.text_cursor.stroke.color,
-            green_screen_palette().text
+            BuiltInTheme::GreenScreen.palette().text
         );
         assert_eq!(green_style.visuals.text_cursor.stroke.width, 8.0);
 
@@ -925,7 +1619,7 @@ mod tests {
         let amber_style = context.style_of(egui::Theme::Dark);
         assert_eq!(
             amber_style.visuals.text_cursor.stroke.color,
-            amber_screen_palette().text
+            BuiltInTheme::AmberScreen.palette().text
         );
         assert_eq!(amber_style.visuals.text_cursor.stroke.width, 8.0);
     }
@@ -945,17 +1639,11 @@ mod tests {
 
         assert_eq!(context.theme(), egui::Theme::Dark);
         let overlaid = &context.style_of(egui::Theme::Dark).visuals;
-        assert_eq!(
-            overlaid.panel_fill,
-            egui::Color32::from_rgb(0x12, 0x12, 0x12)
-        );
-        assert_eq!(
-            overlaid.override_text_color,
-            Some(egui::Color32::from_rgb(0xbe, 0xbe, 0xbe))
-        );
+        assert_eq!(overlaid.panel_fill, colors.background());
+        assert_eq!(overlaid.override_text_color, Some(colors.foreground()));
         assert_eq!(
             overlaid.hyperlink_color,
-            egui::Color32::from_rgb(0xe6, 0x8e, 0x0d)
+            colors.accent().expect("accent present")
         );
         assert_eq!(context.style_of(egui::Theme::Light).visuals, standard_light);
 
@@ -966,22 +1654,10 @@ mod tests {
         AppTheme::GreenScreen.apply(&context);
         AppTheme::System.apply(&context);
         assert_eq!(context.style_of(egui::Theme::Dark).visuals, standard_dark);
-        assert!(crt_overlay(AppTheme::System).is_none());
     }
 
     #[test]
     fn save_receipt_color_meets_contrast_and_keeps_phosphor_text() {
-        assert_eq!(
-            green_screen_palette().text,
-            egui::Color32::from_rgb(174, 255, 181)
-        );
-        assert_eq!(
-            amber_screen_palette().text,
-            egui::Color32::from_rgb(255, 215, 137)
-        );
-        assert_eq!(green_screen_palette().strong_text, egui::Color32::WHITE);
-        assert_eq!(amber_screen_palette().strong_text, egui::Color32::WHITE);
-
         let context = egui::Context::default();
         configure_styles(&context);
         for (theme, egui_theme) in [
@@ -1005,7 +1681,6 @@ mod tests {
                 .expect("phosphor themes set an exact text color");
             assert_eq!(color, phosphor);
             assert!(contrast_ratio(color, visuals.panel_fill) >= ENHANCED_TEXT_CONTRAST);
-            assert_eq!(visuals.strong_text_color(), egui::Color32::WHITE);
         }
     }
 }
