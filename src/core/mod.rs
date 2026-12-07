@@ -40,5 +40,7 @@ pub mod terminal_text;
 pub mod text_format;
 /// Bounded, revision-aware undo and redo history.
 pub mod undo;
+/// Rope-backed virtualized viewport vertical slice for M5 large-file scaling.
+pub mod viewport;
 /// Shared Unicode word counting and idle-deferred status tracking.
 pub mod word_count;
