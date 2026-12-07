@@ -3949,6 +3949,33 @@ mod tests {
         assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
             &extra_dash
         )));
+
+        // Distinct nibbles verify hex encoding order and fallback for unnamed paths.
+        assert_eq!(encode_lowercase_hex(&[0x0f, 0xf0, 0x1a, 0x9e]), "0ff01a9e");
+        assert_eq!(
+            candidate_name_for_destination(Path::new(""), &[0xab; RANDOM_NAME_BYTES]),
+            candidate_name(&[0xab; RANDOM_NAME_BYTES])
+        );
+    }
+
+    #[test]
+    fn list_retained_save_siblings_for_destination_sorts_and_caps_at_bound() -> io::Result<()> {
+        let directory = tempdir()?;
+        let note = directory.path().join("many.md");
+        for index in 0..=(MAX_ENUMERATED_RETAINED_SIBLINGS + 3) {
+            let mut random = [0u8; RANDOM_NAME_BYTES];
+            random[0] = u8::try_from(index).expect("index fits in u8");
+            let path = directory
+                .path()
+                .join(candidate_name_for_destination(&note, &random));
+            fs::write(&path, b"retained")?;
+        }
+        let listed = list_retained_save_siblings_for_destination(&note)?;
+        assert_eq!(listed.len(), MAX_ENUMERATED_RETAINED_SIBLINGS);
+        let mut sorted = listed.clone();
+        sorted.sort();
+        assert_eq!(listed, sorted);
+        Ok(())
     }
 
     #[test]

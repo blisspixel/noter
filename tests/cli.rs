@@ -171,6 +171,20 @@ fn theme_cli_lists_built_ins_and_checks_valid_and_invalid_files() {
     assert!(fail_stderr.contains("7.0:1"));
 }
 
+#[test]
+fn update_cli_help_and_invalid_arguments_do_not_require_network() {
+    let help = run_noter(["update", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let stdout = String::from_utf8(help.stdout).expect("valid stdout");
+    assert!(stdout.contains("noter update [--check | --install]"));
+    assert!(stdout.contains("`--check` and `--install`"));
+
+    let invalid = run_noter(["update", "--bogus"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8(invalid.stderr).expect("valid stderr");
+    assert!(stderr.contains("`noter update` accepts only `--check` or `--install`"));
+}
+
 /// Runs Noter with no X11 or Wayland display and with standard streams that
 /// are not terminals. `Command::output` closes standard input and captures
 /// the other two streams.

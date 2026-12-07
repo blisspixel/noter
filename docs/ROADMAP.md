@@ -1,6 +1,6 @@
 # Noter Roadmap
 
-**Updated:** 2026-11-03
+**Updated:** 2026-12-07
 
 **Current checkpoint:** published `0.1.0-beta.2.2` on 2026-10-13 from
 `e835efb9a7efd2f3d417d6e8558d90c59bed8259`.
@@ -155,15 +155,14 @@ does not expand unsafe UI surface.
 
 ### Toward `0.1.0-beta.3`
 
-**Unix split terminal input (#104).** The decoder holds a lone ESC for 100 ms.
-A following arrow, mouse, or paste sequence completes instead of being
-inserted. The chunking property includes a cut after ESC. The Linux and macOS
-PTY check writes ESC and then `[A` as two reads and checks that the next
-typed character lands on the previous line. It also checks that a bare Escape
-closes help only after that idle deadline. Windows still resolves a trailing
-ESC immediately, because its console wait reports ready before a blocking
-read. #104 stays open until that adapter uses the same deadline or a console
-test shows one key cannot arrive split.
+**Split terminal input (#104).** The decoder holds a lone ESC for 100 ms on
+both Unix and Windows. On Unix (`poll`) and Windows (`WaitForSingleObject`
+plus `PeekConsoleInputW` / `ReadConsoleInputW` draining non-VT records), a
+following arrow, mouse, or paste sequence completes instead of being inserted.
+The chunking property includes a cut after ESC, the Linux and macOS PTY checks
+verify split `ESC` + `[A` and bare Escape deadline behavior, and pure Windows
+console-record helpers cover key-down, key-up, modifier, focus, resize, and
+hover records.
 
 9. **Complete M4-H1 recovery namespace binding:** verify and retain the state and
    recovery directory identities and access policy, route operations through
@@ -203,13 +202,16 @@ retained-save warnings and safe explicit cleanup. Cleanup must preserve raced
 external revisions and cannot delete files by a guessed name or glob.
 The terminal now retains the latest committed save's complete warning messages
 in a scrollable Ctrl+R view; exact native Linux sibling names are regression
-tested. A destination directory refuses a new save at eight exact retained
-sibling names. That refusal leaves the open document unreplaced, does not
-delete by name, and leaves Save As available. A confirmed action deletes only
-a re-verified single-link sibling by handle. On Unix where handle deletion is
-unsupported, the terminal explains manual inspection and removal and lists
-retained paths, while refusal explains the eight-sibling limit and names the
-folder. Automated Unix cleanup remains open for design (#59).
+tested. A destination refuses a new in-place save at eight retained sibling copies
+scoped to that destination filename (`.noter-save-<16hex>-<32hex>.tmp`, plus
+legacy untagged `.noter-save-<32hex>.tmp` siblings), so one frequently saved
+file does not block unrelated notes in the same folder (#107). That refusal
+leaves the open document unreplaced, does not delete by name, and leaves Save
+As available. A confirmed action deletes only a re-verified single-link
+sibling by handle. On Unix where handle deletion is unsupported, the terminal
+explains manual inspection and removal and lists retained paths, while refusal
+explains the eight-sibling limit and names the folder. Automated Unix cleanup
+remains open for design (#59).
 Neither dismissing that view nor a later clean save deletes an earlier artifact.
 
 The bounded buffers also preserve all source bytes when RTL shaping exposes
@@ -1190,16 +1192,27 @@ followed at `3f157a1`. Long warnings (#68) are on main at `fbfc786`.
   missing display (#73), a failed save that names the folder (#75), terminal
   disk-change decisions (#71), installer guidance (#76), and concise CLI help
   (#81).
-- The repository and CI pin Rust 1.99.1 (#77). Release Linux binaries stay on
-  Ubuntu 22.04, so the published glibc floor remains 2.35. The terminal
-  follows the host terminal's colors, ignores `--theme`, and honors a
-  non-empty `NO_COLOR` (#80). The window keeps its palettes, including bright
-  Green Screen and Amber Screen phosphor. A file-and-directory sync with no
-  storage warning shows `Saved N B, synced to disk` and the locale short time for
-  three seconds. Opening, reloading, or a new document clears it. A file-only
-  sync, including a normal Windows save, does not
-  (#82). Dark-default theme files (#78) and the rest of the interface plan
-  (#83) remain open.
+- The repository and CI pin the Rust toolchain in `rust-toolchain.toml` (1.100.1)
+  and upgrade the desktop/font stack to `eframe` 0.38, `skrifa` 0.50, and `rfd`
+  0.18 (#113, #117). Release Linux binaries stay on Ubuntu 22.04, so the
+  published glibc floor remains 2.35. Daily grouped Dependabot updates and
+  single-pass Linux coverage collection are in place (#116, #114).
+- The terminal follows the host terminal's colors, ignores `--theme`, and
+  honors a non-empty `NO_COLOR` (#80). The window defaults to Dark on a clean
+  config, offers paired Dark/Light slots with Appearance (`System`, `Dark`,
+  `Light`), supports declarative `<config dir>/noter/themes/<slug>.toml` files
+  with `noter theme list` and `noter theme check FILE`, and keeps bright Green
+  Screen and Amber Screen phosphor palettes (#78, #83).
+- Status surfaces report word count (total and selection) via an idle-deferred
+  tracker (#111), missing CLI startup paths print one-line creation guidance
+  (#108), and `Help > Check for Updates...` plus `noter update --check` /
+  `noter update --install` support explicit user-initiated GitHub release
+  checks and SHA-256-verified installation with zero background network traffic
+  (#115).
+- A file-and-directory sync with no storage warning shows
+  `Saved N B, synced to disk` and the locale short time for three seconds.
+  Opening, reloading, or a new document clears it. A file-only sync, including
+  a normal Windows save, does not (#82).
 - M4-H1 (#50) still precedes the M5 decision (#51), continuous Markdown (#52),
   quality engine (#54), and RC platform/distribution/dogfood evidence (#53).
   Hyprland verification (#44) and Unix retained-file cleanup (#59) stay open.

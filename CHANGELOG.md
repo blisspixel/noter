@@ -6,6 +6,12 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Add explicit, user-initiated GitHub release updates (`Help > Check for
+  Updates...`, `noter update --check`, and `noter update --install`) using
+  native HTTPS `curl` and `tar` with zero network client crates, pure-Rust
+  SHA-256 verification before extraction, staged `--version` verification,
+  dirty-document blocking, package-manager deferral, and zero background checks
+  or log files (#115).
 - Overhaul window themes: make Dark the clean-config default while preserving
   existing `theme = "system"` preferences; add paired Dark and Light slots with
   Appearance (`System`, `Dark`, `Light`) and Linux `Follow Omarchy`; unify all

@@ -67,6 +67,7 @@ use crate::theme::{
     self, AppTheme, BuiltInTheme, ThemeAppearance, ThemeChoice, ThemePalette, ThemePreferences,
     ThemeSlot,
 };
+use crate::updater::{self, UpdateAvailability, UpdateCheckReport};
 use crate::user_themes::{self, UserTheme};
 
 #[cfg(test)]
@@ -135,7 +136,7 @@ impl DocumentView {
 /// the pair reads as a layout accident rather than one switch.
 const DOCUMENT_VIEW_BUTTON_WIDTH: f32 = 96.0;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub initial_path: Option<PathBuf>,
     pub theme: Option<AppTheme>,
@@ -586,6 +587,106 @@ impl SaveAttempt {
     }
 }
 
+#[derive(Default)]
+enum UpdateActionState {
+    #[default]
+    Idle,
+    Checking(std::sync::mpsc::Receiver<Result<UpdateCheckReport, String>>),
+    Ready(UpdateCheckReport),
+    ConfirmInstall(UpdateCheckReport),
+    Installing(std::sync::mpsc::Receiver<Result<String, String>>),
+    Installed(String),
+    Failed(String),
+}
+
+enum UpdateUiIntent {
+    TriggerCheck,
+    RequestConfirm(UpdateCheckReport),
+    CancelConfirm(UpdateCheckReport),
+    ConfirmInstall(UpdateCheckReport),
+}
+
+fn show_update_action_body(
+    ui: &mut egui::Ui,
+    state: &UpdateActionState,
+    document_dirty: bool,
+) -> Option<UpdateUiIntent> {
+    let mut intent = None;
+    match state {
+        UpdateActionState::Idle => {
+            if ui.button("Check for updates").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+        UpdateActionState::Checking(_) => {
+            ui.label("Checking GitHub releases...");
+        }
+        UpdateActionState::Ready(report) => {
+            ui.label(format!(
+                "Latest release: {} ({})",
+                report.latest.version, report.latest.tag
+            ));
+            ui.hyperlink_to("Open release notes", &report.latest.release_notes_url);
+            match report.availability {
+                UpdateAvailability::AlreadyCurrent => {
+                    ui.label("Already up to date.");
+                }
+                UpdateAvailability::AheadOfLatest => {
+                    ui.label("Running version is newer than the latest release.");
+                }
+                UpdateAvailability::UpdateAvailable => {
+                    if let Some(manager) = report.managed_by {
+                        ui.label(manager.guidance());
+                    } else if report.asset.is_none() {
+                        ui.label("No prebuilt binary archive is published for this platform.");
+                    } else if document_dirty {
+                        ui.label("Save or discard unsaved changes before installing an update.");
+                    } else if ui
+                        .button(format!("Install {}...", report.latest.tag))
+                        .clicked()
+                    {
+                        intent = Some(UpdateUiIntent::RequestConfirm(report.clone()));
+                    }
+                }
+            }
+            if ui.button("Check again").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+        UpdateActionState::ConfirmInstall(report) => {
+            ui.label(format!(
+                "Install Noter {} after verifying its SHA-256 checksum?",
+                report.latest.version
+            ));
+            if let Some(asset) = report.asset {
+                ui.label(format!("Archive: {}", asset.archive_name));
+            }
+            ui.hyperlink_to("Open release notes", &report.latest.release_notes_url);
+            ui.horizontal(|ui| {
+                if ui.button("Confirm install").clicked() {
+                    intent = Some(UpdateUiIntent::ConfirmInstall(report.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    intent = Some(UpdateUiIntent::CancelConfirm(report.clone()));
+                }
+            });
+        }
+        UpdateActionState::Installing(_) => {
+            ui.label("Downloading and verifying SHA-256 checksum...");
+        }
+        UpdateActionState::Installed(summary) => {
+            ui.label(summary);
+        }
+        UpdateActionState::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button("Check for updates").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+    }
+    intent
+}
+
 /// Whether the local update status is showing, and what opened it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum UpdateStatusState {
@@ -715,6 +816,7 @@ pub struct NoterApp {
     pending_recovery_reconciliation: Option<usize>,
     about_open: bool,
     updates: UpdateStatusState,
+    update_action: UpdateActionState,
     /// The last title handed to the window manager, so repeats are not resent.
     sent_window_title: Option<String>,
     pending_hard_link_save: Option<PendingHardLinkSave>,
@@ -796,6 +898,7 @@ impl NoterApp {
             pending_recovery_reconciliation: None,
             about_open: false,
             updates: UpdateStatusState::Closed,
+            update_action: UpdateActionState::Idle,
             sent_window_title: None,
             pending_hard_link_save: None,
             lifecycle: LifecycleState::default(),
@@ -3489,20 +3592,97 @@ impl NoterApp {
         self.about_open = dialog_remains_open(open, close);
     }
 
+    fn poll_update_action(&mut self) {
+        match &self.update_action {
+            UpdateActionState::Checking(receiver) => match receiver.try_recv() {
+                Ok(Ok(report)) => self.update_action = UpdateActionState::Ready(report),
+                Ok(Err(error)) => self.update_action = UpdateActionState::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_action =
+                        UpdateActionState::Failed("Update check stopped unexpectedly.".to_owned());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            },
+            UpdateActionState::Installing(receiver) => match receiver.try_recv() {
+                Ok(Ok(summary)) => self.update_action = UpdateActionState::Installed(summary),
+                Ok(Err(error)) => self.update_action = UpdateActionState::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_action = UpdateActionState::Failed(
+                        "Update install stopped unexpectedly. Current installation was left unchanged."
+                            .to_owned(),
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            },
+            UpdateActionState::Idle
+            | UpdateActionState::Ready(_)
+            | UpdateActionState::ConfirmInstall(_)
+            | UpdateActionState::Installed(_)
+            | UpdateActionState::Failed(_) => {}
+        }
+    }
+
+    fn start_explicit_update_check(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("noter-update-check".to_owned())
+            .spawn(move || {
+                let result = updater::check_for_updates();
+                let _ = sender.send(result);
+                context.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.update_action = UpdateActionState::Checking(receiver),
+            Err(error) => {
+                self.update_action =
+                    UpdateActionState::Failed(format!("Could not start update check: {error}"));
+            }
+        }
+    }
+
+    fn start_confirmed_update_install(&mut self, report: UpdateCheckReport, ctx: &egui::Context) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("noter-update-install".to_owned())
+            .spawn(move || {
+                let result = updater::install_verified_update(&report);
+                let _ = sender.send(result);
+                context.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.update_action = UpdateActionState::Installing(receiver),
+            Err(error) => {
+                self.update_action =
+                    UpdateActionState::Failed(format!("Could not start update install: {error}"));
+            }
+        }
+    }
+
     fn show_updates(&mut self, ctx: &egui::Context) {
         if !self.updates.is_open() {
             return;
         }
+        self.poll_update_action();
 
         let mut open = true;
         let mut close = false;
+        let mut next_intent: Option<UpdateUiIntent> = None;
+        let document_dirty = self.document.is_dirty();
+
         egui::Window::new("Noter Updates")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading("Update status");
+                ui.label(format!("Running version: {}", env!("CARGO_PKG_VERSION")));
                 ui.label(UPDATE_STATUS);
+                ui.separator();
+
+                next_intent = show_update_action_body(ui, &self.update_action, document_dirty);
+
                 ui.separator();
                 ui.label("The releases page opens only when you select this link.");
                 ui.hyperlink_to("Open Noter releases", RELEASES_URL);
@@ -3511,6 +3691,21 @@ impl NoterApp {
                     close = true;
                 }
             });
+
+        match next_intent {
+            Some(UpdateUiIntent::TriggerCheck) => self.start_explicit_update_check(ctx),
+            Some(UpdateUiIntent::RequestConfirm(report)) => {
+                self.update_action = UpdateActionState::ConfirmInstall(report);
+            }
+            Some(UpdateUiIntent::CancelConfirm(report)) => {
+                self.update_action = UpdateActionState::Ready(report);
+            }
+            Some(UpdateUiIntent::ConfirmInstall(report)) => {
+                self.start_confirmed_update_install(report, ctx);
+            }
+            None => {}
+        }
+
         if !dialog_remains_open(open, close) {
             self.updates = UpdateStatusState::Closed;
         }
@@ -13485,5 +13680,135 @@ selection = \"#2b4f7a\"
         assert_eq!(app.save_recoveries.len(), 0);
         assert!(!app.document.is_dirty());
         Ok(())
+    }
+
+    fn sample_update_report(
+        availability: UpdateAvailability,
+        managed_by: Option<crate::updater::PackageManager>,
+    ) -> UpdateCheckReport {
+        UpdateCheckReport {
+            current_version: "0.1.0-beta.2.2".to_owned(),
+            latest: crate::updater::ReleaseInfo {
+                tag: "v0.1.0-beta.2.3".to_owned(),
+                version: "0.1.0-beta.2.3".to_owned(),
+                release_notes_url:
+                    "https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3".to_owned(),
+            },
+            availability,
+            managed_by,
+            asset: crate::updater::platform_asset_for("windows", "x86_64"),
+        }
+    }
+
+    fn render_updates_dialog_names(app: &mut NoterApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_updates(ui.ctx());
+        });
+        let output = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_updates(ui.ctx());
+        });
+        accesskit_names(&output)
+    }
+
+    #[test]
+    fn updates_dialog_opens_idle_without_starting_a_network_check() {
+        let mut app = NoterApp {
+            updates: UpdateStatusState::Open,
+            ..NoterApp::default()
+        };
+        let labels = render_updates_dialog_names(&mut app);
+        assert!(matches!(app.update_action, UpdateActionState::Idle));
+        assert!(app.updates.is_open());
+        assert!(labels.iter().any(|name| name == "Check for updates"));
+    }
+
+    #[test]
+    fn updates_dialog_blocks_install_while_document_is_dirty_and_supports_confirm_cancel() {
+        let report = sample_update_report(UpdateAvailability::UpdateAvailable, None);
+        let mut app = NoterApp {
+            updates: UpdateStatusState::Open,
+            update_action: UpdateActionState::Ready(report.clone()),
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text("dirty unsaved edit")
+            .expect("dirty document");
+        assert!(app.document.is_dirty());
+
+        let dirty_names = render_updates_dialog_names(&mut app);
+        assert!(
+            dirty_names
+                .iter()
+                .any(|name| name.contains("Save or discard unsaved changes"))
+        );
+        assert!(
+            !dirty_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+
+        // Clean document exposes the install button and confirm/cancel two-step gate.
+        let mut clean_app = NoterApp {
+            updates: UpdateStatusState::Open,
+            update_action: UpdateActionState::Ready(report.clone()),
+            ..NoterApp::default()
+        };
+        let clean_names = render_updates_dialog_names(&mut clean_app);
+        assert!(
+            clean_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+
+        // Confirm state displays archive + Confirm install + Cancel.
+        clean_app.update_action = UpdateActionState::ConfirmInstall(report);
+        let confirm_names = render_updates_dialog_names(&mut clean_app);
+        assert!(confirm_names.iter().any(|name| name == "Confirm install"));
+        assert!(confirm_names.iter().any(|name| name == "Cancel"));
+
+        // Package-manager deferral hides direct install and shows manager guidance.
+        clean_app.update_action = UpdateActionState::Ready(sample_update_report(
+            UpdateAvailability::UpdateAvailable,
+            Some(crate::updater::PackageManager::Homebrew),
+        ));
+        let brew_names = render_updates_dialog_names(&mut clean_app);
+        assert!(
+            brew_names
+                .iter()
+                .any(|name| name.contains("brew upgrade noter"))
+        );
+        assert!(
+            !brew_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+    }
+
+    #[test]
+    fn poll_update_action_transitions_checking_and_installing_channels() {
+        let mut app = NoterApp::default();
+        let (check_tx, check_rx) = std::sync::mpsc::channel();
+        app.update_action = UpdateActionState::Checking(check_rx);
+        check_tx
+            .send(Ok(sample_update_report(
+                UpdateAvailability::AlreadyCurrent,
+                None,
+            )))
+            .expect("send check report");
+        app.poll_update_action();
+        assert!(matches!(app.update_action, UpdateActionState::Ready(_)));
+
+        let (install_tx, install_rx) = std::sync::mpsc::channel();
+        app.update_action = UpdateActionState::Installing(install_rx);
+        install_tx
+            .send(Err("checksum mismatch".to_owned()))
+            .expect("send install failure");
+        app.poll_update_action();
+        assert!(matches!(
+            app.update_action,
+            UpdateActionState::Failed(ref msg) if msg == "checksum mismatch"
+        ));
     }
 }

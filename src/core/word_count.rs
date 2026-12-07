@@ -102,7 +102,7 @@ pub fn count_words_rope_byte_range(rope: &Rope, range: Range<usize>) -> usize {
     }
     let start_char = rope.byte_to_char(start);
     let end_char = rope.byte_to_char(end);
-    if start_char >= end_char {
+    if start_char == end_char {
         return 0;
     }
     let mut counter = WordCounter::default();
@@ -191,12 +191,7 @@ impl WordCountTracker {
         let selection_delay = self.pending_selection.as_ref().map(|pending| {
             WORD_COUNT_IDLE_DELAY.saturating_sub(now.saturating_duration_since(pending.since))
         });
-        match (total_delay, selection_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        total_delay.or(selection_delay)
     }
 
     /// Observes the active document and selection, recounting synchronously for
@@ -224,12 +219,7 @@ impl WordCountTracker {
         let total_words = self.total.as_ref().map(|cached| cached.words);
         let selected_words = self.selection_words_for(document_serial, revision, rope, selection);
         let label = total_words.map(|total| format_word_count(total, selected_words));
-        let retry_after = match (total_delay, selection_delay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        let retry_after = total_delay.or(selection_delay);
 
         WordCountSnapshot { label, retry_after }
     }
@@ -623,5 +613,107 @@ mod tests {
             tracker.pending_delay(edit_time + WORD_COUNT_IDLE_DELAY + Duration::from_millis(50)),
             None
         );
+    }
+
+    #[test]
+    fn tracker_resets_caches_and_handles_boundary_selections() {
+        let start = Instant::now();
+        let mut tracker = WordCountTracker::default();
+        let large_text = format!("{}z y x", "a ".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES / 2));
+        let rope = Rope::from_str(&large_text);
+        let rev2 = Revision::new(1);
+        let rev3 = Revision::new(2);
+
+        // Compute rev2 total so subsequent selection boundary tests run on cached total.
+        let _ = tracker.observe(1, rev2, &rope, Selection::caret(0), start);
+        let ready = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::caret(0),
+            start + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(ready.label.as_deref(), Some("32771 words"));
+
+        // Partial selections near the start or end (not the exact full document) count only the slice.
+        let trim_start = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::new(2, rope.len_bytes()),
+            start + Duration::from_millis(500),
+        );
+        assert_eq!(trim_start.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+        let trim_start_done = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::new(2, rope.len_bytes()),
+            start + Duration::from_millis(500) + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(
+            trim_start_done.label.as_deref(),
+            Some("32770 of 32771 words")
+        );
+
+        let trim_end = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::new(0, rope.len_bytes() - 1),
+            start + Duration::from_millis(800),
+        );
+        assert_eq!(trim_end.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+        let trim_end_done = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::new(0, rope.len_bytes() - 1),
+            start + Duration::from_millis(800) + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(trim_end_done.label.as_deref(), Some("32770 of 32771 words"));
+
+        // Reverting to cached rev2 clears pending_total and pending_selection.
+        let t0 = start + Duration::from_millis(1200);
+        let _ = tracker.observe(
+            1,
+            rev3,
+            &rope,
+            Selection::new(0, WORD_COUNT_IMMEDIATE_MAX_BYTES + 2),
+            t0,
+        );
+        let reverted = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            Selection::new(0, rope.len_bytes() - 1),
+            t0 + Duration::from_millis(120),
+        );
+        assert_eq!(reverted.retry_after, None);
+        assert_eq!(tracker.pending_delay(t0 + Duration::from_millis(120)), None);
+
+        // Switching to a new large document serial resets stale total/selection caches instead of leaking them.
+        let new_doc = tracker.observe(
+            2,
+            Revision::INITIAL,
+            &rope,
+            Selection::caret(0),
+            t0 + Duration::from_millis(150),
+        );
+        assert_eq!(new_doc.label, None);
+        assert_eq!(new_doc.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+
+        // Explicit reset clears pending timers and cached counts.
+        tracker.reset();
+        assert_eq!(tracker.pending_delay(t0 + Duration::from_millis(150)), None);
+        let after_reset = tracker.observe(
+            2,
+            Revision::INITIAL,
+            &rope,
+            Selection::caret(0),
+            t0 + Duration::from_millis(160),
+        );
+        assert_eq!(after_reset.label, None);
+        assert_eq!(after_reset.retry_after, Some(WORD_COUNT_IDLE_DELAY));
     }
 }
