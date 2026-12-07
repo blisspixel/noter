@@ -34,8 +34,9 @@ fn frame(
     };
     *sequence += 1;
     let started = Instant::now();
-    let output = context.run_ui(input, |ui| app.show_editor(ui));
+    let mut output = context.run_ui(input, |ui| app.show_editor(ui));
     let elapsed = started.elapsed().as_nanos();
+    output.textures_delta.clear();
     assert_ne!(output.shapes.len(), 0);
     assert!(
         app.error_msg.is_none(),
@@ -257,10 +258,11 @@ fn assert_accessible_source(source: &str, fallback: Option<Vec<u8>>) {
         view: DocumentView::Text,
         ..NoterApp::default()
     };
-    let output = context.run_ui(egui::RawInput::default(), |ui| {
+    let mut output = context.run_ui(egui::RawInput::default(), |ui| {
         ui.set_width(320.0);
         app.show_editor(ui);
     });
+    output.textures_delta.clear();
     let update = output
         .platform_output
         .accesskit_update

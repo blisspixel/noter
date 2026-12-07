@@ -97,8 +97,8 @@ fn usage_errors_are_two_lines_and_file_errors_are_one_line() {
         assert!(stderr.ends_with("Try `noter --help`.\n"));
     }
     let temporary = tempfile::tempdir().expect("temporary directory");
-    let missing = temporary.path().join("missing-界\u{202e}\n.md");
-    let output = run_noter([missing.as_os_str()]);
+    let unsafe_missing = temporary.path().join("missing-界\u{202e}\n.md");
+    let output = run_noter([unsafe_missing.as_os_str()]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout.as_slice(), b"");
     let stderr = String::from_utf8(output.stderr).expect("valid stderr");
@@ -106,6 +106,83 @@ fn usage_errors_are_two_lines_and_file_errors_are_one_line() {
     assert!(stderr.starts_with("noter: cannot open"));
     assert!(!stderr.contains("Usage:"));
     assert!(!stderr.contains('\u{202e}'));
+
+    let missing = temporary.path().join("missing-note.md");
+    for arguments in [
+        vec![missing.as_os_str()],
+        vec![OsStr::new("--tui"), missing.as_os_str()],
+    ] {
+        let output = run_noter(arguments);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout.as_slice(), b"");
+        let stderr = String::from_utf8(output.stderr).expect("valid stderr");
+        assert_eq!(stderr.lines().count(), 1);
+        assert!(stderr.starts_with("noter: cannot open"));
+        assert!(stderr.contains("no such file."));
+        assert!(
+            stderr.contains("start noter without a file and use Save As, or create the file first")
+        );
+        assert!(!stderr.contains("Usage:"));
+    }
+}
+
+#[test]
+fn theme_cli_lists_built_ins_and_checks_valid_and_invalid_files() {
+    let list = run_noter(["theme", "list"]);
+    assert!(list.status.success(), "{list:?}");
+    let stdout = String::from_utf8(list.stdout).expect("valid stdout");
+    assert!(stdout.contains("Built-in themes:"));
+    assert!(stdout.contains("dark (Dark, dark slot)"));
+    assert!(stdout.contains("light (Light, light slot)"));
+    assert!(stdout.contains("green (Green Screen, dark slot)"));
+    assert!(stdout.contains("amber (Amber Screen, dark slot)"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid_path = dir.path().join("ocean-ink.toml");
+    std::fs::write(
+        &valid_path,
+        "schema = 1\nname = \"Ocean Ink\"\nslot = \"dark\"\nbg = \"#0f1722\"\nsurface = \"#162130\"\ntext = \"#e6eef8\"\nmuted = \"#9cb0c8\"\naccent = \"#74b2f0\"\nsuccess = \"#78d49a\"\nwarning = \"#e8c066\"\nerror = \"#ffb3ab\"\ninfo = \"#7bc7e4\"\nselection = \"#2b4f7a\"\n",
+    )
+    .expect("write valid theme");
+    let ok = run_noter([
+        OsStr::new("theme"),
+        OsStr::new("check"),
+        valid_path.as_os_str(),
+    ]);
+    assert!(ok.status.success(), "{ok:?}");
+    let ok_stdout = String::from_utf8(ok.stdout).expect("valid stdout");
+    assert!(ok_stdout.contains("ok: Ocean Ink (ocean-ink, dark slot)"));
+
+    let invalid_path = dir.path().join("low-contrast.toml");
+    std::fs::write(
+        &invalid_path,
+        "schema = 1\nname = \"Low Contrast\"\nbg = \"#141820\"\nsurface = \"#1c222d\"\ntext = \"#5d6574\"\nmuted = \"#a2aebf\"\naccent = \"#7fb2f0\"\nsuccess = \"#7cd493\"\nwarning = \"#ecc164\"\nerror = \"#ffb3aa\"\ninfo = \"#7ec8e3\"\nselection = \"#355a8a\"\n",
+    )
+    .expect("write invalid theme");
+    let fail = run_noter([
+        OsStr::new("theme"),
+        OsStr::new("check"),
+        invalid_path.as_os_str(),
+    ]);
+    assert_eq!(fail.status.code(), Some(2));
+    let fail_stderr = String::from_utf8(fail.stderr).expect("valid stderr");
+    assert_eq!(fail_stderr.lines().count(), 1);
+    assert!(fail_stderr.contains("text on bg"));
+    assert!(fail_stderr.contains("7.0:1"));
+}
+
+#[test]
+fn update_cli_help_and_invalid_arguments_do_not_require_network() {
+    let help = run_noter(["update", "--help"]);
+    assert!(help.status.success(), "{help:?}");
+    let stdout = String::from_utf8(help.stdout).expect("valid stdout");
+    assert!(stdout.contains("noter update [--check | --install]"));
+    assert!(stdout.contains("`--check` and `--install`"));
+
+    let invalid = run_noter(["update", "--bogus"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8(invalid.stderr).expect("valid stderr");
+    assert!(stderr.contains("`noter update` accepts only `--check` or `--install`"));
 }
 
 /// Runs Noter with no X11 or Wayland display and with standard streams that

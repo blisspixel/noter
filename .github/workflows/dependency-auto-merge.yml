@@ -1,0 +1,61 @@
+name: Dependency auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  dependabot:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    timeout-minutes: 10
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge for patch, minor, and security updates
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
+          steps.metadata.outputs.alert-state != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          DEP_NAME: ${{ steps.metadata.outputs.dependency-names }}
+          NEW_VER: ${{ steps.metadata.outputs.new-version }}
+          DEP_GROUP: ${{ steps.metadata.outputs.dependency-group }}
+        run: |
+          if [ -n "$DEP_GROUP" ] || [ -z "$NEW_VER" ]; then
+            subject="$PR_TITLE"
+          else
+            subject="Update ${DEP_NAME} to ${NEW_VER}"
+          fi
+          gh pr merge --auto --squash --subject "$subject" --body "" "$PR_URL"
+
+      - name: Open tracking issue for major dependency updates
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-major' &&
+          steps.metadata.outputs.alert-state == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          DEP_NAME: ${{ steps.metadata.outputs.dependency-names }}
+          NEW_VER: ${{ steps.metadata.outputs.new-version }}
+        run: |
+          title="Major dependency update: ${DEP_NAME} ${NEW_VER}"
+          existing="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq 'length')"
+          if [ "$existing" -eq 0 ]; then
+            body="Dependabot opened #${PR_NUMBER} (${PR_URL}) for a major update (${PR_TITLE}). Review breaking changes and merge manually once CI passes."
+            gh issue create --title "$title" --body "$body"
+          fi

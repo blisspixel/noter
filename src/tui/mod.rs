@@ -62,6 +62,7 @@ use noter::core::terminal_text::{
 use noter::core::undo::{
     HistoryApplyOutcome, HistoryError, HistoryLimits, HistoryRecordOutcome, UndoHistory,
 };
+use noter::core::word_count::WordCountTracker;
 use noter::error::NoterError;
 
 use crate::app::{DocumentView, LaunchOptions};
@@ -267,6 +268,9 @@ pub struct TuiSession {
     /// Session-long note that private recovery is off. Escape hides the line.
     /// Ctrl+R still shows the full reason.
     recovery_unavailable_hint: Option<String>,
+    document_serial: u64,
+    word_count: WordCountTracker,
+    word_count_label: Option<String>,
 }
 
 impl TuiSession {
@@ -334,7 +338,11 @@ impl TuiSession {
             external_retention: ExternalRetention::Clear,
             recovery_path_hint,
             recovery_unavailable_hint: None,
+            document_serial: 0,
+            word_count: WordCountTracker::default(),
+            word_count_label: None,
         };
+        session.sync_word_count(Instant::now());
         if options.initial_path.is_some() {
             session.recovery.defer_startup_offers();
             session.recovery.begin_fresh_identity();
@@ -345,6 +353,25 @@ impl TuiSession {
             session.recovery_unavailable_hint = Some(session.recovery.unavailable_message());
         }
         Ok(session)
+    }
+
+    /// Updates the cached status-bar word count and reports whether the label changed.
+    fn sync_word_count(&mut self, now: Instant) -> bool {
+        let snapshot = self.word_count.observe(
+            self.document_serial,
+            self.document.revision(),
+            self.document.rope(),
+            Selection::caret(self.caret_byte),
+            now,
+        );
+        let changed = self.word_count_label != snapshot.label;
+        self.word_count_label = snapshot.label;
+        changed
+    }
+
+    /// Returns the shortest delay until a deferred large-file word count should run.
+    fn word_count_delay(&self, now: Instant) -> Option<Duration> {
+        self.word_count.pending_delay(now)
     }
 
     /// Tells crash recovery whether the text now needs a private copy, after
@@ -446,16 +473,17 @@ impl TuiSession {
         let path_bytes = self
             .recovery
             .active_offer()
-            .map(|offer| offer.metadata().original_path().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|offer| offer.metadata().original_path().to_vec());
         match self.recovery.restore_active_offer() {
             Ok((mut document, selection)) => {
                 let notice =
                     crate::crash_recovery::bind_recovered_destination(&mut document, &path_bytes);
                 self.document = document;
+                self.document_serial = self.document_serial.wrapping_add(1);
                 self.save_durability = SaveDurabilityRisk::Clear;
                 self.caret_byte = selection.active();
                 self.history.reset(self.document.revision());
+                self.sync_word_count(Instant::now());
                 self.recovery.on_edited(&self.document, selection);
                 // Remaining offers stay on disk for a later untitled launch.
                 // Presenting the next one now would replace this text.
@@ -564,6 +592,7 @@ impl TuiSession {
                 }
                 self.recovery
                     .on_edited(&self.document, Selection::caret(self.caret_byte));
+                self.sync_word_count(Instant::now());
                 true
             }
             Err(error) => {
@@ -676,6 +705,7 @@ impl TuiSession {
             Ok(Some(outcome)) => {
                 self.caret_byte = outcome.selection().active();
                 self.sync_recovery();
+                self.sync_word_count(Instant::now());
                 self.set_status(done);
             }
             Ok(None) => self.set_status(nothing),
@@ -717,8 +747,7 @@ impl TuiSession {
         self.prompt_input = self
             .document
             .path()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|path| path.to_string_lossy().into_owned());
         self.prompt = PromptMode::SaveAs;
         SaveStep::AwaitingInput
     }
@@ -1195,6 +1224,7 @@ impl TuiSession {
     fn install_loaded_document(&mut self, document: Document) {
         let revision = document.revision();
         self.document = document;
+        self.document_serial = self.document_serial.wrapping_add(1);
         self.caret_byte = 0;
         self.scroll_row = 0;
         self.scroll_col = 0;
@@ -1210,6 +1240,7 @@ impl TuiSession {
         self.after_save = AfterSave::Stay;
         self.should_exit = false;
         self.sync_recovery();
+        self.sync_word_count(Instant::now());
         self.set_status(disk_conflict::LOADED);
     }
 
@@ -1300,13 +1331,11 @@ impl TuiSession {
                     cleanup_error.as_ref(),
                 ));
                 if error.message().contains("retained .noter-save siblings") {
-                    let parent = reservation
-                        .destination
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| std::path::Path::new("."));
                     self.last_save_retained_paths =
-                        noter::core::save::list_retained_save_siblings(parent).ok();
+                        noter::core::save::list_retained_save_siblings_for_destination(
+                            &reservation.destination,
+                        )
+                        .ok();
                 }
                 SaveStep::NotSaved
             }
@@ -1804,7 +1833,7 @@ const fn tone_role(tone: StatusTone) -> Role {
 }
 
 /// Returns the status line and the role that draws it.
-fn status_line(frame: &Frame<'_>) -> (String, Role) {
+fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
     let &Frame {
         session,
         text,
@@ -1825,6 +1854,21 @@ fn status_line(frame: &Frame<'_>) -> (String, Role) {
     }
     if let Some(hint) = &session.recovery_path_hint {
         return (format!(" {hint}"), Role::BarStrong);
+    }
+    if let Some(words) = &session.word_count_label {
+        let with_words = format!(
+            " Ln {}, Col {}  │  {}  │  {} B  │  {} L  │  {}  │  {} ",
+            caret_line + 1,
+            caret_column + 1,
+            words,
+            text.len(),
+            table.len(),
+            session.document.encoding().status_label(),
+            session.document.line_endings().status_label()
+        );
+        if display_width(&with_words) <= columns {
+            return (with_words, Role::BarStrong);
+        }
     }
     (
         format!(
@@ -1897,7 +1941,7 @@ pub fn render_frame(session: &TuiSession, cols: u16, rows: u16) -> String {
 
     push_viewport(&mut out, &frame, columns, height, paint);
 
-    let (status, status_role) = status_line(&frame);
+    let (status, status_role) = status_line(&frame, columns);
     push_bar(&mut out, &status, columns, paint, status_role);
     out.push_str("\r\n");
     push_legends(&mut out, columns, paint);
@@ -2466,6 +2510,9 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
         let wait = session
             .recovery_delay()
             .map_or(IDLE_TICK, |delay| delay.min(IDLE_TICK));
+        let wait = session
+            .word_count_delay(Instant::now())
+            .map_or(wait, |delay| delay.min(wait));
         let wait = decoder
             .escape_delay(Instant::now())
             .map_or(wait, |delay| delay.min(wait));
@@ -2476,9 +2523,9 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
                 break;
             }
             let events = decoder.feed(&buffer[..read]);
-            // These adapters still block in read, so preserve their existing
-            // immediate Escape behavior until they support timed input.
-            #[cfg(not(unix))]
+            // Unsupported adapters still block in read, so preserve their
+            // existing immediate Escape behavior until they support timed input.
+            #[cfg(not(any(unix, windows)))]
             let events = {
                 let mut events = events;
                 events.extend(decoder.finish_escape());
@@ -2488,7 +2535,8 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
         } else {
             let (events, redraw) = finish_idle_input_wait(&mut decoder, Instant::now, || {
                 let reported = session.tick_recovery();
-                session.expire_status() || reported
+                let words_updated = session.sync_word_count(Instant::now());
+                session.expire_status() || reported || words_updated
             });
             needs_frame |= redraw;
             events
@@ -3455,15 +3503,13 @@ mod tests {
 
     fn recovery_record_paths(store: &std::path::Path) -> Vec<std::path::PathBuf> {
         let records = crate::crash_recovery::recovery_store_root_for_test(store).join("records");
-        std::fs::read_dir(records)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "rec"))
-                    .collect()
-            })
-            .unwrap_or_default()
+        std::fs::read_dir(records).map_or_default(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "rec"))
+                .collect()
+        })
     }
 
     /// Changes the platform change token without changing bytes.
@@ -4092,7 +4138,7 @@ mod tests {
         let lines = save_warnings::lines(&session, 120);
         let review = lines.join("\n");
         let flat = review.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flat.contains("already has 8 earlier versions kept by Noter"));
+        assert!(flat.contains("already has 8 earlier versions of `note.txt` kept by Noter"));
         assert!(flat.contains(sibling_name));
 
         // Subsequent committed save clears the error and retained paths
@@ -4987,8 +5033,7 @@ mod tests {
         session
             .status_message
             .as_ref()
-            .map(|(message, _)| message.clone())
-            .unwrap_or_default()
+            .map_or_default(|(message, _)| message.clone())
     }
 
     #[cfg(unix)]
@@ -6003,5 +6048,33 @@ mod tests {
         session.last_save_retained_paths = Some(vec![PathBuf::from("stale.tmp")]);
         session.set_save_error("Not saved: target is a directory");
         assert!(session.last_save_retained_paths.is_none());
+    }
+
+    #[test]
+    fn status_bar_shows_word_count_matching_core_and_drops_first_when_narrow() {
+        let mut session = untitled();
+        session.insert_str("# Heading\n\nHello 世界 world");
+
+        let standard = strip_own_sequences(&render_frame(&session, 80, 24));
+        assert!(
+            standard.contains("5 words"),
+            "80-column terminal status bar should show `5 words`: {standard}"
+        );
+        for line in standard.lines() {
+            assert!(
+                display_width(line) <= 80,
+                "every 80-column row must fit within 80 cells: {line:?}"
+            );
+        }
+
+        // When space is tight, the word count drops first while keeping position, size, and EOL.
+        let narrow = strip_own_sequences(&render_frame(&session, 52, 24));
+        assert!(
+            !narrow.contains("5 words"),
+            "narrow status bar should drop word count first: {narrow}"
+        );
+        assert!(narrow.contains("Ln 3, Col 17"));
+        assert!(narrow.contains("UTF-8"));
+        assert!(narrow.contains("LF"));
     }
 }

@@ -454,11 +454,24 @@ root. Use that same root for future updates and uninstallation.
 
 ## Current update actions
 
-`Help > Check for Updates` and `noter update` open the same local status dialog.
-The current dialog explains that Noter does not check in the background and can
-open the GitHub releases page only after an explicit user action. It does not
-query an API, download an artifact, or replace the application. When that
-window cannot open, `noter update` prints the same status and exits.
+`Help > Check for Updates...` and `noter update` open the update dialog locally
+without making any network request. Clicking **Check for updates** (or running
+`noter update --check` from a terminal) sends one minimal HTTPS request to
+GitHub Releases with no telemetry, cookies, document data, or installation
+identifier, and displays the running version, latest release, and release notes
+link.
+
+Installing requires an explicit second confirmation (`Confirm install` in the
+window, or `noter update --install` with a `y/N` confirmation prompt in the
+terminal). Installation is blocked in the window while a document has unsaved
+changes, and defers to Homebrew, the system package manager, or the Windows MSI
+when running from a managed install location. Confirmed installs download the
+matching archive and its `.sha256` sidecar over HTTPS TLS 1.2+, verify the
+SHA-256 digest before extraction, verify the staged binary's `--version`, and
+replace the executable atomically. Any cancellation or verification failure
+leaves the current installation unchanged. When a graphical display cannot open,
+`noter update` (without `--check` or `--install`) prints the local update status
+and exits without making any network request.
 
 A session started by `noter update` names its window `Update status - Noter`
 until the status is closed, so the command is not mistaken for a blank editor.

@@ -1298,6 +1298,7 @@ fn byte_range_from_char_range(
 
 #[cfg(test)]
 mod tests {
+    use crate::HeadlessRunUiExt;
     use std::ops::Range;
 
     use super::{
@@ -1405,13 +1406,13 @@ mod tests {
 
     fn sanitize_event(event: egui::Event) -> egui::Event {
         let context = egui::Context::default();
-        let id = egui::Id::new("bounded-event-test");
+        let id = egui::Id::unique("bounded-event-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let mut sanitized = None;
         let mut input = egui::RawInput::default();
         input.events.push(event);
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(sanitize_bounded_text_events(ui, id, "", 3));
             sanitized = ui.input(|input| input.events.first().cloned());
         });
@@ -1435,7 +1436,7 @@ mod tests {
 
         let mut retained = Vec::new();
         let mut deferred = Vec::new();
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             deferred = take_events_after_ime_terminal(ui, true, false);
             retained = ui.input(|input| input.events.clone());
         });
@@ -1457,7 +1458,7 @@ mod tests {
         let mut isolated = None;
         let mut retained = Vec::new();
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             isolated = isolate_active_ime_commit(ui, true);
             retained = ui.input(|input| input.events.clone());
         });
@@ -1489,7 +1490,7 @@ mod tests {
 
     fn sanitized_preedit_range(events: Vec<egui::Event>) -> Option<Range<usize>> {
         let context = egui::Context::default();
-        let id = egui::Id::new("ime-selection-invalidation-test");
+        let id = egui::Id::unique("ime-selection-invalidation-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let input = egui::RawInput {
             events,
@@ -1497,7 +1498,7 @@ mod tests {
         };
         let mut active_range = None;
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(!sanitize_bounded_text_events(ui, id, "", 4));
             active_range = ui.input(|input| match input.events.last() {
                 Some(egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -1518,7 +1519,7 @@ mod tests {
         lock_focus: bool,
     ) -> (String, bool) {
         let context = egui::Context::default();
-        let id = egui::Id::new("bounded-buffer-editor-test");
+        let id = egui::Id::unique("bounded-buffer-editor-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let mut state = egui::TextEdit::load_state(&context, id).unwrap_or_default();
         state
@@ -1535,7 +1536,7 @@ mod tests {
         };
         let mut value = initial.to_owned();
         let mut was_limited = false;
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             let mut buffer = BoundedTextBuffer::new(&mut value, maximum);
             let editor = egui::TextEdit::multiline(&mut buffer)
                 .id(id)
@@ -1598,14 +1599,14 @@ mod tests {
     #[test]
     fn unfocused_editor_leaves_another_controls_input_untouched() {
         let context = egui::Context::default();
-        let editor_id = egui::Id::new("unfocused-editor");
-        context.memory_mut(|memory| memory.request_focus(egui::Id::new("focused-control")));
+        let editor_id = egui::Id::unique("unfocused-editor");
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique("focused-control")));
         let mut input = egui::RawInput::default();
         input
             .events
             .push(egui::Event::Paste("oversized".to_owned()));
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(!sanitize_bounded_text_events(ui, editor_id, "full", 4));
             assert_eq!(
                 ui.input(|input| input.events.first().cloned()),
@@ -1617,12 +1618,12 @@ mod tests {
     #[test]
     fn navigation_only_input_needs_no_document_or_cursor_scan() {
         let context = egui::Context::default();
-        let editor_id = egui::Id::new("navigation-only-editor");
+        let editor_id = egui::Id::unique("navigation-only-editor");
         context.memory_mut(|memory| memory.request_focus(editor_id));
         let mut input = egui::RawInput::default();
         input.events.push(key(egui::Key::ArrowRight));
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(!sanitize_bounded_text_events(ui, editor_id, "", 64 << 20));
         });
     }
@@ -1655,7 +1656,7 @@ mod tests {
     #[test]
     fn ordinary_ime_preedit_preserves_its_active_subrange() {
         let context = egui::Context::default();
-        let id = egui::Id::new("ime-active-range-test");
+        let id = egui::Id::unique("ime-active-range-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -1663,7 +1664,7 @@ mod tests {
             active_range_chars: Some(0..1),
         }));
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(!sanitize_bounded_text_events(ui, id, "", 4));
             let active_range = ui.input(|input| match &input.events[0] {
                 egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -1766,7 +1767,7 @@ mod tests {
     #[test]
     fn navigation_before_ime_preedit_drops_an_unprovable_active_subrange() {
         let context = egui::Context::default();
-        let id = egui::Id::new("ime-navigation-range-test");
+        let id = egui::Id::unique("ime-navigation-range-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let mut state = egui::TextEdit::load_state(&context, id).unwrap_or_default();
         state
@@ -1787,7 +1788,7 @@ mod tests {
             ..Default::default()
         };
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(!sanitize_bounded_text_events(ui, id, "aé", 4));
             let active_range = ui.input(|input| match &input.events[1] {
                 egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -1832,10 +1833,10 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> String {
         let context = egui::Context::default();
-        let id = egui::Id::new("serialized-projected-newline-matrix");
+        let id = egui::Id::unique("serialized-projected-newline-matrix");
         let mut source = format!("a{}b", ending.as_str());
         let insertion_context = context_for(&source);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let mut buffer = ProjectedTextBuffer::new(&mut source, 64, insertion_context);
             ui.add(egui::TextEdit::multiline(&mut buffer).id(id));
         });
@@ -1856,7 +1857,7 @@ mod tests {
                 })],
                 ..Default::default()
             };
-            let _ = context.run_ui(preedit, |ui| {
+            let _ = context.run_headless_ui(preedit, |ui| {
                 assert_eq!(take_events_after_ime_terminal(ui, true, false).len(), 0);
                 assert!(!sanitize_projected_text_events(
                     ui,
@@ -1882,7 +1883,7 @@ mod tests {
                 ..Default::default()
             };
             let mut deferred = Vec::new();
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 deferred = take_events_after_ime_terminal(ui, true, active);
                 assert!(!sanitize_projected_text_events(
                     ui,
@@ -1906,7 +1907,7 @@ mod tests {
     ) -> (String, Option<Range<usize>>) {
         let source = "x\r\n";
         let context = egui::Context::default();
-        let id = egui::Id::new("projected-preedit-sanitizer-test");
+        let id = egui::Id::unique("projected-preedit-sanitizer-test");
         context.memory_mut(|memory| memory.request_focus(id));
         let mut state = egui::TextEdit::load_state(&context, id).unwrap_or_default();
         state
@@ -1924,7 +1925,7 @@ mod tests {
         };
         let mut sanitized = None;
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             let insertion_context = context_for(source);
             assert!(!sanitize_projected_text_events(
                 ui,
@@ -1983,10 +1984,10 @@ mod tests {
     fn projected_text_edit_accepts_mapped_crlf_ime_ranges_without_invalid_cursors() {
         for (original, expected) in [(0..1, 0..1), (1..3, 1..2), (3..5, 2..4)] {
             let context = egui::Context::default();
-            let id = egui::Id::new(("projected-preedit-widget-test", original.start));
+            let id = egui::Id::unique(("projected-preedit-widget-test", original.start));
             let mut source = "x\r\n".to_owned();
             let insertion_context = context_for(&source);
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 let mut buffer = ProjectedTextBuffer::new(&mut source, 64, insertion_context);
                 ui.add(egui::TextEdit::multiline(&mut buffer).id(id));
             });
@@ -2007,7 +2008,7 @@ mod tests {
             };
             let mut sanitized_range = None;
 
-            let output = context.run_ui(input, |ui| {
+            let output = context.run_headless_ui(input, |ui| {
                 assert!(!sanitize_projected_text_events(
                     ui,
                     id,
@@ -2054,10 +2055,10 @@ mod tests {
         ] {
             for payload in ["\n", "\r", "\r\n"] {
                 let context = egui::Context::default();
-                let id = egui::Id::new(("newline-only-ime-commit", source, payload));
+                let id = egui::Id::unique(("newline-only-ime-commit", source, payload));
                 let mut actual = source.to_owned();
                 let insertion_context = context_for(&actual);
-                let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                     let mut buffer = ProjectedTextBuffer::new(&mut actual, 64, insertion_context);
                     ui.add(egui::TextEdit::multiline(&mut buffer).id(id));
                 });
@@ -2074,7 +2075,7 @@ mod tests {
                     ..Default::default()
                 };
 
-                let _ = context.run_ui(input, |ui| {
+                let _ = context.run_headless_ui(input, |ui| {
                     assert!(!sanitize_projected_text_events(
                         ui,
                         id,
@@ -2098,10 +2099,10 @@ mod tests {
     #[test]
     fn projected_sanitizer_cancels_a_newline_terminal_rejected_by_crlf_ceiling() {
         let context = egui::Context::default();
-        let id = egui::Id::new("rejected-newline-ime-terminal");
+        let id = egui::Id::unique("rejected-newline-ime-terminal");
         let source = "a\r\nb";
         let insertion_context = context_for(source);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let mut draft = source.to_owned();
             let mut buffer = ProjectedTextBuffer::new(&mut draft, source.len(), insertion_context);
             ui.add(egui::TextEdit::multiline(&mut buffer).id(id));
@@ -2119,7 +2120,7 @@ mod tests {
             ..Default::default()
         };
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert_eq!(
                 focused_ime_frame_state(ui, id, true),
                 ImeFrameState::Committed
@@ -2156,10 +2157,11 @@ mod tests {
                 ],
             ] {
                 let context = egui::Context::default();
-                let id = egui::Id::new(("deduplicated-newline-ime-commit", payload, events.len()));
+                let id =
+                    egui::Id::unique(("deduplicated-newline-ime-commit", payload, events.len()));
                 let mut source = "a\r\nb".to_owned();
                 let insertion_context = context_for(&source);
-                let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                     let mut buffer = ProjectedTextBuffer::new(&mut source, 64, insertion_context);
                     ui.add(egui::TextEdit::multiline(&mut buffer).id(id));
                 });
@@ -2176,7 +2178,7 @@ mod tests {
                     ..Default::default()
                 };
 
-                let _ = context.run_ui(input, |ui| {
+                let _ = context.run_headless_ui(input, |ui| {
                     assert_eq!(take_events_after_ime_terminal(ui, true, false).len(), 0);
                     assert!(!sanitize_projected_text_events(
                         ui,

@@ -21,6 +21,30 @@ mod markdown_ui;
 mod save_status;
 mod theme;
 mod tui;
+mod updater;
+mod user_themes;
+
+#[cfg(test)]
+pub(crate) trait HeadlessRunUiExt {
+    fn run_headless_ui(
+        &self,
+        new_input: eframe::egui::RawInput,
+        run_ui: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput;
+}
+
+#[cfg(test)]
+impl HeadlessRunUiExt for eframe::egui::Context {
+    fn run_headless_ui(
+        &self,
+        new_input: eframe::egui::RawInput,
+        run_ui: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput {
+        let mut output = self.run_ui(new_input, run_ui);
+        output.textures_delta.clear();
+        output
+    }
+}
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -30,7 +54,7 @@ use noter::core::file_observation::preflight_regular_file;
 use noter::core::terminal_text::escaped_cli_path;
 use theme::AppTheme;
 
-const HELP: &str = "Noter\n\nUsage:\n  noter [OPTIONS] [--] [FILE]\n  noter update\n\nOptions:\n  --gui            open a desktop window\n  --tui            open the terminal editor\n  --theme NAME     startup theme: system, light, dark, green, amber\n  --view NAME      text (exact source) or markdown\n  -h, --help       show this help\n  -V, --version    show the version\n\nWindow defaults: saved theme or System; view follows the file type.\nThe terminal follows the host colors and ignores --theme.\nIt starts in Text Mode. A non-empty NO_COLOR turns color off.\nFILE must name an existing readable file; Noter never creates it for you.\n`noter update` shows the local update status and makes no network request.\nOption values are case-insensitive.\n\nWithout --gui or --tui, Noter opens a window. On non-macOS Unix, such as\nLinux or BSD, with no DISPLAY, WAYLAND_DISPLAY, or WAYLAND_SOCKET and a\nterminal on standard input and output, it opens the terminal interface\ninstead. `noter update` prints its status whenever that window cannot open.\nA missing display with no terminal, or a named display that cannot be\nreached, prints a short explanation instead of a toolkit error. `--gui`\ndoes not open the terminal interface when no display is available.";
+const HELP: &str = "Noter\n\nUsage:\n  noter [OPTIONS] [--] [FILE]\n  noter theme list\n  noter theme check FILE\n  noter update [--check | --install]\n\nOptions:\n  --gui            open a desktop window\n  --tui            open the terminal editor\n  --theme NAME     startup theme: system, light, dark, green, amber\n  --view NAME      text (exact source) or markdown\n  -h, --help       show this help\n  -V, --version    show the version\n\nWindow defaults: saved theme or Dark; view follows the file type.\nThe terminal follows the host colors and ignores --theme.\nIt starts in Text Mode. A non-empty NO_COLOR turns color off.\nFILE must name an existing readable file; Noter never creates it for you.\n`noter theme list` and `noter theme check FILE` inspect local theme files.\n`noter update` shows update status locally; `--check` and `--install`\nexplicitly check or install verified GitHub releases only when asked.\nOption values are case-insensitive.\n\nWithout --gui or --tui, Noter opens a window. On non-macOS Unix, such as\nLinux or BSD, with no DISPLAY, WAYLAND_DISPLAY, or WAYLAND_SOCKET and a\nterminal on standard input and output, it opens the terminal interface\ninstead. `noter update` prints its status whenever that window cannot open.\nA missing display with no terminal, or a named display that cannot be\nreached, prints a short explanation instead of a toolkit error. `--gui`\ndoes not open the terminal interface when no display is available.";
 const THEME_ERROR_VALUES: &str = "system, light, dark, green, or amber";
 
 fn main() -> eframe::Result {
@@ -55,6 +79,48 @@ fn main() -> eframe::Result {
                 std::io::stdout().lock(),
                 &format!("noter {}", env!("CARGO_PKG_VERSION")),
             );
+            return Ok(());
+        }
+        LaunchRequest::ThemeList => {
+            write_line(std::io::stdout().lock(), &format_theme_list());
+            return Ok(());
+        }
+        LaunchRequest::ThemeCheck(path) => match user_themes::load_user_theme_file(&path) {
+            Ok(theme) => {
+                write_line(
+                    std::io::stdout().lock(),
+                    &format!(
+                        "ok: {} ({}, {} slot)",
+                        theme.name,
+                        theme.slug,
+                        theme.slot.as_str()
+                    ),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                write_line(std::io::stderr().lock(), &format!("noter: {error}"));
+                std::process::exit(2);
+            }
+        },
+        LaunchRequest::UpdateCheck => match updater::check_for_updates() {
+            Ok(report) => {
+                write_line(
+                    std::io::stdout().lock(),
+                    &updater::format_check_report(&report),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                write_line(std::io::stderr().lock(), &format!("noter: {error}"));
+                std::process::exit(1);
+            }
+        },
+        LaunchRequest::UpdateInstall => {
+            if let Err(error) = run_cli_update_install() {
+                write_line(std::io::stderr().lock(), &format!("noter: {error}"));
+                std::process::exit(1);
+            }
             return Ok(());
         }
     };
@@ -187,31 +253,181 @@ fn write_line(mut writer: impl std::io::Write, message: &str) {
     let _ = writeln!(writer, "{message}");
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum LaunchRequest {
     Run(LaunchOptions),
     Help,
     Version,
+    ThemeList,
+    ThemeCheck(PathBuf),
+    UpdateCheck,
+    UpdateInstall,
+}
+
+fn confirm_update_prompt(
+    reader: &mut impl std::io::BufRead,
+    writer: &mut impl std::io::Write,
+    version: &str,
+    archive_name: &str,
+) -> std::io::Result<bool> {
+    write!(
+        writer,
+        "Download, verify SHA-256, and install Noter {version} ({archive_name})? [y/N]: "
+    )?;
+    writer.flush()?;
+    let mut answer = String::new();
+    let read = reader.read_line(&mut answer)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    let trimmed = answer.trim();
+    Ok(trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes"))
+}
+
+fn run_cli_update_install() -> Result<(), String> {
+    let report = updater::check_for_updates()?;
+    write_line(
+        std::io::stdout().lock(),
+        &updater::format_check_report(&report),
+    );
+    if report.availability != updater::UpdateAvailability::UpdateAvailable {
+        return Ok(());
+    }
+    if let Some(manager) = report.managed_by {
+        return Err(manager.guidance().to_owned());
+    }
+    let asset = report.asset.ok_or_else(|| {
+        "No prebuilt release archive is available for this operating system and CPU.".to_owned()
+    })?;
+    let confirmed = confirm_update_prompt(
+        &mut std::io::stdin().lock(),
+        &mut std::io::stdout().lock(),
+        &report.latest.version,
+        asset.archive_name,
+    )
+    .map_err(|error| format!("Could not read update confirmation: {error}"))?;
+    if !confirmed {
+        write_line(
+            std::io::stdout().lock(),
+            "Update cancelled. Current installation was left unchanged.",
+        );
+        return Ok(());
+    }
+    let summary = updater::install_verified_update(&report)?;
+    write_line(std::io::stdout().lock(), &summary);
+    Ok(())
+}
+
+fn format_theme_list() -> String {
+    let mut lines = Vec::new();
+    lines.push("Built-in themes:".to_owned());
+    for built_in in theme::BuiltInTheme::ALL {
+        lines.push(format!(
+            "  {} ({}, {} slot)",
+            built_in.slug(),
+            built_in.label(),
+            built_in.default_slot().as_str()
+        ));
+    }
+    if let Some(dir) = user_themes::default_themes_dir() {
+        let scan = user_themes::scan_user_themes(&dir);
+        lines.push(format!("User themes ({}):", escaped_cli_path(&dir)));
+        if scan.themes.is_empty() && scan.errors.is_empty() {
+            lines.push("  (none)".to_owned());
+        } else {
+            for user in scan.themes {
+                lines.push(format!(
+                    "  {} ({}, {} slot)",
+                    user.slug,
+                    user.name,
+                    user.slot.as_str()
+                ));
+            }
+            for error in scan.errors {
+                lines.push(format!("  rejected: {error}"));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn parse_theme_subcommand(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<LaunchRequest, String> {
+    let Some(subcommand) = args.next() else {
+        return Err("`noter theme` requires `list` or `check FILE`".to_owned());
+    };
+    if subcommand == OsStr::new("-h") || subcommand == OsStr::new("--help") {
+        return Ok(LaunchRequest::Help);
+    }
+    if subcommand == OsStr::new("list") {
+        if args.next().is_some() {
+            return Err("`noter theme list` does not accept additional arguments".to_owned());
+        }
+        return Ok(LaunchRequest::ThemeList);
+    }
+    if subcommand == OsStr::new("check") {
+        let Some(path) = args.next() else {
+            return Err("`noter theme check` requires a theme file path".to_owned());
+        };
+        if path == OsStr::new("-h") || path == OsStr::new("--help") {
+            return Ok(LaunchRequest::Help);
+        }
+        if args.next().is_some() {
+            return Err("`noter theme check` accepts only one file path".to_owned());
+        }
+        return Ok(LaunchRequest::ThemeCheck(PathBuf::from(path)));
+    }
+    Err("`noter theme` expects `list` or `check FILE`".to_owned())
+}
+
+fn parse_update_subcommand(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<LaunchRequest, String> {
+    if let Some(argument) = args.next() {
+        // Asking a command what it does must never be the error case.
+        if argument == OsStr::new("-h") || argument == OsStr::new("--help") {
+            return Ok(LaunchRequest::Help);
+        }
+        if argument == OsStr::new("--check") {
+            if args.next().is_some() {
+                return Err(
+                    "`noter update --check` does not accept additional arguments".to_owned(),
+                );
+            }
+            return Ok(LaunchRequest::UpdateCheck);
+        }
+        if argument == OsStr::new("--install") {
+            if args.next().is_some() {
+                return Err(
+                    "`noter update --install` does not accept additional arguments".to_owned(),
+                );
+            }
+            return Ok(LaunchRequest::UpdateInstall);
+        }
+        return Err("`noter update` accepts only `--check` or `--install`".to_owned());
+    }
+    Ok(LaunchRequest::Run(LaunchOptions {
+        show_updates: true,
+        ..LaunchOptions::default()
+    }))
 }
 
 fn parse_launch_request(args: impl IntoIterator<Item = OsString>) -> Result<LaunchRequest, String> {
     let mut args = args.into_iter().peekable();
     if args
         .peek()
+        .is_some_and(|argument| argument == OsStr::new("theme"))
+    {
+        args.next();
+        return parse_theme_subcommand(&mut args);
+    }
+    if args
+        .peek()
         .is_some_and(|argument| argument == OsStr::new("update"))
     {
         args.next();
-        if let Some(argument) = args.next() {
-            // Asking a command what it does must never be the error case.
-            if argument == OsStr::new("-h") || argument == OsStr::new("--help") {
-                return Ok(LaunchRequest::Help);
-            }
-            return Err("`noter update` does not accept additional arguments".to_owned());
-        }
-        return Ok(LaunchRequest::Run(LaunchOptions {
-            show_updates: true,
-            ..LaunchOptions::default()
-        }));
+        return parse_update_subcommand(&mut args);
     }
 
     let mut options = LaunchOptions::default();
@@ -445,7 +661,7 @@ fn check_document_argument(path: &Path) -> Result<(), String> {
 /// Describes a filesystem failure without leaking the operating-system code.
 fn open_failure(error: &std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file".to_owned(),
+        std::io::ErrorKind::NotFound => "no such file. Noter does not create files from the command line; start noter without a file and use Save As, or create the file first".to_owned(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
         _ => error.to_string(),
     }
@@ -815,7 +1031,36 @@ mod tests {
             Ok(LaunchRequest::Help)
         ));
         assert!(matches!(parse(&["update", "-h"]), Ok(LaunchRequest::Help)));
+        assert_eq!(
+            parse(&["update", "--check"]),
+            Ok(LaunchRequest::UpdateCheck)
+        );
+        assert_eq!(
+            parse(&["update", "--install"]),
+            Ok(LaunchRequest::UpdateInstall)
+        );
         assert!(parse(&["update", "note.md"]).is_err());
+
+        let mut cancelled_out = Vec::new();
+        assert!(
+            !confirm_update_prompt(
+                &mut std::io::Cursor::new("n\n"),
+                &mut cancelled_out,
+                "0.1.0-beta.2.3",
+                "noter.zip"
+            )
+            .expect("prompt succeeds")
+        );
+        let mut accepted_out = Vec::new();
+        assert!(
+            confirm_update_prompt(
+                &mut std::io::Cursor::new("yes\n"),
+                &mut accepted_out,
+                "0.1.0-beta.2.3",
+                "noter.zip"
+            )
+            .expect("prompt succeeds")
+        );
     }
 
     #[test]
@@ -844,8 +1089,12 @@ mod tests {
         let error = check_document_argument(&path).expect_err("a missing path must be refused");
 
         assert!(error.starts_with("cannot open `"));
-        assert!(error.ends_with(": no such file"));
+        assert!(error.contains(": no such file."));
+        assert!(
+            error.contains("start noter without a file and use Save As, or create the file first")
+        );
         assert!(error.contains("does-not-exist.md"));
+        assert_eq!(error.lines().count(), 1);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Local system fonts for characters the bundled fonts cannot draw.
 //!
 //! The window ships Inter and egui's default fonts, which cover Latin, Greek,
-//! Cyrillic, and emoji. Text in any other script would otherwise draw as
+//! Cyrillic. Text in any other script (including emoji) would otherwise draw as
 //! replacement boxes. When text arrives that contains such characters, a
 //! background thread looks through the operating system's own font
 //! directories, loads the first files that cover them, and gives those to
@@ -241,7 +241,7 @@ fn bundled_families() -> Vec<Vec<Coverage>> {
             definitions.families[family]
                 .iter()
                 .filter_map(|name| definitions.font_data.get(name))
-                .map(|data| Coverage::of(&data.font, data.index))
+                .map(|data| Coverage::of(data.font.as_ref().as_ref(), data.index))
                 .collect()
         })
         .collect()
@@ -551,8 +551,7 @@ fn rank_candidates(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     files.sort_by_cached_key(|path| {
         let stem = path
             .file_stem()
-            .map(|stem| stem.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|stem| stem.to_string_lossy().to_lowercase());
         let preferred = PREFERRED_STEMS
             .iter()
             .position(|name| stem == *name)
@@ -589,16 +588,16 @@ mod tests {
     }
 
     #[test]
-    fn bundled_fonts_cover_european_scripts_and_emoji_but_not_cjk() {
+    fn bundled_fonts_cover_european_scripts_but_not_cjk_or_emoji() {
         let resolver = Resolver::new(bundled_families(), Vec::new);
         assert_eq!(resolver.families.len(), 2);
-        for character in ['a', 'ß', 'Ω', 'Я', '😀'] {
+        for character in ['a', 'ß', 'Ω', 'Я'] {
             assert!(
                 resolver.drawable(character),
                 "{character} should be bundled"
             );
         }
-        for character in ['世', 'あ', '한', 'ع', 'ש', 'क', 'ก'] {
+        for character in ['世', 'あ', '한', 'ع', 'ש', 'क', 'ก', '😀'] {
             assert!(
                 !resolver.drawable(character),
                 "{character} should need a system font"

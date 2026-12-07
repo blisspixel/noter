@@ -34,10 +34,22 @@ pub fn not_committed_status(
 ) -> String {
     let is_retained_bound = error.message().contains("retained .noter-save siblings");
     let mut message = if is_retained_bound {
-        format!(
-            "Not saved. {} already has {} earlier versions kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As.",
-            folder_subject_label(destination),
-            noter::core::save::MAX_RETAINED_SAVE_SIBLINGS,
+        destination.file_name().map_or_else(
+            || {
+                format!(
+                    "Not saved. {} already has {} earlier versions kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As.",
+                    folder_subject_label(destination),
+                    noter::core::save::MAX_RETAINED_SAVE_SIBLINGS,
+                )
+            },
+            |file_name| {
+                format!(
+                    "Not saved. {} already has {} earlier versions of `{}` kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As.",
+                    folder_subject_label(destination),
+                    noter::core::save::MAX_RETAINED_SAVE_SIBLINGS,
+                    escaped_cli_path(Path::new(file_name)),
+                )
+            },
         )
     } else {
         format!(
@@ -227,13 +239,20 @@ mod tests {
 
         assert_eq!(
             status,
-            "Not saved. Folder `my_docs` already has 8 earlier versions kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As."
+            "Not saved. Folder `my_docs` already has 8 earlier versions of `note.txt` kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As."
         );
 
         let bare = Path::new("note.txt");
         let bare_status = not_committed_status(bare, &error, None);
         assert_eq!(
             bare_status,
+            "Not saved. The current directory already has 8 earlier versions of `note.txt` kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As."
+        );
+
+        let no_file_name = Path::new("");
+        let fallback_status = not_committed_status(no_file_name, &error, None);
+        assert_eq!(
+            fallback_status,
             "Not saved. The current directory already has 8 earlier versions kept by Noter (.noter-save-*.tmp). Check them and delete the ones you do not need, or use Save As."
         );
     }

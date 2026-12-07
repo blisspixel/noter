@@ -6,6 +6,56 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Add explicit, user-initiated GitHub release updates (`Help > Check for
+  Updates...`, `noter update --check`, and `noter update --install`) using
+  native HTTPS `curl` and `tar` with zero network client crates, pure-Rust
+  SHA-256 verification before extraction, staged `--version` verification,
+  dirty-document blocking, package-manager deferral, and zero background checks
+  or log files (#115).
+- Overhaul window themes: make Dark the clean-config default while preserving
+  existing `theme = "system"` preferences; add paired Dark and Light slots with
+  Appearance (`System`, `Dark`, `Light`) and Linux `Follow Omarchy`; unify all
+  built-in palettes into one `ThemePalette` shape and fail-closed validator
+  with accent hue checks and zero color literals outside palette values; load
+  declarative `<config dir>/noter/themes/<slug>.toml` user themes (16 KiB cap,
+  `schema = 1`, strict `#rrggbb`, unknown keys refused, live rescan without
+  restart); add hover/focus preview cards and "Open themes folder" in the Theme
+  menu plus `noter theme list` and `noter theme check FILE` (#78, #83).
+- Scope the eight-copy retained `.noter-save-*.tmp` limit per destination file
+  by tagging each sibling with a short BLAKE3 hash of the destination filename
+  while still counting legacy untagged siblings conservatively, so one note's
+  retained copies no longer block saving other notes in the same folder (#107).
+- Add an actionable next step to the missing-file CLI error in both window and
+  terminal launches while preserving Noter's strict no-auto-create contract and
+  one-line file-error format (#108).
+- Implement timed console input waiting on Windows (`WaitForSingleObject` plus
+  `PeekConsoleInputW` / `ReadConsoleInputW` draining non-VT records) so split
+  terminal Escape sequences wait up to 100 ms on Windows just as on Unix (#104).
+- Show shared Unicode word counts (`N words`, and `N of M words` with a
+  selection) in both the window and terminal status bars, counting alphanumeric
+  runs and individual CJK ideographs on the source text, deferring scans above
+  64 KiB until typing pauses for 200 ms, and dropping word count first in
+  narrow terminal layouts (#111).
+- Refresh `README.md` with clear Notepad-replacement positioning for plain text
+  and Markdown, replace the stale terminal CRT-theme claim with host terminal
+  colors and `NO_COLOR`, remove unmeasured speed claims, and move open
+  data-affecting defects into a dedicated Known issues section (#110).
+- Upgrade `eframe` to 0.38.0, `skrifa` to 0.50.0, and `rfd` to 0.18.0; adapt
+  screenshot capture, theme code-block visuals, Markdown focus preservation,
+  headless test frame cleanup, and font-fallback expectations for egui 0.38
+  removing bundled monochrome emoji fonts; and refresh `THIRD-PARTY-LICENSES.html`
+  and the README screenshots (#113).
+- Adopt the shared `agent-baseline v1` working agreement in `AGENTS.md` with
+  `CLAUDE.md` pointing directly to it (#117).
+- Pin Rust 1.100.1 solely in `rust-toolchain.toml` and read it dynamically in
+  CI workflows; remove redundant `package.homepage` and `rust-version`
+  duplication; add daily grouped Dependabot updates, a Dependabot auto-merge
+  workflow, and version comments on SHA-pinned actions; and remove
+  `cancel-in-progress: true` from CI and security-audit workflows (#116).
+- Collect Linux coverage once with `cargo llvm-cov --no-report` and enforce
+  both the 80 percent workspace gate (with `lcov.info`) and the 90 percent
+  trust-kernel gate via independent `cargo llvm-cov report --locked -p noter -p noter-platform`
+  passes (#114).
 - Upgrade `url` to 2.5.9 (RUSTSEC-2026-0592), `rustix` to 1.1.6
   (RUSTSEC-2026-0486), `pin-project-lite` to 0.2.19 (replacing yanked 0.2.17),
   and `form_urlencoded` to 1.2.3, and refresh `THIRD-PARTY-LICENSES.html`.

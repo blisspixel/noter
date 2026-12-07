@@ -217,8 +217,17 @@ struct Selection {
 }
 ```
 
-The status bar reports one-based logical line and Unicode-scalar column in v0.1.
-Pure caret policy for character, classic word token, logical line step, line
+The status bar reports one-based logical line, Unicode-scalar column, and word
+count (`N words`, or `N of M words` with a selection) in v0.1. Both the window
+and the terminal share `core::word_count`: contiguous runs of alphanumeric
+characters (`char::is_alphanumeric`) separated by non-alphanumeric characters
+each count as one word, and each Unicode CJK ideograph counts as one word on
+its own. Markdown Mode counts the exact source text. Documents and selections
+up to 64 KiB update synchronously; larger inputs defer recounting until typing
+pauses for 200 ms so keystrokes stay off the scan path. When terminal width is
+tight, the word count drops first so the 80-column status bar keeps position,
+size, encoding, and line endings visible. Pure caret policy for character,
+classic word token, logical line step, line
 home/end, and document endpoints lives in `core::navigation::move_caret` and
 returns validated UTF-8 byte offsets. Text Mode and the Markdown active-block
 editor apply word, Home/End, and document gestures through `keyboard_nav`
@@ -488,11 +497,15 @@ latest warning view; it is not a persistent artifact inventory. Closing the
 view removes no files. A second `x` asks to remove the latest verified
 single-link sibling. Removal opens that path again, requires the same identity
 and a link count of one, and deletes only through the open handle. Unix returns
-unsupported and leaves the file. A replaced name is not deleted. The destination
-directory may hold at most eight exact `.noter-save-<hex>.tmp` names. The next
-save refuses before creating another sibling, leaves the in-memory document
-unreplaced, and does not delete any existing sibling by name. Save As to
-another directory remains available. [#59](https://github.com/blisspixel/noter/issues/59) stays open
+unsupported and leaves the file. A replaced name is not deleted. Each
+destination file may accumulate at most eight retained
+`.noter-save-<tag>-<hex>.tmp` siblings tagged for its filename (plus any legacy
+untagged `.noter-save-<hex>.tmp` siblings in that folder), so one note's
+retained copies do not block saving other notes in the same folder. The next
+save for that file refuses before creating another sibling, leaves the
+in-memory document unreplaced, and does not delete any existing sibling by
+name. Save As to another directory remains available.
+[#59](https://github.com/blisspixel/noter/issues/59) stays open
 because portable Unix still cannot bind deletion to the verified object.
 Absent-file installation uses `RENAME_NOREPLACE` where
 available. Its no-overwrite hard-link fallback also retains the temporary name
@@ -1056,7 +1069,7 @@ Configuration has a versioned schema with conservative defaults:
 
 ```toml
 schema_version = 1
-theme = "system"
+theme = "dark"
 font_size = 15.0
 word_wrap = true
 show_line_numbers = false
@@ -1072,27 +1085,38 @@ Unknown fields are preserved where practical; invalid values are diagnosed and
 replaced individually rather than discarding the whole file. Config and recent
 files use the durable state-file writer. Recovery content never enters config.
 
-Theme preference is System, Light, Dark, Green Screen, or Amber Screen. The two
-specialty palettes use the dark rendering path and the same native shaping and
-fallback engine while selecting monospace application type, square controls,
-and a bounded static CRT glass overlay. The overlay contains at most 1,024
+Window theme settings hold an Appearance mode (`System`, `Dark`, or `Light`,
+defaulting to `Dark` on a clean configuration while preserving existing
+`theme = "system"` preferences) plus paired Dark and Light slots. Each slot can
+select any built-in theme (`Dark`, `Light`, `Green Screen`, `Amber Screen`),
+`Follow Omarchy` on Linux, or a declarative user theme file under
+`<config dir>/noter/themes/<slug>.toml`. Under `System`, desktop appearance
+changes swap between the configured Dark and Light slots live. The two CRT
+specialty palettes use the same native shaping and fallback engine while
+selecting monospace application type, square controls, and a bounded static CRT
+glass overlay derived from the palette. The overlay contains at most 1,024
 scanlines plus four fixed edge regions and one border; it is noninteractive and
-has no timer, document inspection, or network path. Returning to Light, Dark,
-or System restores proportional application type and the complete standard
-visual state instead of retaining specialty details. System changes are
-delivered by platform events where available and checked on focus elsewhere.
-Contrast, selection, focus, disabled state, and error state are tested, not
-selected only for appearance.
+has no timer, document inspection, or network path. Returning to a standard
+palette restores proportional application type and rounded controls without
+re-laying out the document.
 
-Specialty palettes are complete data values passed through one runtime
-validator. Primary, secondary, link, warning, error, selection, active-control,
-and outline contrast have explicit thresholds; every color must be opaque. A
-rejected extension reconstructs standard Dark visuals instead of applying a
-partial or unreadable palette. The future custom-theme loader is declarative
-and accepts no scripts, shaders, assets, URLs, commands, or behavior overrides.
+Every built-in and user theme produces one unified `ThemePalette` value checked
+by one runtime validator (`src/theme.rs`). Primary and strong text require 7:1
+against `bg`, save receipts require 7:1 against `surface` and `window`,
+secondary, accent, info, warning, error, selection, and raised/active control
+text require 4.5:1, control outlines require 3:1 against `surface`, and every
+color must be opaque. A rejected or missing theme falls back to the slot's
+built-in (`Dark` or `Light`) with a one-line notice instead of applying a
+partial or unreadable palette. User theme files (`src/user_themes.rs`) are
+purely declarative TOML (`schema = 1`, strict `#rrggbb`, 16 KiB size cap,
+unknown keys refused, strict slug validation, no scripts, shaders, assets,
+URLs, commands, or network access). The Theme menu rescans the folder without a
+restart, previews themes on hover or focus, and offers "Open themes folder";
+`noter theme list` and `noter theme check FILE` expose the same offline
+validator from the terminal.
 
 The window bundles Inter and keeps egui's default fonts, which cover Latin,
-Greek, Cyrillic, and emoji. Every other script comes from fonts already on the
+Greek, and Cyrillic. Emoji and every other script come from fonts already on the
 computer, loaded only when text needs them (`src/font_fallback.rs`). Coverage
 is tracked per font family, because the text editor draws in the monospace
 family, which does not include Inter. Opened and restored documents, inserted

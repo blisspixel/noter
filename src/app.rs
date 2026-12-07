@@ -33,6 +33,7 @@ use noter::core::save_recovery::{
 };
 use noter::core::search::SearchDirection;
 use noter::core::undo::{HistoryApplyOutcome, HistoryRecordOutcome, UndoHistory};
+use noter::core::word_count::WordCountTracker;
 use noter::error::NoterError;
 
 use crate::bounded_text_input::{
@@ -62,7 +63,12 @@ use crate::keyboard_nav::{
     modal_event_may_complete_action, resolve_navigation_gesture,
 };
 use crate::markdown_ui::{MarkdownEditor, MarkdownProjectionLimit, markdown_projection_limit};
-use crate::theme::{self, AppTheme, THEME_STORAGE_KEY};
+use crate::theme::{
+    self, AppTheme, BuiltInTheme, ThemeAppearance, ThemeChoice, ThemePalette, ThemePreferences,
+    ThemeSlot,
+};
+use crate::updater::{self, UpdateAvailability, UpdateCheckReport};
+use crate::user_themes::{self, UserTheme};
 
 #[cfg(test)]
 mod measurement;
@@ -130,7 +136,7 @@ impl DocumentView {
 /// the pair reads as a layout accident rather than one switch.
 const DOCUMENT_VIEW_BUTTON_WIDTH: f32 = 96.0;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub initial_path: Option<PathBuf>,
     pub theme: Option<AppTheme>,
@@ -581,6 +587,106 @@ impl SaveAttempt {
     }
 }
 
+#[derive(Default)]
+enum UpdateActionState {
+    #[default]
+    Idle,
+    Checking(std::sync::mpsc::Receiver<Result<UpdateCheckReport, String>>),
+    Ready(UpdateCheckReport),
+    ConfirmInstall(UpdateCheckReport),
+    Installing(std::sync::mpsc::Receiver<Result<String, String>>),
+    Installed(String),
+    Failed(String),
+}
+
+enum UpdateUiIntent {
+    TriggerCheck,
+    RequestConfirm(UpdateCheckReport),
+    CancelConfirm(UpdateCheckReport),
+    ConfirmInstall(UpdateCheckReport),
+}
+
+fn show_update_action_body(
+    ui: &mut egui::Ui,
+    state: &UpdateActionState,
+    document_dirty: bool,
+) -> Option<UpdateUiIntent> {
+    let mut intent = None;
+    match state {
+        UpdateActionState::Idle => {
+            if ui.button("Check for updates").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+        UpdateActionState::Checking(_) => {
+            ui.label("Checking GitHub releases...");
+        }
+        UpdateActionState::Ready(report) => {
+            ui.label(format!(
+                "Latest release: {} ({})",
+                report.latest.version, report.latest.tag
+            ));
+            ui.hyperlink_to("Open release notes", &report.latest.release_notes_url);
+            match report.availability {
+                UpdateAvailability::AlreadyCurrent => {
+                    ui.label("Already up to date.");
+                }
+                UpdateAvailability::AheadOfLatest => {
+                    ui.label("Running version is newer than the latest release.");
+                }
+                UpdateAvailability::UpdateAvailable => {
+                    if let Some(manager) = report.managed_by {
+                        ui.label(manager.guidance());
+                    } else if report.asset.is_none() {
+                        ui.label("No prebuilt binary archive is published for this platform.");
+                    } else if document_dirty {
+                        ui.label("Save or discard unsaved changes before installing an update.");
+                    } else if ui
+                        .button(format!("Install {}...", report.latest.tag))
+                        .clicked()
+                    {
+                        intent = Some(UpdateUiIntent::RequestConfirm(report.clone()));
+                    }
+                }
+            }
+            if ui.button("Check again").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+        UpdateActionState::ConfirmInstall(report) => {
+            ui.label(format!(
+                "Install Noter {} after verifying its SHA-256 checksum?",
+                report.latest.version
+            ));
+            if let Some(asset) = report.asset {
+                ui.label(format!("Archive: {}", asset.archive_name));
+            }
+            ui.hyperlink_to("Open release notes", &report.latest.release_notes_url);
+            ui.horizontal(|ui| {
+                if ui.button("Confirm install").clicked() {
+                    intent = Some(UpdateUiIntent::ConfirmInstall(report.clone()));
+                }
+                if ui.button("Cancel").clicked() {
+                    intent = Some(UpdateUiIntent::CancelConfirm(report.clone()));
+                }
+            });
+        }
+        UpdateActionState::Installing(_) => {
+            ui.label("Downloading and verifying SHA-256 checksum...");
+        }
+        UpdateActionState::Installed(summary) => {
+            ui.label(summary);
+        }
+        UpdateActionState::Failed(error) => {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button("Check for updates").clicked() {
+                intent = Some(UpdateUiIntent::TriggerCheck);
+            }
+        }
+    }
+    intent
+}
+
 /// Whether the local update status is showing, and what opened it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum UpdateStatusState {
@@ -648,6 +754,21 @@ impl RecoveryOffNotice {
     }
 }
 
+#[derive(Default)]
+struct ThemeMenuState {
+    slot: Option<ThemeSlot>,
+    was_open: bool,
+    open_this_frame: bool,
+    preview: Option<(ThemeSlot, ThemeChoice)>,
+    hovered_this_frame: Option<(ThemeSlot, ThemeChoice)>,
+}
+
+impl ThemeMenuState {
+    fn selected_slot(&self, fallback: ThemeSlot) -> ThemeSlot {
+        self.slot.unwrap_or(fallback)
+    }
+}
+
 pub struct NoterApp {
     text: String,
     text_ime_composition: Option<TextImeComposition>,
@@ -661,7 +782,14 @@ pub struct NoterApp {
     deferred_input_events: Vec<egui::Event>,
     deferred_blocking_modal_events: Vec<egui::Event>,
     view: DocumentView,
-    theme: AppTheme,
+    theme_prefs: ThemePreferences,
+    user_themes: Vec<UserTheme>,
+    theme_errors: Vec<String>,
+    theme_notice: Option<String>,
+    theme_menu: ThemeMenuState,
+    applied_crt_font: Option<bool>,
+    omarchy_colors: Option<desktop_session::SessionColors>,
+    themes_dir: Option<PathBuf>,
     text_wrap: TextWrap,
     editor_zoom: EditorZoom,
     pointer_zoom: PointerZoomAccumulator,
@@ -672,6 +800,7 @@ pub struct NoterApp {
     document_editor_serial: u64,
     markdown_issue_cache: Option<MarkdownIssueCache>,
     status_cache: Option<StatusCache>,
+    word_count: WordCountTracker,
     error_msg: Option<String>,
     /// Follow-up after a committed save. It is not a failed save.
     save_follow_up: Option<String>,
@@ -687,6 +816,7 @@ pub struct NoterApp {
     pending_recovery_reconciliation: Option<usize>,
     about_open: bool,
     updates: UpdateStatusState,
+    update_action: UpdateActionState,
     /// The last title handed to the window manager, so repeats are not resent.
     sent_window_title: Option<String>,
     pending_hard_link_save: Option<PendingHardLinkSave>,
@@ -738,7 +868,14 @@ impl NoterApp {
             deferred_input_events: Vec::new(),
             deferred_blocking_modal_events: Vec::new(),
             view: DocumentView::Text,
-            theme: AppTheme::System,
+            theme_prefs: ThemePreferences::default(),
+            user_themes: Vec::new(),
+            theme_errors: Vec::new(),
+            theme_notice: None,
+            theme_menu: ThemeMenuState::default(),
+            applied_crt_font: None,
+            omarchy_colors: None,
+            themes_dir: None,
             text_wrap: TextWrap::default(),
             editor_zoom: EditorZoom::default(),
             pointer_zoom: PointerZoomAccumulator::default(),
@@ -749,6 +886,7 @@ impl NoterApp {
             document_editor_serial: 0,
             markdown_issue_cache: None,
             status_cache: None,
+            word_count: WordCountTracker::default(),
             error_msg: None,
             save_follow_up: None,
             save_receipt: None,
@@ -760,6 +898,7 @@ impl NoterApp {
             pending_recovery_reconciliation: None,
             about_open: false,
             updates: UpdateStatusState::Closed,
+            update_action: UpdateActionState::Idle,
             sent_window_title: None,
             pending_hard_link_save: None,
             lifecycle: LifecycleState::default(),
@@ -791,22 +930,24 @@ impl NoterApp {
         theme::configure_styles(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        let selected_theme = options
-            .theme
-            .unwrap_or_else(|| AppTheme::from_storage(cc.storage));
-        selected_theme.apply(&cc.egui_ctx);
+        let theme_prefs = options.theme.map_or_else(
+            || ThemePreferences::from_storage(cc.storage),
+            AppTheme::into_preferences,
+        );
 
         let mut app = Self::with_crash_recovery(CrashRecoverySession::open_default());
         app.font_fallback = Some(FontFallback::new(cc.egui_ctx.clone()));
-        app.theme = selected_theme;
+        app.theme_prefs = theme_prefs;
+        app.themes_dir = user_themes::default_themes_dir();
         app.desktop_session.hold_session = options.screenshot_path.is_some();
-        // Session colors are a Linux file. Other platforms keep the theme that
-        // was just applied, including System's built-in light and dark pair.
+        app.refresh_user_themes(&cc.egui_ctx);
         if cfg!(target_os = "linux")
-            && app.theme == AppTheme::System
+            && app.uses_omarchy_session()
             && !app.desktop_session.hold_session
         {
             app.refresh_session_palette(&cc.egui_ctx, true);
+        } else {
+            app.apply_active_themes(&cc.egui_ctx);
         }
         app.text_wrap = TextWrap::from_storage(cc.storage);
         app.editor_zoom = EditorZoom::from_storage(cc.storage);
@@ -1701,7 +1842,7 @@ impl NoterApp {
             && self.document.path().is_some();
 
         let response =
-            egui::Modal::new(egui::Id::new("external-change-confirmation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("external-change-confirmation")).show(ctx, |ui| {
                 ui.set_min_width(440.0);
                 ui.set_max_width(560.0);
                 ui.heading("File changed on disk");
@@ -1764,7 +1905,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
         let response =
-            egui::Modal::new(egui::Id::new("external-change-overwrite-confirm")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("external-change-overwrite-confirm")).show(ctx, |ui| {
                 ui.set_min_width(440.0);
                 ui.set_max_width(560.0);
                 ui.heading("Replace the disk version?");
@@ -2371,6 +2512,8 @@ impl NoterApp {
         edit_command: &mut Option<EditCommand>,
         view_command: &mut Option<ViewCommandRequest>,
     ) {
+        self.theme_menu.open_this_frame = false;
+        self.theme_menu.hovered_this_frame = None;
         egui::Panel::top("menu_bar")
             .exact_size(MENU_BAR_HEIGHT)
             .show(ui, |ui| {
@@ -2420,13 +2563,16 @@ impl NoterApp {
                 );
                 self.show_top_controls(&mut controls_ui, expanded);
             });
+        self.finish_theme_menu_frame(ui.ctx());
     }
 
     fn show_top_controls(&mut self, ui: &mut egui::Ui, expanded: bool) {
         ui.spacing_mut().item_spacing.x = TOP_CONTROL_SPACING;
+        let resolved = ui.ctx().theme();
+        let compact_theme = self.active_theme_compact_label(resolved);
         if !expanded {
             self.show_document_mode_menu_button(ui);
-            let theme_label = format!("Theme: {}", self.theme.compact_label());
+            let theme_label = format!("Theme: {compact_theme}");
             self.show_theme_menu_button(ui, &theme_label);
             return;
         }
@@ -2444,7 +2590,7 @@ impl NoterApp {
             );
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::RadioButton,
+                    egui::Role::RadioButton,
                     true,
                     is_selected,
                     format!("{} Mode", view.label()),
@@ -2460,7 +2606,7 @@ impl NoterApp {
                 .text_style(egui::TextStyle::Button)
                 .weak(),
         );
-        self.show_theme_menu_button(ui, self.theme.compact_label());
+        self.show_theme_menu_button(ui, &compact_theme);
     }
 
     fn show_document_mode_menu_button(&mut self, ui: &mut egui::Ui) {
@@ -2471,23 +2617,19 @@ impl NoterApp {
                 self.show_document_mode_choices(ui);
             })
             .response;
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
     }
 
     fn show_theme_menu_button(&mut self, ui: &mut egui::Ui, label: &str) {
+        let full_label = self.active_theme_label(ui.ctx().theme());
         let response = ui
             .menu_button(label, |ui| {
-                ui.set_min_width(120.0);
+                ui.set_min_width(220.0);
                 self.show_theme_choices(ui);
             })
             .response;
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::ComboBox,
-                true,
-                format!("Theme: {}", self.theme.label()),
-            )
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Theme: {full_label}"))
         });
         response.on_hover_text("Choose the application theme");
     }
@@ -2815,15 +2957,446 @@ impl NoterApp {
         }
     }
 
+    fn active_theme_label(&self, resolved: egui::Theme) -> String {
+        if self.theme_prefs.appearance == ThemeAppearance::System
+            && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+            && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        {
+            return "System".to_owned();
+        }
+        match self.theme_prefs.active_choice(resolved) {
+            ThemeChoice::BuiltIn(built_in) => built_in.label().to_owned(),
+            ThemeChoice::Omarchy => "Follow Omarchy".to_owned(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slug.clone(), |theme| theme.name.clone()),
+        }
+    }
+
+    fn active_theme_compact_label(&self, resolved: egui::Theme) -> String {
+        if self.theme_prefs.appearance == ThemeAppearance::System
+            && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+            && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light)
+        {
+            return "System".to_owned();
+        }
+        match self.theme_prefs.active_choice(resolved) {
+            ThemeChoice::BuiltIn(built_in) => built_in.compact_label().to_owned(),
+            ThemeChoice::Omarchy => "Omarchy".to_owned(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slug.clone(), |theme| theme.name.clone()),
+        }
+    }
+
+    fn find_user_theme(&self, slug: &str) -> Option<&UserTheme> {
+        self.user_themes.iter().find(|theme| theme.slug == slug)
+    }
+
+    fn uses_omarchy_session(&self) -> bool {
+        self.theme_prefs.uses_omarchy()
+            || (self.theme_prefs.appearance == ThemeAppearance::System
+                && self.theme_prefs.dark_slot == ThemeChoice::BuiltIn(BuiltInTheme::Dark)
+                && self.theme_prefs.light_slot == ThemeChoice::BuiltIn(BuiltInTheme::Light))
+    }
+
+    const fn active_choice_for_render(&self, resolved: egui::Theme) -> &ThemeChoice {
+        if let Some((_, choice)) = &self.theme_menu.preview {
+            return choice;
+        }
+        self.theme_prefs.active_choice(resolved)
+    }
+
+    fn active_palette(&self, resolved: egui::Theme) -> ThemePalette {
+        let slot = self
+            .theme_menu
+            .preview
+            .as_ref()
+            .map_or_else(|| self.theme_prefs.active_slot(resolved), |(slot, _)| *slot);
+        let choice = self.active_choice_for_render(resolved);
+        self.palette_for_choice(slot, choice)
+    }
+
+    fn palette_for_choice(&self, slot: ThemeSlot, choice: &ThemeChoice) -> ThemePalette {
+        match choice {
+            ThemeChoice::BuiltIn(built_in) => built_in.palette(),
+            ThemeChoice::Omarchy => slot.fallback_built_in().palette(),
+            ThemeChoice::User(slug) => self
+                .find_user_theme(slug)
+                .map_or_else(|| slot.fallback_built_in().palette(), |theme| theme.palette),
+        }
+    }
+
+    fn refresh_user_themes(&mut self, ctx: &egui::Context) {
+        let Some(dir) = self.themes_dir.clone() else {
+            return;
+        };
+        let scan = user_themes::scan_user_themes(&dir);
+        self.user_themes = scan.themes;
+        self.theme_errors = scan.errors;
+        self.apply_active_themes(ctx);
+    }
+
     fn show_theme_choices(&mut self, ui: &mut egui::Ui) {
-        for theme in AppTheme::ALL {
-            if ui
-                .selectable_label(self.theme == theme, theme.label())
-                .clicked()
-            {
-                self.select_theme(theme, ui.ctx());
+        self.theme_menu.open_this_frame = true;
+        if !self.theme_menu.was_open {
+            self.refresh_user_themes(ui.ctx());
+            self.theme_menu.slot = Some(self.theme_prefs.active_slot(ui.ctx().theme()));
+        }
+
+        ui.horizontal(|ui| {
+            for appearance in ThemeAppearance::ALL {
+                if ui
+                    .selectable_label(
+                        self.theme_prefs.appearance == appearance,
+                        appearance.label(),
+                    )
+                    .clicked()
+                {
+                    self.select_appearance(appearance, ui.ctx());
+                    ui.close();
+                }
+            }
+        });
+
+        let target_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+            let current_slot = self.theme_menu.selected_slot(ThemeSlot::Dark);
+            ui.horizontal(|ui| {
+                ui.weak("Slot");
+                for slot in [ThemeSlot::Dark, ThemeSlot::Light] {
+                    let label = format!("{} slot", slot.label());
+                    if ui.selectable_label(current_slot == slot, label).clicked() {
+                        self.theme_menu.slot = Some(slot);
+                    }
+                }
+            });
+            self.theme_menu.selected_slot(ThemeSlot::Dark)
+        } else {
+            self.theme_prefs.active_slot(ui.ctx().theme())
+        };
+
+        ui.separator();
+
+        for built_in in BuiltInTheme::ALL {
+            let choice = ThemeChoice::BuiltIn(built_in);
+            let is_selected = self.is_choice_selected(target_slot, &choice);
+            let card_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+                target_slot
+            } else {
+                built_in.default_slot()
+            };
+            if self.show_theme_preview_card(
+                ui,
+                built_in.label(),
+                built_in.palette(),
+                is_selected,
+                card_slot,
+                choice.clone(),
+            ) {
+                self.commit_theme_choice(card_slot, choice, ui.ctx());
                 ui.close();
             }
+        }
+
+        if cfg!(target_os = "linux") {
+            let choice = ThemeChoice::Omarchy;
+            let is_selected = self.theme_prefs.slot(target_slot) == &choice;
+            if self.show_theme_preview_card(
+                ui,
+                "Follow Omarchy",
+                target_slot.fallback_built_in().palette(),
+                is_selected,
+                target_slot,
+                choice.clone(),
+            ) {
+                self.commit_theme_choice(target_slot, choice, ui.ctx());
+                ui.close();
+            }
+        }
+
+        self.show_theme_user_cards_and_footer(ui, target_slot);
+    }
+
+    fn show_theme_user_cards_and_footer(&mut self, ui: &mut egui::Ui, target_slot: ThemeSlot) {
+        let user_entries: Vec<(String, String, ThemeSlot, ThemePalette)> = self
+            .user_themes
+            .iter()
+            .map(|theme| {
+                (
+                    theme.slug.clone(),
+                    theme.name.clone(),
+                    theme.slot,
+                    theme.palette,
+                )
+            })
+            .collect();
+        if !user_entries.is_empty() {
+            ui.separator();
+            for (slug, name, preferred_slot, palette) in user_entries {
+                let choice = ThemeChoice::User(slug);
+                let is_selected = self.is_choice_selected(target_slot, &choice);
+                let card_slot = if self.theme_prefs.appearance == ThemeAppearance::System {
+                    target_slot
+                } else {
+                    preferred_slot
+                };
+                if self.show_theme_preview_card(
+                    ui,
+                    &name,
+                    palette,
+                    is_selected,
+                    card_slot,
+                    choice.clone(),
+                ) {
+                    self.commit_theme_choice(card_slot, choice, ui.ctx());
+                    ui.close();
+                }
+            }
+        }
+
+        if let Some(first_error) = self.theme_errors.first() {
+            ui.separator();
+            let suffix = if self.theme_errors.len() > 1 {
+                format!(" (+{} more)", self.theme_errors.len() - 1)
+            } else {
+                String::new()
+            };
+            ui.label(
+                egui::RichText::new(format!("Skipped: {first_error}{suffix}"))
+                    .small()
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+
+        ui.separator();
+        if ui.button("Open themes folder").clicked() {
+            if let Some(dir) = &self.themes_dir {
+                if let Err(error) = user_themes::open_themes_folder(dir) {
+                    self.theme_notice = Some(error);
+                }
+            } else {
+                self.theme_notice = Some("Could not locate the user themes folder.".to_owned());
+            }
+            ui.close();
+        }
+    }
+
+    fn is_choice_selected(&self, target_slot: ThemeSlot, choice: &ThemeChoice) -> bool {
+        if self.theme_prefs.appearance == ThemeAppearance::System {
+            self.theme_prefs.slot(target_slot) == choice
+        } else {
+            self.theme_prefs.slot(target_slot) == choice
+                && match choice {
+                    ThemeChoice::BuiltIn(built_in) => built_in.default_slot() == target_slot,
+                    ThemeChoice::Omarchy | ThemeChoice::User(_) => true,
+                }
+        }
+    }
+
+    fn show_theme_preview_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        palette: ThemePalette,
+        selected: bool,
+        preview_slot: ThemeSlot,
+        choice: ThemeChoice,
+    ) -> bool {
+        let mut clicked = false;
+        let row = ui
+            .horizontal(|ui| {
+                let swatch_size = egui::vec2(54.0, 20.0);
+                let (rect, swatch_response) =
+                    ui.allocate_exact_size(swatch_size, egui::Sense::click());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 3.0, palette.surface);
+                painter.rect_stroke(
+                    rect,
+                    3.0,
+                    egui::Stroke::new(1.0, palette.outline),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    egui::pos2(rect.left() + 6.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Aa",
+                    egui::FontId::proportional(11.0),
+                    palette.text,
+                );
+                for (index, dot_color) in [
+                    palette.accent,
+                    palette.success,
+                    palette.warning,
+                    palette.error,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let cx = (index as f32).mul_add(7.0, rect.left() + 27.0);
+                    painter.circle_filled(egui::pos2(cx, rect.center().y), 2.5, dot_color);
+                }
+
+                let button = ui.selectable_label(selected, label);
+                if swatch_response.clicked() || button.clicked() {
+                    clicked = true;
+                }
+                if swatch_response.hovered() || button.hovered() || button.has_focus() {
+                    self.theme_menu.hovered_this_frame = Some((preview_slot, choice));
+                }
+            })
+            .response;
+        let _ = row;
+        clicked
+    }
+
+    fn select_appearance(&mut self, appearance: ThemeAppearance, context: &egui::Context) {
+        self.theme_prefs.appearance = appearance;
+        self.theme_menu.preview = None;
+        self.theme_menu.hovered_this_frame = None;
+        self.theme_menu.open_this_frame = false;
+        if cfg!(target_os = "linux")
+            && self.uses_omarchy_session()
+            && !self.desktop_session.hold_session
+        {
+            self.desktop_session.palette_stamp = None;
+            self.refresh_session_palette(context, true);
+            return;
+        }
+        self.desktop_session.palette_applied = false;
+        self.apply_active_themes(context);
+    }
+
+    fn commit_theme_choice(
+        &mut self,
+        slot: ThemeSlot,
+        choice: ThemeChoice,
+        context: &egui::Context,
+    ) {
+        if self.theme_prefs.appearance != ThemeAppearance::System {
+            self.theme_prefs.appearance = match slot {
+                ThemeSlot::Dark => ThemeAppearance::Dark,
+                ThemeSlot::Light => ThemeAppearance::Light,
+            };
+        }
+        *self.theme_prefs.slot_mut(slot) = choice;
+        self.theme_menu.preview = None;
+        self.theme_menu.hovered_this_frame = None;
+        self.theme_menu.open_this_frame = false;
+        if cfg!(target_os = "linux")
+            && self.uses_omarchy_session()
+            && !self.desktop_session.hold_session
+        {
+            self.desktop_session.palette_stamp = None;
+            self.refresh_session_palette(context, true);
+            return;
+        }
+        self.desktop_session.palette_applied = false;
+        self.apply_active_themes(context);
+    }
+
+    fn finish_theme_menu_frame(&mut self, ctx: &egui::Context) {
+        self.theme_menu.was_open = self.theme_menu.open_this_frame;
+        if !self.theme_menu.open_this_frame {
+            if self.theme_menu.preview.take().is_some() {
+                self.apply_active_themes(ctx);
+            }
+        } else if self.theme_menu.preview != self.theme_menu.hovered_this_frame {
+            self.theme_menu.preview = self.theme_menu.hovered_this_frame.clone();
+            self.apply_active_themes(ctx);
+        }
+        self.sync_active_ui_font(ctx);
+    }
+
+    fn apply_active_themes(&mut self, context: &egui::Context) {
+        let mut missing_notice = None;
+        for slot in [ThemeSlot::Dark, ThemeSlot::Light] {
+            let choice = match &self.theme_menu.preview {
+                Some((preview_slot, preview_choice)) if *preview_slot == slot => {
+                    preview_choice.clone()
+                }
+                _ => self.theme_prefs.slot(slot).clone(),
+            };
+            self.apply_choice_to_slot(context, slot, &choice, &mut missing_notice);
+        }
+        if self.theme_menu.preview.is_none() {
+            if let Some(notice) = missing_notice {
+                self.theme_notice = Some(notice);
+            }
+            let preference = match self.theme_prefs.appearance {
+                ThemeAppearance::System => egui::ThemePreference::System,
+                ThemeAppearance::Dark => egui::ThemePreference::Dark,
+                ThemeAppearance::Light => egui::ThemePreference::Light,
+            };
+            context.set_theme(preference);
+        } else if let Some((preview_slot, _)) = &self.theme_menu.preview {
+            context.set_theme(match preview_slot {
+                ThemeSlot::Dark => egui::ThemePreference::Dark,
+                ThemeSlot::Light => egui::ThemePreference::Light,
+            });
+        }
+        self.sync_active_ui_font(context);
+    }
+
+    fn apply_choice_to_slot(
+        &self,
+        context: &egui::Context,
+        slot: ThemeSlot,
+        choice: &ThemeChoice,
+        missing_notice: &mut Option<String>,
+    ) {
+        match choice {
+            ThemeChoice::BuiltIn(built_in) => {
+                theme::apply_built_in_to_slot(context, slot, *built_in);
+            }
+            ThemeChoice::Omarchy => {
+                if let Some(colors) = &self.omarchy_colors {
+                    theme::apply_session_palette_to_slot(context, slot, colors);
+                } else {
+                    theme::apply_built_in_to_slot(context, slot, slot.fallback_built_in());
+                }
+            }
+            ThemeChoice::User(slug) => {
+                if let Some(user_theme) = self.find_user_theme(slug) {
+                    theme::apply_palette_to_slot(context, slot, user_theme.palette, false);
+                } else {
+                    theme::apply_built_in_to_slot(context, slot, slot.fallback_built_in());
+                    if missing_notice.is_none() {
+                        *missing_notice = Some(format!(
+                            "Theme `{slug}` is unavailable; using {} default.",
+                            slot.fallback_built_in().label()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_active_ui_font(&mut self, ctx: &egui::Context) {
+        let crt = self.active_choice_for_render(ctx.theme()).uses_crt_chrome();
+        if self.applied_crt_font != Some(crt) {
+            theme::apply_ui_font_family(ctx, crt);
+            self.applied_crt_font = Some(crt);
+        }
+    }
+
+    fn show_theme_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.theme_notice.clone() else {
+            return;
+        };
+        let mut dismiss = false;
+        egui::Frame::NONE
+            .fill(ui.visuals().faint_bg_color)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(notice);
+                    if ui.button("Dismiss").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        if dismiss {
+            self.theme_notice = None;
         }
     }
 
@@ -2865,20 +3438,6 @@ impl NoterApp {
         }
     }
 
-    fn select_theme(&mut self, theme: AppTheme, context: &egui::Context) {
-        self.theme = theme;
-        if cfg!(target_os = "linux")
-            && theme == AppTheme::System
-            && !self.desktop_session.hold_session
-        {
-            self.desktop_session.palette_stamp = None;
-            self.refresh_session_palette(context, true);
-            return;
-        }
-        self.desktop_session.palette_applied = false;
-        theme.apply(context);
-    }
-
     fn refresh_linux_desktop_session(&mut self, ctx: &egui::Context) {
         if !cfg!(target_os = "linux") || self.desktop_session.hold_session {
             return;
@@ -2908,7 +3467,7 @@ impl NoterApp {
             return;
         }
         self.desktop_session.last_probe_at = Some(now);
-        if self.theme == AppTheme::System {
+        if self.uses_omarchy_session() {
             self.refresh_session_palette(ctx, false);
         }
         self.start_text_scale_probe(ctx);
@@ -2955,8 +3514,9 @@ impl NoterApp {
 
     fn refresh_session_palette(&mut self, ctx: &egui::Context, force: bool) {
         let Some(path) = desktop_session::default_omarchy_colors_path() else {
+            self.omarchy_colors = None;
             if force || self.desktop_session.palette_applied {
-                AppTheme::System.apply(ctx);
+                self.apply_active_themes(ctx);
             }
             self.desktop_session.palette_applied = false;
             self.desktop_session.palette_stamp = None;
@@ -2968,12 +3528,18 @@ impl NoterApp {
         }
         self.desktop_session.palette_stamp = Some(stamp);
         if let Some(colors) = desktop_session::read_session_palette(&path) {
-            theme::apply_session_palette(ctx, &colors);
+            self.omarchy_colors = Some(colors);
+            if self.theme_prefs.uses_omarchy() {
+                self.apply_active_themes(ctx);
+            } else if let Some(colors) = &self.omarchy_colors {
+                theme::apply_session_palette(ctx, colors);
+            }
             self.desktop_session.palette_applied = true;
             return;
         }
+        self.omarchy_colors = None;
         if force || self.desktop_session.palette_applied {
-            AppTheme::System.apply(ctx);
+            self.apply_active_themes(ctx);
         }
         self.desktop_session.palette_applied = false;
     }
@@ -3026,20 +3592,97 @@ impl NoterApp {
         self.about_open = dialog_remains_open(open, close);
     }
 
+    fn poll_update_action(&mut self) {
+        match &self.update_action {
+            UpdateActionState::Checking(receiver) => match receiver.try_recv() {
+                Ok(Ok(report)) => self.update_action = UpdateActionState::Ready(report),
+                Ok(Err(error)) => self.update_action = UpdateActionState::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_action =
+                        UpdateActionState::Failed("Update check stopped unexpectedly.".to_owned());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            },
+            UpdateActionState::Installing(receiver) => match receiver.try_recv() {
+                Ok(Ok(summary)) => self.update_action = UpdateActionState::Installed(summary),
+                Ok(Err(error)) => self.update_action = UpdateActionState::Failed(error),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_action = UpdateActionState::Failed(
+                        "Update install stopped unexpectedly. Current installation was left unchanged."
+                            .to_owned(),
+                    );
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            },
+            UpdateActionState::Idle
+            | UpdateActionState::Ready(_)
+            | UpdateActionState::ConfirmInstall(_)
+            | UpdateActionState::Installed(_)
+            | UpdateActionState::Failed(_) => {}
+        }
+    }
+
+    fn start_explicit_update_check(&mut self, ctx: &egui::Context) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("noter-update-check".to_owned())
+            .spawn(move || {
+                let result = updater::check_for_updates();
+                let _ = sender.send(result);
+                context.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.update_action = UpdateActionState::Checking(receiver),
+            Err(error) => {
+                self.update_action =
+                    UpdateActionState::Failed(format!("Could not start update check: {error}"));
+            }
+        }
+    }
+
+    fn start_confirmed_update_install(&mut self, report: UpdateCheckReport, ctx: &egui::Context) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("noter-update-install".to_owned())
+            .spawn(move || {
+                let result = updater::install_verified_update(&report);
+                let _ = sender.send(result);
+                context.request_repaint();
+            });
+        match spawned {
+            Ok(_) => self.update_action = UpdateActionState::Installing(receiver),
+            Err(error) => {
+                self.update_action =
+                    UpdateActionState::Failed(format!("Could not start update install: {error}"));
+            }
+        }
+    }
+
     fn show_updates(&mut self, ctx: &egui::Context) {
         if !self.updates.is_open() {
             return;
         }
+        self.poll_update_action();
 
         let mut open = true;
         let mut close = false;
+        let mut next_intent: Option<UpdateUiIntent> = None;
+        let document_dirty = self.document.is_dirty();
+
         egui::Window::new("Noter Updates")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.heading("Update status");
+                ui.label(format!("Running version: {}", env!("CARGO_PKG_VERSION")));
                 ui.label(UPDATE_STATUS);
+                ui.separator();
+
+                next_intent = show_update_action_body(ui, &self.update_action, document_dirty);
+
                 ui.separator();
                 ui.label("The releases page opens only when you select this link.");
                 ui.hyperlink_to("Open Noter releases", RELEASES_URL);
@@ -3048,6 +3691,21 @@ impl NoterApp {
                     close = true;
                 }
             });
+
+        match next_intent {
+            Some(UpdateUiIntent::TriggerCheck) => self.start_explicit_update_check(ctx),
+            Some(UpdateUiIntent::RequestConfirm(report)) => {
+                self.update_action = UpdateActionState::ConfirmInstall(report);
+            }
+            Some(UpdateUiIntent::CancelConfirm(report)) => {
+                self.update_action = UpdateActionState::Ready(report);
+            }
+            Some(UpdateUiIntent::ConfirmInstall(report)) => {
+                self.start_confirmed_update_install(report, ctx);
+            }
+            None => {}
+        }
+
         if !dialog_remains_open(open, close) {
             self.updates = UpdateStatusState::Closed;
         }
@@ -3082,7 +3740,7 @@ impl NoterApp {
         let save_recoveries = &self.save_recoveries;
 
         let response =
-            egui::Modal::new(egui::Id::new("unsaved-changes-confirmation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("unsaved-changes-confirmation")).show(ctx, |ui| {
                 ui.set_min_width(420.0);
                 ui.set_max_width(560.0);
                 ui.heading("Save changes?");
@@ -3131,7 +3789,7 @@ impl NoterApp {
             Some(RetainedSiblingPrompt::Result(message)) => Some(message.clone()),
             _ => None,
         };
-        let response = egui::Modal::new(egui::Id::new("retained-sibling-removal")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("retained-sibling-removal")).show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.heading("Remove verified retained sibling");
             if let Some(message) = &result {
@@ -3174,7 +3832,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
 
-        let response = egui::Modal::new(egui::Id::new("hard-link-save-confirmation")).show(
+        let response = egui::Modal::new(egui::Id::unique("hard-link-save-confirmation")).show(
             ctx,
             |ui| {
                 ui.set_min_width(440.0);
@@ -3309,7 +3967,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
         let response =
-            egui::Modal::new(egui::Id::new("save-recovery-reconciliation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("save-recovery-reconciliation")).show(ctx, |ui| {
                 (confirm, cancel) = show_save_recovery_reconciliation_contents(ui, recovery);
             });
 
@@ -3357,6 +4015,36 @@ impl NoterApp {
         issue_count
     }
 
+    fn observe_status_word_count(&mut self, ctx: &egui::Context, now: Instant) -> Option<String> {
+        let word_count = self.word_count.observe(
+            self.document_editor_serial,
+            self.document.revision(),
+            self.document.rope(),
+            self.selection,
+            now,
+        );
+        if let Some(delay) = word_count.retry_after {
+            ctx.request_repaint_after(delay);
+        }
+        word_count.label
+    }
+
+    fn show_persistence_cell(&mut self, ui: &mut egui::Ui, persistence: PersistenceText) {
+        match persistence {
+            PersistenceText::Steady(label) => {
+                ui.label(label);
+            }
+            PersistenceText::Receipt { text, remaining } => {
+                if let Some(fonts) = &mut self.font_fallback {
+                    fonts.observe(&text);
+                }
+                ui.ctx().request_repaint_after(remaining);
+                let palette = self.active_palette(ui.ctx().theme());
+                ui.colored_label(theme::save_receipt_color_for_palette(&palette), text);
+            }
+        }
+    }
+
     fn show_status(&mut self, ui: &mut egui::Ui) {
         let available_width = ui.available_width();
         let show_extended = available_width >= 680.0;
@@ -3369,6 +4057,7 @@ impl NoterApp {
             selected_characters,
         } = self.status_snapshot();
         let now = Instant::now();
+        let word_count_label = self.observe_status_word_count(ui.ctx(), now);
         let persistence = self.persistence_text(now);
         egui::Frame::NONE
             .fill(ui.visuals().panel_fill)
@@ -3407,21 +4096,11 @@ impl NoterApp {
                             ui.label(format!("Selected: {selected_characters}"));
                             ui.separator();
                         }
-                        match persistence {
-                            PersistenceText::Steady(label) => {
-                                ui.label(label);
-                            }
-                            PersistenceText::Receipt { text, remaining } => {
-                                if let Some(fonts) = &mut self.font_fallback {
-                                    fonts.observe(&text);
-                                }
-                                ui.ctx().request_repaint_after(remaining);
-                                ui.colored_label(
-                                    theme::save_receipt_color(self.theme, ui.visuals()),
-                                    text,
-                                );
-                            }
+                        if let Some(words) = &word_count_label {
+                            ui.label(words);
+                            ui.separator();
                         }
+                        self.show_persistence_cell(ui, persistence);
                         ui.separator();
                         if let Some(issue_count) = markdown_issue_count {
                             let label = if issue_count == 0 {
@@ -3619,7 +4298,7 @@ impl NoterApp {
             command.label().to_owned()
         };
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &accessible_label)
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, &accessible_label)
         });
         if command == ViewCommand::ResetZoom {
             ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -4255,6 +4934,7 @@ impl NoterApp {
         self.show_pending_legacy_recovery_cleanup(ui);
         self.show_pending_legacy_recovery_review(ui);
         self.show_recovery_notice(ui);
+        self.show_theme_notice(ui);
         self.show_save_recovery_notice(ui);
         let recovery_offer_open = self.crash_recovery.active_offer().is_some();
         let commands_enabled = !blocking_modal_at_start;
@@ -4522,7 +5202,7 @@ impl NoterApp {
         let mut restore = false;
         let mut discard = false;
         let mut later = false;
-        let response = egui::Modal::new(egui::Id::new("startup-crash-recovery")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("startup-crash-recovery")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Recover unsaved work?");
             ui.add_space(8.0);
@@ -4564,8 +5244,7 @@ impl NoterApp {
             let path_bytes = self
                 .crash_recovery
                 .active_offer()
-                .map(|offer| offer.metadata().original_path().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|offer| offer.metadata().original_path().to_vec());
             match self.crash_recovery.restore_active_offer() {
                 Ok((mut document, selection)) => {
                     let notice = crate::crash_recovery::bind_recovered_destination(
@@ -4618,7 +5297,7 @@ impl NoterApp {
     }
 
     fn editor_id(&self) -> egui::Id {
-        egui::Id::new((EDITOR_ID_SALT, self.document_editor_serial))
+        egui::Id::unique((EDITOR_ID_SALT, self.document_editor_serial))
     }
 
     fn document_ime_composition_active(&self) -> bool {
@@ -4683,21 +5362,12 @@ impl NoterApp {
     #[cfg(feature = "screenshot-qa")]
     fn advance_screenshot_capture(&mut self, ctx: &egui::Context) {
         self.markdown_editor.suppress_capture_focus(ctx);
-        let completed = ctx.input(|input| {
-            input.events.iter().find_map(|event| {
-                let egui::Event::Screenshot {
-                    user_data, image, ..
-                } = event
-                else {
-                    return None;
-                };
-                user_data
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.downcast_ref::<String>())
-                    .filter(|marker| marker.as_str() == ScreenshotCapture::MARKER)
-                    .map(|_| image.clone())
-            })
+        let completed = self.screenshot.as_ref().and_then(|capture| {
+            capture
+                .completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
         });
 
         if let Some(image) = completed {
@@ -4723,9 +5393,14 @@ impl NoterApp {
             return;
         }
         capture.requested = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
-            ScreenshotCapture::MARKER.to_owned(),
-        )));
+        let slot = std::sync::Arc::clone(&capture.completed);
+        let repaint_ctx = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
+            repaint_ctx.request_repaint();
+        });
     }
 }
 
@@ -4952,17 +5627,17 @@ struct ScreenshotCapture {
     path: PathBuf,
     frames_remaining: u8,
     requested: bool,
+    completed: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 #[cfg(feature = "screenshot-qa")]
 impl ScreenshotCapture {
-    const MARKER: &str = "noter-readme-screenshot";
-
-    const fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf) -> Self {
         Self {
             path,
             frames_remaining: 5,
             requested: false,
+            completed: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -4978,12 +5653,12 @@ fn write_screenshot_png(path: &std::path::Path, image: &egui::ColorImage) -> std
     {
         std::fs::create_dir_all(parent)?;
     }
-    let width = u32::try_from(image.size[0])
+    let width = u32::try_from(image.resolution()[0])
         .map_err(|_| std::io::Error::other("screenshot width exceeds PNG limits"))?;
-    let height = u32::try_from(image.size[1])
+    let height = u32::try_from(image.resolution()[1])
         .map_err(|_| std::io::Error::other("screenshot height exceeds PNG limits"))?;
     let bytes = image
-        .pixels
+        .pixels()
         .iter()
         .flat_map(egui::Color32::to_srgba_unmultiplied)
         .collect::<Vec<_>>();
@@ -5008,16 +5683,20 @@ const fn dialog_remains_open(window_open: bool, close_clicked: bool) -> bool {
 impl eframe::App for NoterApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.refresh_linux_desktop_session(ui.ctx());
-        if !self.idle_screen.show(ui.ctx(), self.theme.idle_effect()) {
+        let idle_effect = self
+            .active_choice_for_render(ui.ctx().theme())
+            .idle_effect();
+        if !self.idle_screen.show(ui.ctx(), idle_effect) {
             self.render_frame_with_parent(ui, Some(frame));
         }
-        theme::paint_crt_overlay(ui.ctx(), self.theme);
+        let active_choice = self.active_choice_for_render(ui.ctx().theme()).clone();
+        theme::paint_crt_overlay_for_choice(ui.ctx(), &active_choice);
         #[cfg(feature = "screenshot-qa")]
         self.advance_screenshot_capture(ui.ctx());
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(THEME_STORAGE_KEY, self.theme.storage_value().to_owned());
+        self.theme_prefs.save(storage);
         storage.set_string(
             WORD_WRAP_STORAGE_KEY,
             self.text_wrap.storage_value().to_owned(),
@@ -5028,6 +5707,7 @@ impl eframe::App for NoterApp {
 
 #[cfg(test)]
 mod tests {
+    use crate::HeadlessRunUiExt;
     use std::collections::HashMap;
     use std::fs;
 
@@ -5529,7 +6209,7 @@ mod tests {
         context.set_os(operating_system);
         let mut app = NoterApp::default();
         let mut command = None;
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             command = app.collect_input_shortcut(
                 ui,
                 document_shortcuts_enabled,
@@ -5542,19 +6222,19 @@ mod tests {
     fn direct_origin_from_input(input: egui::RawInput, fallback: EditOrigin) -> EditOrigin {
         let context = egui::Context::default();
         let mut origin = fallback;
-        let _ = context.run_ui(input, |ui| origin = direct_input_origin(ui, fallback));
+        let _ = context.run_headless_ui(input, |ui| origin = direct_input_origin(ui, fallback));
         origin
     }
 
     fn focus_empty_replacement_field(app: &mut NoterApp, context: &egui::Context, time: f64) {
         app.find_bar.open(true, &app.text, app.selection);
         app.find_bar.set_replacement_for_test(String::new());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
             app.render_frame(ui);
         });
-        let replacement_id = egui::Id::new("noter-find-replacement");
+        let replacement_id = egui::Id::unique("noter-find-replacement");
         context.memory_mut(|memory| memory.request_focus(replacement_id));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, time + 0.01), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time + 0.01), |ui| {
             app.render_frame(ui);
         });
         assert!(context.memory(|memory| memory.has_focus(replacement_id)));
@@ -5565,7 +6245,7 @@ mod tests {
         context: &egui::Context,
         input: egui::RawInput,
     ) -> egui::FullOutput {
-        context.run_ui(input, |ui| {
+        context.run_headless_ui(input, |ui| {
             let mut file_command = None;
             let mut edit_command = None;
             let mut view_command = None;
@@ -5635,7 +6315,7 @@ mod tests {
     ) -> egui::FullOutput {
         let mut input = ui_input(800.0, 600.0, time);
         input.events = events;
-        context.run_ui(input, |ui| app.show_editor(ui))
+        context.run_headless_ui(input, |ui| app.show_editor(ui))
     }
 
     fn document_ime_test_app(view: DocumentView) -> NoterApp {
@@ -5659,7 +6339,7 @@ mod tests {
     ) -> egui::FullOutput {
         let mut input = ui_input(1_200.0, 760.0, time);
         input.events = events;
-        context.run_ui(input, |ui| app.render_frame(ui))
+        context.run_headless_ui(input, |ui| app.render_frame(ui))
     }
 
     fn active_document_ime_draft(app: &NoterApp) -> Option<&str> {
@@ -5738,7 +6418,7 @@ mod tests {
     fn inspect_external_change_for_test(app: &mut NoterApp, context: &egui::Context) {
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let _ = context.run_ui(focused, |ui| {
+        let _ = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
     }
@@ -5844,7 +6524,7 @@ mod tests {
             1_400.0,
         ] {
             let mut app = NoterApp::default();
-            let output = context.run_ui(ui_input(width, 300.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(width, 300.0, 0.0), |ui| {
                 let (mut file, mut edit, mut view) = (None, None, None);
                 app.show_menu(ui, &mut file, &mut edit, &mut view);
             });
@@ -5891,7 +6571,7 @@ mod tests {
                 view,
                 ..NoterApp::default()
             };
-            let output = context.run_ui(ui_input(900.0, 300.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(900.0, 300.0, 0.0), |ui| {
                 let (mut file, mut edit, mut view_command) = (None, None, None);
                 app.show_menu(ui, &mut file, &mut edit, &mut view_command);
             });
@@ -5929,12 +6609,15 @@ mod tests {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
 
-        let first = context.run_ui(ui_input(600.0, 400.0, 0.0), |ui| app.update_title(ui.ctx()));
-        let repeat = context.run_ui(ui_input(600.0, 400.0, 0.1), |ui| app.update_title(ui.ctx()));
+        let first =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.0), |ui| app.update_title(ui.ctx()));
+        let repeat =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.1), |ui| app.update_title(ui.ctx()));
         app.document
             .replace_text("unsaved text")
             .expect("the test edit should advance the document revision");
-        let edited = context.run_ui(ui_input(600.0, 400.0, 0.2), |ui| app.update_title(ui.ctx()));
+        let edited =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.2), |ui| app.update_title(ui.ctx()));
 
         assert_eq!(viewport_titles(&first), ["Untitled - Noter"]);
         assert_eq!(viewport_titles(&repeat).len(), 0);
@@ -5946,7 +6629,7 @@ mod tests {
         let mut app = NoterApp::default();
         app.request_untitled_editor_focus();
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         assert!(context.memory(|memory| memory.has_focus(app.editor_id())));
         assert_eq!(app.pending_selection_restore, None);
@@ -5957,10 +6640,10 @@ mod tests {
         let mut app = NoterApp::default();
         app.request_untitled_editor_focus();
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let mut typed = ui_input(800.0, 600.0, 0.05);
         typed.events.push(egui::Event::Text("hello".to_owned()));
-        let _ = context.run_ui(typed, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(typed, |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "hello");
         assert!(app.document.is_dirty());
@@ -5985,7 +6668,10 @@ mod tests {
         context.enable_accesskit();
         theme::configure_styles(&context);
         app.request_destructive_action(PendingAbandonAction::New, &context, None);
-        let modal = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            app.render_frame(ui);
+        });
+        let modal = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
             app.render_frame(ui);
         });
         let cancel = accesskit_node_id(&modal, "Cancel");
@@ -6004,10 +6690,10 @@ mod tests {
             ));
         }
 
-        let _ = context.run_ui(dismiss, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(dismiss, |ui| app.render_frame(ui));
         assert!(app.lifecycle.pending_intent().is_none());
         assert_eq!(app.pending_selection_restore, Some(selection));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -6053,7 +6739,10 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let modal = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            app.render_frame(ui);
+        });
+        let modal = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
             app.render_frame(ui);
         });
         let later = accesskit_node_id(&modal, "Later");
@@ -6072,10 +6761,10 @@ mod tests {
             ));
         }
 
-        let _ = context.run_ui(dismiss, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(dismiss, |ui| app.render_frame(ui));
         assert!(app.crash_recovery.active_offer().is_none());
         assert_eq!(app.pending_selection_restore, Some(Selection::caret(0)));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -6098,13 +6787,13 @@ mod tests {
             let context = egui::Context::default();
             context.set_os(egui::os::OperatingSystem::Windows);
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(800.0, 600.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
             (app.text, app.selection)
@@ -6137,7 +6826,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Windows);
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         let command = egui::Modifiers {
             ctrl: true,
@@ -6150,15 +6839,15 @@ mod tests {
             egui::Event::Text("x".to_owned()),
             key_press(command, egui::Key::S),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "ab cd");
         assert_eq!(fs::read_to_string(&path)?, "ab cd");
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| app.render_frame(ui));
         assert_eq!(app.text, "ab xcd");
         assert_eq!(fs::read_to_string(&path)?, "ab cd");
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.3), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.3), |ui| app.render_frame(ui));
         assert_eq!(fs::read_to_string(path)?, "ab xcd");
         assert!(!app.document.is_dirty());
         Ok(())
@@ -6177,7 +6866,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Windows);
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         let mode = egui::Modifiers {
             ctrl: true,
@@ -6191,9 +6880,10 @@ mod tests {
             egui::Event::Text("x".to_owned()),
             key_press(mode, egui::Key::M),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         for time in [0.2, 0.3] {
-            let _ = context.run_ui(ui_input(800.0, 600.0, time), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ui_input(800.0, 600.0, time), |ui| app.render_frame(ui));
         }
 
         assert_eq!(app.text, "ab xcd");
@@ -6398,9 +7088,9 @@ mod tests {
         theme::configure_styles(&context);
 
         for theme in [AppTheme::Light, AppTheme::GreenScreen] {
-            app.theme = theme;
+            app.theme_prefs = theme.into_preferences();
             theme.apply(&context);
-            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.show_status(ui);
             });
             let egui_theme = if theme == AppTheme::Light {
@@ -6482,12 +7172,13 @@ mod tests {
 
         let context = egui::Context::default();
         // The floating status window settles its layout on the second pass.
-        let _ = context.run_ui(ui_input(600.0, 400.0, 0.0), |ui| app.show_updates(ui.ctx()));
-        let opened = context.run_ui(ui_input(600.0, 400.0, 0.05), |ui| {
+        let _ =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.0), |ui| app.show_updates(ui.ctx()));
+        let opened = context.run_headless_ui(ui_input(600.0, 400.0, 0.05), |ui| {
             app.show_updates(ui.ctx());
         });
         let close = text_position(&rendered_text(&opened), "Close") + egui::vec2(4.0, 4.0);
-        let _ = context.run_ui(click_input(600.0, 400.0, 0.1, close), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 400.0, 0.1, close), |ui| {
             app.show_updates(ui.ctx());
         });
 
@@ -6502,7 +7193,8 @@ mod tests {
 
         assert!(app.about_open);
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| app.show_about(ui.ctx()));
+        let output =
+            context.run_headless_ui(egui::RawInput::default(), |ui| app.show_about(ui.ctx()));
         assert_ne!(output.shapes.len(), 0);
         assert_eq!(
             ABOUT_SUMMARY,
@@ -6535,7 +7227,9 @@ mod tests {
         assert!(app.updates.is_open());
         let context = egui::Context::default();
         context.enable_accesskit();
-        let output = context.run_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
+        let output =
+            context.run_headless_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
         let rendered = accesskit_labels(&output);
 
         for expected in ["Noter Updates", "Open Noter releases", "Close"] {
@@ -6585,18 +7279,19 @@ mod tests {
     fn help_menu_actions_open_their_dialogs_from_pointer_clicks() {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(600.0, 300.0, 0.0), |ui| app.show_help_menu(ui));
+        let initial =
+            context.run_headless_ui(ui_input(600.0, 300.0, 0.0), |ui| app.show_help_menu(ui));
         let text = rendered_text(&initial);
         let updates = text_position(&text, "Check for Updates...") + egui::vec2(4.0, 4.0);
         let about = text_position(&text, "About Noter") + egui::vec2(4.0, 4.0);
 
-        let _ = context.run_ui(click_input(600.0, 300.0, 0.1, updates), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 300.0, 0.1, updates), |ui| {
             app.show_help_menu(ui);
         });
         assert!(app.updates.is_open());
         assert!(!app.about_open);
 
-        let _ = context.run_ui(click_input(600.0, 300.0, 0.2, about), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 300.0, 0.2, about), |ui| {
             app.show_help_menu(ui);
         });
         assert!(app.updates.is_open());
@@ -6687,6 +7382,44 @@ mod tests {
     }
 
     #[test]
+    fn status_bar_shows_document_and_selection_word_counts_in_text_and_markdown_modes() {
+        let source = "# Heading\n\nHello 世界 world";
+        let mut app = NoterApp {
+            text: source.to_owned(),
+            selection: Selection::caret(0),
+            view: DocumentView::Markdown,
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("fixture text should become authoritative");
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+
+        let output =
+            context.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let strings: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            strings.iter().any(|s| s == "5 words"),
+            "Markdown Mode status bar should count exact source words (5 words), got {strings:?}"
+        );
+
+        let sel_start = source.find("Hello").expect("Hello offset");
+        app.view = DocumentView::Text;
+        app.selection = Selection::new(sel_start, source.len());
+        let output_sel =
+            context.run_headless_ui(ui_input(960.0, 600.0, 0.1), |ui| app.render_frame(ui));
+        let sel_strings: Vec<String> = rendered_text(&output_sel)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            sel_strings.iter().any(|s| s == "4 of 5 words"),
+            "status bar should show selection word count `4 of 5 words`, got {sel_strings:?}"
+        );
+    }
+
+    #[test]
     fn status_bar_reflects_editor_caret_in_same_render_frame() {
         let mut app = NoterApp {
             text: "Hello\nWorld".to_owned(),
@@ -6699,7 +7432,8 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let output = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let output =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let strings: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
         assert!(
             strings.iter().any(|s| s.contains("Ln 1, Col 1")),
@@ -6707,7 +7441,8 @@ mod tests {
         );
 
         app.selection = Selection::caret(6);
-        let output2 = context.run_ui(ui_input(800.0, 600.0, 0.1), |ui| app.render_frame(ui));
+        let output2 =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.1), |ui| app.render_frame(ui));
         let strings2: Vec<String> = rendered_text(&output2)
             .into_iter()
             .map(|(t, _)| t)
@@ -6780,7 +7515,7 @@ mod tests {
             let context = egui::Context::default();
             context.set_os(operating_system);
             let mut command = None;
-            let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(320.0);
                 NoterApp::default().show_file_menu(ui, &mut command);
             });
@@ -6814,7 +7549,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Nix);
         let mut command = None;
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             NoterApp::default().show_file_menu(ui, &mut command);
         });
 
@@ -6847,7 +7582,7 @@ mod tests {
         context.enable_accesskit();
         let mut command = None;
         let untitled = NoterApp::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             untitled.show_file_menu(ui, &mut command);
         });
 
@@ -6865,7 +7600,7 @@ mod tests {
         };
         let context = egui::Context::default();
         context.enable_accesskit();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             saved.show_file_menu(ui, &mut command);
         });
 
@@ -6891,7 +7626,8 @@ mod tests {
                 ..NoterApp::default()
             };
 
-            let output = context.run_ui(egui::RawInput::default(), |ui| app.show_error(ui));
+            let output =
+                context.run_headless_ui(egui::RawInput::default(), |ui| app.show_error(ui));
             let actual = output
                 .shapes
                 .iter()
@@ -6913,10 +7649,10 @@ mod tests {
         };
         let context = egui::Context::default();
         // The panel learns its wrapped height from the first paint.
-        let _ = context.run_ui(ui_input(420.0, 280.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(420.0, 280.0, 0.0), |ui| {
             app.show_save_follow_up(ui);
         });
-        let output = context.run_ui(ui_input(420.0, 280.0, 0.1), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 280.0, 0.1), |ui| {
             app.show_save_follow_up(ui);
         });
         let text = rendered_text(&output);
@@ -6945,7 +7681,7 @@ mod tests {
         );
         assert!(text.iter().all(|(value, _)| !value.starts_with("Error:")));
 
-        let _ = context.run_ui(click_input(420.0, 280.0, 1.0, dismiss), |ui| {
+        let _ = context.run_headless_ui(click_input(420.0, 280.0, 1.0, dismiss), |ui| {
             app.show_save_follow_up(ui);
         });
         assert!(app.save_follow_up.is_none());
@@ -6971,10 +7707,10 @@ mod tests {
             "recovery being off is not unsaved work"
         );
 
-        let _ = context.run_ui(ui_input(420.0, 280.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(420.0, 280.0, 0.0), |ui| {
             app.show_recovery_unavailable(ui);
         });
-        let output = context.run_ui(ui_input(420.0, 280.0, 0.1), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 280.0, 0.1), |ui| {
             app.show_recovery_unavailable(ui);
         });
         let rows = galley_rows(&output, "Recovery is off");
@@ -7000,7 +7736,7 @@ mod tests {
             "Dismiss must stay inside the window, at {dismiss:?}"
         );
 
-        let _ = context.run_ui(click_input(420.0, 280.0, 0.2, dismiss), |ui| {
+        let _ = context.run_headless_ui(click_input(420.0, 280.0, 0.2, dismiss), |ui| {
             app.show_recovery_unavailable(ui);
         });
         assert!(app.recovery_off.message.is_none());
@@ -7151,7 +7887,7 @@ mod tests {
         let initially_wrapped = app.text_wrap.is_wrapped();
         let collect_next = |app: &mut NoterApp, input: egui::RawInput| {
             let mut command = None;
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 app.restore_deferred_input(ui);
                 command = app.collect_input_shortcut(ui, true, true);
             });
@@ -7203,14 +7939,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
             for (step, time) in [0.2, 0.3, 0.4].into_iter().enumerate() {
-                let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+                let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
                     app.render_frame(ui);
                 });
                 assert!(
@@ -7258,7 +7994,7 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         let command = egui::Modifiers {
@@ -7273,9 +8009,9 @@ mod tests {
             key_press(command, egui::Key::B),
             key_press(mode, egui::Key::M),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         for time in [0.2, 0.3, 0.4] {
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
                 app.render_frame(ui);
             });
         }
@@ -7302,7 +8038,7 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         let command = egui::Modifiers {
@@ -7315,7 +8051,7 @@ mod tests {
             key_press(command, egui::Key::N),
             egui::Event::Text("x".to_owned()),
         ];
-        let _ = context.run_ui(request_new, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(request_new, |ui| app.render_frame(ui));
 
         assert_eq!(
             app.lifecycle.pending_intent(),
@@ -7327,12 +8063,12 @@ mod tests {
 
         let mut typed_behind_modal = ui_input(1_200.0, 760.0, 0.2);
         typed_behind_modal.events = vec![egui::Event::Text("y".to_owned())];
-        let _ = context.run_ui(typed_behind_modal, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(typed_behind_modal, |ui| app.render_frame(ui));
         assert_eq!(app.text, "dirty");
         assert_eq!(String::from(app.document.rope()), "dirty");
 
         app.cancel_pending_abandon();
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(app.text, "dirty");
@@ -7371,11 +8107,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.request_destructive_action(PendingAbandonAction::New, &context, None);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7385,12 +8121,12 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Escape),
                 event,
             ];
-            let _ = context.run_ui(close_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(close_then_edit, |ui| app.render_frame(ui));
 
             assert!(app.lifecycle.pending_intent().is_none(), "{label}");
             assert_eq!(app.text, "dirty", "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7431,11 +8167,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.go_to_line.open(1);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
             assert!(app.go_to_line.owns_text_focus(&context), "{label}");
@@ -7446,18 +8182,18 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Escape),
                 event,
             ];
-            let _ = context.run_ui(close_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(close_then_edit, |ui| app.render_frame(ui));
 
             assert!(app.go_to_line.is_open(), "{label}");
             assert_eq!(app.text, source, "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.15), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.15), |ui| {
                 app.render_frame(ui);
             });
 
             assert!(!app.go_to_line.is_open(), "{label}");
             assert_eq!(app.text, source, "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7504,11 +8240,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.go_to_line.open(2);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7519,14 +8255,14 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Enter),
                 event,
             ];
-            let _ = context.run_ui(navigate_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(navigate_then_edit, |ui| app.render_frame(ui));
 
             assert!(!app.go_to_line.is_open(), "{label}");
             assert_eq!(app.selection, Selection::caret(4), "{label}");
             assert_eq!(app.text, source, "{label}");
             assert!(!app.document.is_dirty(), "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7551,11 +8287,14 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         app.go_to_line.open(1);
-        let dialog = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            app.render_frame(ui);
+        });
+        let dialog = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.08), |ui| {
             app.render_frame(ui);
         });
         let cancel = accesskit_node_id(&dialog, "Cancel");
@@ -7576,13 +8315,13 @@ mod tests {
             }),
             egui::Event::Text("x".to_owned()),
         ];
-        let _ = context.run_ui(cancel_then_edit, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(cancel_then_edit, |ui| app.render_frame(ui));
 
         assert!(!app.go_to_line.is_open());
         assert_eq!(app.text, source);
         assert!(!app.document.is_dirty());
         assert_ne!(app.deferred_input_events.len(), 0);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -7666,10 +8405,10 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let markdown_output = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let markdown_output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             let _ = markdown_app.show_markdown_editor(ui);
         });
-        let text_output = context.run_ui(ui_input(1_200.0, 760.0, 0.1), |ui| {
+        let text_output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.1), |ui| {
             let _ = text_app.show_text_editor(ui);
         });
         let markdown_x = text_position(&rendered_text(&markdown_output), source).x;
@@ -7718,14 +8457,15 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let zoom_out = text_position(&rendered_text(&initial), "-");
         let reset = text_position(&rendered_text(&initial), "100%");
         let zoom_in = text_position(&rendered_text(&initial), "+");
         assert!(zoom_out.x < reset.x);
         assert!(reset.x < zoom_in.x);
 
-        let _ = context.run_ui(
+        let _ = context.run_headless_ui(
             click_input(1_200.0, 760.0, 0.1, zoom_in + egui::vec2(4.0, 4.0)),
             |ui| app.render_frame(ui),
         );
@@ -7748,7 +8488,8 @@ mod tests {
         let revision = app.document.revision();
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let reset = text_position(&rendered_text(&initial), "100%") + egui::vec2(4.0, 4.0);
         let mut wheel = ui_input(1_200.0, 760.0, 0.1);
         wheel.events.extend([
@@ -7758,10 +8499,11 @@ mod tests {
                 delta: egui::vec2(0.0, 12.0),
                 modifiers: egui::Modifiers::NONE,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
             },
         ]);
 
-        let _ = context.run_ui(wheel, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(wheel, |ui| app.render_frame(ui));
 
         assert_eq!(app.editor_zoom.percent(), 110);
         assert_eq!(app.document.revision(), revision);
@@ -7783,7 +8525,8 @@ mod tests {
         let revision = app.document.revision();
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let reset = text_position(&rendered_text(&initial), "300%") + egui::vec2(4.0, 4.0);
         let command = egui::Modifiers {
             ctrl: true,
@@ -7798,12 +8541,13 @@ mod tests {
                 delta: egui::vec2(0.0, -12.0),
                 modifiers: egui::Modifiers::NONE,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
             },
             key_press(command, egui::Key::Plus),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 290);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -7824,7 +8568,8 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let initial = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let initial_menu_size = rendered_font_size(&initial, "File");
         let initial_document_size = rendered_font_size(&initial, source);
 
@@ -7833,7 +8578,7 @@ mod tests {
             egui::Event::PointerMoved(egui::pos2(20.0, 15.0)),
             egui::Event::Zoom(1.1),
         ]);
-        let _ = context.run_ui(menu_zoom, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(menu_zoom, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 100);
 
         let mut document_zoom = ui_input(800.0, 600.0, 0.2);
@@ -7841,7 +8586,7 @@ mod tests {
             egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
             egui::Event::Zoom(1.1),
         ]);
-        let zoomed = context.run_ui(document_zoom, |ui| app.render_frame(ui));
+        let zoomed = context.run_headless_ui(document_zoom, |ui| app.render_frame(ui));
 
         assert_eq!(app.editor_zoom.percent(), 110);
         assert_eq!(
@@ -7894,7 +8639,7 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
         app.find_bar.open(false, &app.text, app.selection);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         assert!(app.find_bar.owns_text_focus(&context));
@@ -7903,13 +8648,13 @@ mod tests {
         let mut zoom = ui_input(1_200.0, 760.0, 0.1);
         zoom.events
             .push(key_press(shortcut.modifiers, shortcut.logical_key));
-        let _ = context.run_ui(zoom, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(zoom, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 110);
         assert!(app.find_bar.owns_text_focus(&context));
 
         let mut text = ui_input(1_200.0, 760.0, 0.2);
         text.events.push(egui::Event::Text("x".to_owned()));
-        let _ = context.run_ui(text, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(text, |ui| app.render_frame(ui));
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
         assert!(!app.document.is_dirty());
@@ -7931,7 +8676,7 @@ mod tests {
         app.execute_find_bar_action(FindBarAction::Close, EditTimestamp::default());
         let context = egui::Context::default();
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         assert!(context.memory(|memory| memory.has_focus(app.editor_id())));
     }
@@ -7959,11 +8704,11 @@ mod tests {
         focus_empty_replacement_field(&mut app, &context, 0.0);
         let mut input = ui_input(1_200.0, 760.0, 0.1);
         input.events = vec![key_press(command, egui::Key::S), enter()];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "one");
         assert_eq!(fs::read_to_string(&save_first)?, "one");
         assert!(!app.document.is_dirty());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(app.text, "");
@@ -7983,11 +8728,11 @@ mod tests {
         focus_empty_replacement_field(&mut app, &context, 1.0);
         let mut input = ui_input(1_200.0, 760.0, 1.1);
         input.events = vec![enter(), key_press(command, egui::Key::S)];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "");
         assert_eq!(fs::read_to_string(&enter_first)?, "one");
         assert!(app.document.is_dirty());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 1.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 1.2), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(fs::read_to_string(&enter_first)?, "");
@@ -8015,8 +8760,8 @@ mod tests {
             } else {
                 vec![enter(), find_next]
             };
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 2.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 2.2), |ui| {
                 app.render_frame(ui);
             });
             assert_eq!(app.text, expected_text);
@@ -8042,13 +8787,13 @@ mod tests {
             let context = egui::Context::default();
             theme::configure_styles(&context);
             app.find_bar.open(false, &app.text, app.selection);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
             assert_eq!(app.text, source);
@@ -8166,7 +8911,7 @@ mod tests {
             context.set_os(operating_system);
             let mut app = NoterApp::default();
             let mut command = None;
-            let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(240.0);
                 app.show_edit_menu(ui, &mut command);
             });
@@ -8314,7 +9059,7 @@ mod tests {
             ..egui::Modifiers::NONE
         };
 
-        let _ = context.run_ui(shortcut_input(command, egui::Key::A), |ui| {
+        let _ = context.run_headless_ui(shortcut_input(command, egui::Key::A), |ui| {
             ui.set_width(800.0);
             app.render_frame(ui);
         });
@@ -8341,7 +9086,7 @@ mod tests {
 
         app.select_document_view(DocumentView::Markdown);
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
 
@@ -8414,7 +9159,7 @@ mod tests {
 
         app.select_document_view(DocumentView::Markdown);
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
 
@@ -8436,14 +9181,14 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
         assert!(app.markdown_editor.is_editing());
 
         let mut typed = ui_input(800.0, 600.0, 0.1);
         typed.events.push(egui::Event::Text("!".to_owned()));
-        let _ = context.run_ui(typed, |ui| {
+        let _ = context.run_headless_ui(typed, |ui| {
             let _ = app.show_markdown_editor(ui);
         });
         assert_eq!(app.text, "plain!");
@@ -8454,7 +9199,7 @@ mod tests {
         app.preserve_focus_on_selection_restore = true;
         let mut more = ui_input(800.0, 600.0, 0.2);
         more.events.push(egui::Event::Text("?".to_owned()));
-        let _ = context.run_ui(more, |ui| {
+        let _ = context.run_headless_ui(more, |ui| {
             let outcome = app.show_markdown_editor(ui);
             assert!(
                 outcome.changed || app.text.contains('!'),
@@ -8481,7 +9226,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let mut input = ui_input(800.0, 600.0, 0.1);
         input.events.push(egui::Event::Text("q".to_owned()));
         input.events.push(egui::Event::Key {
@@ -8492,7 +9237,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
 
-        let _ = context.run_ui(input, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(input, |ui| app.show_editor(ui));
 
         assert_eq!(app.text, "qXYZ");
         assert_eq!(String::from(app.document.rope()), "qXYZ");
@@ -8692,7 +9437,7 @@ mod tests {
             ..egui::Modifiers::NONE
         };
 
-        let _ = context.run_ui(shortcut_input(modifiers, egui::Key::Z), |ui| {
+        let _ = context.run_headless_ui(shortcut_input(modifiers, egui::Key::Z), |ui| {
             app.render_frame(ui);
         });
 
@@ -8718,9 +9463,10 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
-        let first = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let first =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&first)
                 .iter()
@@ -8733,7 +9479,8 @@ mod tests {
         assert!(!app.history.can_undo());
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let second = context.run_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
+        let second =
+            context.run_headless_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&second)
                 .iter()
@@ -8744,7 +9491,7 @@ mod tests {
         assert_eq!(app.history.len(), 0);
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let _ = context.run_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.selection, Selection::caret(4));
@@ -8852,10 +9599,11 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.2, ""), |ui| app.show_editor(ui));
-        let restored = context.run_ui(ui_input(800.0, 600.0, 0.3), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.2, ""), |ui| app.show_editor(ui));
+        let restored =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.3), |ui| app.show_editor(ui));
 
         assert!(
             rendered_text(&restored)
@@ -8889,7 +9637,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let mut combined = ui_input(800.0, 600.0, 0.1);
         combined.events.extend([
             egui::Event::Ime(egui::ImeEvent::Commit("漢".to_owned())),
@@ -8899,12 +9647,12 @@ mod tests {
             }),
         ]);
 
-        let _ = context.run_ui(combined, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(combined, |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
 
-        let preedit = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+        let preedit = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
             app.restore_deferred_input(ui);
             app.show_editor(ui);
         });
@@ -8917,7 +9665,7 @@ mod tests {
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
 
-        let _ = context.run_ui(ime_commit_input(0.3, ""), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, ""), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
@@ -8937,11 +9685,12 @@ mod tests {
                 ..NoterApp::default()
             };
             let context = egui::Context::default();
-            let other_control = egui::Id::new(("ime-focus-transfer", view.label()));
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+            let other_control = egui::Id::unique(("ime-focus-transfer", view.label()));
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+            let _ =
+                context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
 
-            let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| {
+            let _ = context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| {
                 ui.memory_mut(|memory| memory.request_focus(other_control));
                 app.show_editor(ui);
             });
@@ -8969,10 +9718,10 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| {
                 app.render_frame(ui);
             });
             let mut new_then_commit = ui_input(1_000.0, 700.0, 0.2);
@@ -8981,7 +9730,7 @@ mod tests {
                 egui::Event::Ime(egui::ImeEvent::Commit("漢".to_owned())),
             ];
 
-            let _ = context.run_ui(new_then_commit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(new_then_commit, |ui| app.render_frame(ui));
 
             assert_eq!(app.text, "a漢c", "{view:?}");
             assert_eq!(String::from(app.document.rope()), "a漢c", "{view:?}");
@@ -9014,11 +9763,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
             app.find_bar.open(false, &app.text, Selection::caret(0));
 
-            let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
 
             assert_eq!(app.text, "a漢c", "{view:?}");
             assert_eq!(String::from(app.document.rope()), "a漢c", "{view:?}");
@@ -9046,11 +9798,11 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
-        let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
         app.go_to_line.open(1);
 
-        let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
@@ -9072,9 +9824,10 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
-        let first = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let first =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&first)
                 .iter()
@@ -9087,7 +9840,8 @@ mod tests {
         assert!(!app.history.can_undo());
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let second = context.run_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
+        let second =
+            context.run_headless_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&second)
                 .iter()
@@ -9096,7 +9850,7 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(app.history.len(), 0);
 
-        let _ = context.run_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.selection, Selection::caret(4));
@@ -9105,10 +9859,11 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(app.selection, base_selection);
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.4), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.5, "仮"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_commit_input(0.6, ""), |ui| app.show_editor(ui));
-        let restored = context.run_ui(ui_input(800.0, 600.0, 0.7), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.4), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.5, "仮"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.6, ""), |ui| app.show_editor(ui));
+        let restored =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.7), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&restored)
                 .iter()
@@ -9133,13 +9888,13 @@ mod tests {
         };
         let editor_id = app.editor_id();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = app.show_text_editor(ui);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("!".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             let outcome = app.show_text_editor(ui);
             assert!(outcome.changed);
@@ -9168,7 +9923,7 @@ mod tests {
             ..NoterApp::default()
         };
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert!(!app.show_text_editor(ui).changed);
         });
@@ -9189,7 +9944,7 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
 
-        let output = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let output = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
         assert_eq!(
             accesskit_value(&output, TEXT_EDITOR_ACCESSIBLE_NAME),
@@ -9323,7 +10078,7 @@ mod tests {
         let mut input = ui_input(800.0, 600.0, 0.0);
         input.events = vec![egui::Event::Paste("A\nB\r\nC\rD".to_owned())];
 
-        let _ = context.run_ui(input, |ui| app.clipboard_paste(ui.ctx()));
+        let _ = context.run_headless_ui(input, |ui| app.clipboard_paste(ui.ctx()));
 
         assert_eq!(app.text, expected);
         assert_eq!(String::from(app.document.rope()), expected);
@@ -9493,9 +10248,10 @@ mod tests {
                         };
                         let mut copied = Vec::new();
                         if action_first {
-                            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
-                                app.execute_edit_command(action, ui.ctx());
-                            });
+                            let output =
+                                context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+                                    app.execute_edit_command(action, ui.ctx());
+                                });
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
                             assert_eq!(active_document_ime_draft(&app), Some("a\r\n漢c"));
                             assert_eq!(app.text, "a\r\nbc");
@@ -9509,9 +10265,10 @@ mod tests {
                             let output =
                                 show_document_test_frame(&mut app, &context, 0.2, vec![terminal]);
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
-                            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
-                                app.execute_edit_command(action, ui.ctx());
-                            });
+                            let output =
+                                context.run_headless_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
+                                    app.execute_edit_command(action, ui.ctx());
+                                });
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
                         }
 
@@ -9694,7 +10451,8 @@ mod tests {
         let context = egui::Context::default();
         let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
 
-        let preedit = context.run_ui(ime_preedit_input(0.1, "仮\n名"), |ui| app.show_editor(ui));
+        let preedit =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮\n名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&preedit)
                 .iter()
@@ -9703,7 +10461,8 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
 
-        let _ = context.run_ui(ime_commit_input(0.2, "漢\n字"), |ui| app.show_editor(ui));
+        let _ =
+            context.run_headless_ui(ime_commit_input(0.2, "漢\n字"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a\r\n漢\r\n字");
         assert_eq!(app.selection, Selection::caret(11));
         assert_eq!(app.history.len(), 1);
@@ -9712,8 +10471,9 @@ mod tests {
         assert_eq!(app.selection, selection);
 
         let _ = show_text_test_frame(&mut app, &context, 0.3, Vec::new());
-        let _ = context.run_ui(ime_preedit_input(0.4, "仮\n名"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.5, ""), |ui| app.show_editor(ui));
+        let _ =
+            context.run_headless_ui(ime_preedit_input(0.4, "仮\n名"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.5, ""), |ui| app.show_editor(ui));
         let _ = show_text_test_frame(&mut app, &context, 0.6, Vec::new());
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
@@ -9734,7 +10494,7 @@ mod tests {
                 let context = egui::Context::default();
                 let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
 
-                let _ = context.run_ui(ime_commit_input(0.1, payload), |ui| {
+                let _ = context.run_headless_ui(ime_commit_input(0.1, payload), |ui| {
                     app.show_editor(ui);
                 });
 
@@ -9760,7 +10520,7 @@ mod tests {
             let mut app = text_mode_test_app(source, Selection::caret(1));
             let context = egui::Context::default();
             let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
-            let _ = context.run_ui(ime_preedit_input(0.1, "draft"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "draft"), |ui| {
                 app.show_editor(ui);
             });
             assert!(app.text_ime_composition.is_some());
@@ -9790,10 +10550,10 @@ mod tests {
             let selection = Selection::new(3, 4);
             let mut app = text_mode_test_app(source, selection);
             let context = egui::Context::default();
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
-            let _ = context.run_ui(ime_preedit_input(0.1, "x"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "x"), |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
             assert_eq!(
@@ -9809,7 +10569,7 @@ mod tests {
                     .events
                     .insert(0, key_press(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            let _ = context.run_ui(terminal, |ui| {
+            let _ = context.run_headless_ui(terminal, |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
 
@@ -9825,23 +10585,23 @@ mod tests {
     fn text_editor_enforces_source_byte_limits_across_crlf_projection() {
         let context = egui::Context::default();
         let mut app = text_mode_test_app("a\r\nb", Selection::new(1, 3));
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         let mut replacement = ui_input(800.0, 600.0, 0.1);
         replacement.events = vec![egui::Event::Paste("é".to_owned())];
-        let _ = context.run_ui(replacement, |ui| {
+        let _ = context.run_headless_ui(replacement, |ui| {
             assert!(app.show_text_editor_with_limit(ui, 4).changed);
         });
         assert_eq!(app.text, "aéb");
 
         let mut app = text_mode_test_app("a\r\nb", Selection::new(3, 4));
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         let mut newline = ui_input(800.0, 600.0, 0.3);
         newline.events = vec![egui::Event::Paste("\n".to_owned())];
-        let _ = context.run_ui(newline, |ui| {
+        let _ = context.run_headless_ui(newline, |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         assert_eq!(app.text, "a\r\nb");
@@ -9860,13 +10620,13 @@ mod tests {
             ..NoterApp::default()
         };
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert!(!app.show_text_editor_with_limit(ui, 8).changed);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste("12345é".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             assert!(app.show_text_editor_with_limit(ui, 8).changed);
         });
@@ -9904,7 +10664,7 @@ mod tests {
 
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("X".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(900.0);
             app.render_frame(ui);
         });
@@ -9952,7 +10712,7 @@ mod tests {
         );
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(app.document.is_dirty());
@@ -9971,7 +10731,7 @@ mod tests {
     fn top_menu_aligns_mode_and_theme_controls_opposite_the_application_menus() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::System,
+            theme_prefs: AppTheme::System.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10024,7 +10784,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let output = context.run_ui(input, |ui| {
+        let output = context.run_headless_ui(input, |ui| {
             let mut file_command = None;
             let mut edit_command = None;
             let mut view_command = None;
@@ -10034,10 +10794,10 @@ mod tests {
         let file = text_position(&text, "File");
         let more_menu_position = text_position(&text, "More");
         let mode_control_position = text_position(&text, "Mode: Markdown");
-        let theme = text_position(&text, "Theme: System");
+        let theme = text_position(&text, "Theme: Dark");
         let more_menu_bounds = accesskit_bounds(&output, "More");
         let mode_control_bounds = accesskit_bounds(&output, "Mode: Markdown");
-        let theme_bounds = accesskit_bounds(&output, "Theme: System");
+        let theme_bounds = accesskit_bounds(&output, "Theme: Dark");
 
         assert!(file.x < more_menu_position.x);
         assert!(more_menu_position.x < mode_control_position.x);
@@ -10115,7 +10875,7 @@ mod tests {
     fn narrow_top_controls_keep_specialty_theme_labels_inside_the_viewport() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::AmberScreen,
+            theme_prefs: AppTheme::AmberScreen.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10169,12 +10929,12 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         app.request_document_view(DocumentView::Text);
         let mut input = ui_input(1_200.0, 760.0, 0.1);
         input.events.push(egui::Event::Text("x".to_owned()));
 
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
         assert_eq!(app.view, DocumentView::Text);
         assert_eq!(app.text, "x");
@@ -10187,7 +10947,7 @@ mod tests {
     fn top_mode_switch_and_theme_menu_execute_from_normal_pointer_clicks() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::Light,
+            theme_prefs: AppTheme::Light.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10231,15 +10991,128 @@ mod tests {
             click_input(1_200.0, 760.0, 0.3, dark_choice),
         );
 
-        assert_eq!(app.theme, AppTheme::Dark);
+        assert_eq!(app.theme_prefs, AppTheme::Dark.into_preferences());
         assert_eq!(context.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn theme_slots_swap_live_user_themes_load_without_restart_and_switching_avoids_document_relayout()
+     {
+        let dir = tempdir().expect("tempdir");
+        let mut app = NoterApp {
+            text: "Hello theme switching".to_owned(),
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("fixture text loads");
+        let initial_revision = app.document.revision();
+        app.themes_dir = Some(dir.path().to_path_buf());
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+        app.apply_active_themes(&context);
+        assert_eq!(
+            context.theme(),
+            egui::Theme::Dark,
+            "clean default must open in Dark"
+        );
+
+        // Assign Green Screen to Dark slot and Light to Light slot under System appearance.
+        app.theme_prefs = ThemePreferences {
+            appearance: ThemeAppearance::System,
+            dark_slot: ThemeChoice::BuiltIn(BuiltInTheme::GreenScreen),
+            light_slot: ThemeChoice::BuiltIn(BuiltInTheme::Light),
+        };
+        app.apply_active_themes(&context);
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::GreenScreen.palette().text)
+        );
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Light)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::Light.palette().text)
+        );
+
+        // Drop a valid user theme file after startup and verify it appears in the menu without restart.
+        let user_toml = "\
+schema = 1
+name = \"Ocean Ink\"
+slot = \"dark\"
+bg = \"#0f1722\"
+surface = \"#162130\"
+text = \"#e6eef8\"
+muted = \"#9cb0c8\"
+accent = \"#74b2f0\"
+success = \"#78d49a\"
+warning = \"#e8c066\"
+error = \"#ffb3ab\"
+info = \"#7bc7e4\"
+selection = \"#2b4f7a\"
+";
+        let theme_file = dir.path().join("ocean-ink.toml");
+        fs::write(&theme_file, user_toml).expect("write user theme");
+
+        let closed = show_menu_frame(&mut app, &context, ui_input(1_200.0, 760.0, 0.0));
+        let theme_btn = text_position(&rendered_text(&closed), "Green") + egui::vec2(4.0, 4.0);
+        show_menu_frame(
+            &mut app,
+            &context,
+            click_input(1_200.0, 760.0, 0.1, theme_btn),
+        );
+        let menu = show_menu_frame(&mut app, &context, ui_input(1_200.0, 760.0, 0.15));
+        let menu_labels = rendered_text(&menu);
+        assert!(
+            menu_labels.iter().any(|(label, _)| label == "Ocean Ink"),
+            "user theme must appear without restart: {menu_labels:?}"
+        );
+        assert!(
+            menu_labels
+                .iter()
+                .any(|(label, _)| label == "Open themes folder"),
+            "Theme menu must offer Open themes folder: {menu_labels:?}"
+        );
+
+        // Clicking the user theme commits it to the dark slot without touching document revision.
+        let ocean_pos = text_position(&menu_labels, "Ocean Ink") + egui::vec2(4.0, 4.0);
+        show_menu_frame(
+            &mut app,
+            &context,
+            click_input(1_200.0, 760.0, 0.2, ocean_pos),
+        );
+        assert_eq!(
+            app.theme_prefs.dark_slot,
+            ThemeChoice::User("ocean-ink".to_owned())
+        );
+        assert_eq!(app.document.revision(), initial_revision);
+
+        // Removing the active user theme falls back to the slot's built-in with a notice.
+        fs::remove_file(&theme_file).expect("remove user theme");
+        app.refresh_user_themes(&context);
+        assert_eq!(
+            context
+                .style_of(egui::Theme::Dark)
+                .visuals
+                .override_text_color,
+            Some(BuiltInTheme::Dark.palette().text)
+        );
+        assert!(
+            app.theme_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("ocean-ink"))
+        );
     }
 
     #[test]
     fn top_menu_accessibility_order_matches_visual_order() {
         let mut app = NoterApp {
             view: DocumentView::Markdown,
-            theme: AppTheme::Light,
+            theme_prefs: AppTheme::Light.into_preferences(),
             ..NoterApp::default()
         };
         let context = egui::Context::default();
@@ -10274,7 +11147,7 @@ mod tests {
         theme::configure_styles(&context);
         let mut view_command = None;
 
-        let text_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let text_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(1_200.0);
             app.show_format_toolbar(ui, &mut view_command);
         });
@@ -10282,7 +11155,7 @@ mod tests {
         assert_eq!(view_command, None);
 
         app.select_document_view(DocumentView::Markdown);
-        let markdown_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let markdown_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(1_200.0);
             app.show_format_toolbar(ui, &mut view_command);
         });
@@ -10335,7 +11208,7 @@ mod tests {
         theme::configure_styles(&context);
         let mut command = None;
 
-        let output = context.run_ui(ui_input(420.0, 100.0, 0.0), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 100.0, 0.0), |ui| {
             app.show_format_toolbar(ui, &mut command);
         });
         let format = accesskit_bounds(&output, "Format");
@@ -10367,7 +11240,7 @@ mod tests {
         theme::configure_styles(&context);
         let viewport = egui::vec2(420.0, 300.0);
 
-        let initial = context.run_ui(ui_input(viewport.x, viewport.y, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(viewport.x, viewport.y, 0.0), |ui| {
             app.render_frame(ui);
         });
         let zoom_in = accesskit_node_id(&initial, "Zoom In");
@@ -10385,7 +11258,7 @@ mod tests {
                 },
             ));
         }
-        let activated = context.run_ui(input, |ui| app.render_frame(ui));
+        let activated = context.run_headless_ui(input, |ui| app.render_frame(ui));
         let update = activated
             .platform_output
             .accesskit_update
@@ -10563,12 +11436,12 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let paste = "*x* ".repeat(3_000);
         let mut input = ui_input(800.0, 600.0, 0.1);
         input.events.push(egui::Event::Paste(paste.clone()));
 
-        let _ = context.run_ui(input, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(input, |ui| app.show_editor(ui));
 
         assert_eq!(app.view, DocumentView::Text);
         assert_eq!(app.text, format!("text{paste}"));
@@ -10725,7 +11598,7 @@ mod tests {
             Some(PendingAbandonAction::Reload)
         );
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
         assert_eq!(app.text, "third");
@@ -10805,7 +11678,7 @@ mod tests {
             .expect("the test edit should advance the document revision");
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let commands = &output
@@ -10838,7 +11711,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10861,7 +11734,7 @@ mod tests {
             .expect("the test edit should advance the document revision");
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.protect_native_close(ui.ctx());
         });
         let commands = &output
@@ -10886,7 +11759,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10913,7 +11786,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10933,7 +11806,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
         let commands = &output
@@ -10989,7 +11862,7 @@ mod tests {
                 Trigger::New => app.request_new_document(&context),
                 Trigger::Open => app.request_open(&context),
                 Trigger::Quit => {
-                    let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                    let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                         app.request_close(ui.ctx());
                     });
                 }
@@ -11001,7 +11874,7 @@ mod tests {
                         .or_default()
                         .events
                         .push(egui::ViewportEvent::Close);
-                    let _ = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+                    let _ = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
                 }
             }
 
@@ -11376,13 +12249,13 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(800.0, 240.0, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(800.0, 240.0, 0.0), |ui| {
             app.show_save_recovery_notice(ui);
         });
         let dismiss_position =
             text_position(&rendered_text(&initial), "Dismiss notice") + egui::vec2(4.0, 4.0);
 
-        let _ = context.run_ui(click_input(800.0, 240.0, 1.0, dismiss_position), |ui| {
+        let _ = context.run_headless_ui(click_input(800.0, 240.0, 1.0, dismiss_position), |ui| {
             app.show_save_recovery_notice(ui);
         });
 
@@ -11401,7 +12274,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(900.0, 320.0, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(900.0, 320.0, 0.0), |ui| {
             let _ = show_save_recovery_records(ui, &app.save_recoveries, false);
         });
         let text = rendered_text(&initial);
@@ -11417,7 +12290,7 @@ mod tests {
         let reconcile_position = text_position(&text, "Reconcile...") + egui::vec2(4.0, 4.0);
 
         let mut requested = None;
-        let _ = context.run_ui(click_input(900.0, 320.0, 1.0, reconcile_position), |ui| {
+        let _ = context.run_headless_ui(click_input(900.0, 320.0, 1.0, reconcile_position), |ui| {
             requested = show_save_recovery_records(ui, &app.save_recoveries, false);
         });
         app.pending_recovery_reconciliation = requested;
@@ -11426,9 +12299,10 @@ mod tests {
         assert_eq!(app.save_recoveries.len(), 1);
 
         let confirmation_context = egui::Context::default();
-        let confirmation = confirmation_context.run_ui(ui_input(900.0, 420.0, 0.0), |ui| {
-            let _ = show_save_recovery_reconciliation_contents(ui, &app.save_recoveries[0]);
-        });
+        let confirmation =
+            confirmation_context.run_headless_ui(ui_input(900.0, 420.0, 0.0), |ui| {
+                let _ = show_save_recovery_reconciliation_contents(ui, &app.save_recoveries[0]);
+            });
         let modal_text = rendered_text(&confirmation);
         assert!(
             modal_text
@@ -11460,7 +12334,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::New);
         let context = egui::Context::default();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
 
@@ -11508,7 +12382,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.save_pending_abandon(ui.ctx());
         });
         let commands = &output
@@ -11552,7 +12426,7 @@ mod tests {
         };
         app.last_external_inspect_at = Some(0.0);
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |_| {});
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
         let mut input = egui::RawInput {
             time: Some(20.0),
             ..Default::default()
@@ -11564,7 +12438,8 @@ mod tests {
         };
         input.viewports.insert(egui::ViewportId::ROOT, info);
 
-        let output = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
+        let output = context.run_headless_ui(input, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
 
@@ -11585,8 +12460,9 @@ mod tests {
             .expect("the test edit should advance the document revision");
         arrange_pending_intent(&mut app, PendingAbandonAction::New);
         let context = egui::Context::default();
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         let commands = &output
@@ -11621,7 +12497,7 @@ mod tests {
         let context = egui::Context::default();
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let _ = context.run_ui(focused, |ui| {
+        let _ = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         assert!(app.conflict.is_prompting());
@@ -11639,7 +12515,7 @@ mod tests {
         );
         assert!(app.window_title().contains("shared.txt*"));
 
-        let close_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let close_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let close_commands = &close_output
@@ -11805,7 +12681,7 @@ mod tests {
         assert!(app.lifecycle.pending_intent().is_none());
         assert!(!app.conflict.is_prompting());
         assert!(!app.external_memory_at_risk);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.1), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.1), |ui| {
             app.restore_deferred_input(ui);
             app.show_editor(ui);
         });
@@ -11847,7 +12723,7 @@ mod tests {
             key_press(command, egui::Key::N),
         ];
 
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "retained memory");
         assert_eq!(app.document.path(), Some(path.as_path()));
@@ -11886,14 +12762,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             fs::write(&path, b"external revision")?;
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = vec![egui::Event::WindowFocused(true), event];
 
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
             assert!(app.conflict.is_prompting(), "{label}");
             assert_eq!(app.text, "original", "{label}");
@@ -11902,7 +12778,7 @@ mod tests {
                 .conflict
                 .reduce(ConflictCommand::Decide(ConflictDecision::KeepEditing));
             app.apply_conflict_effect(effect, &context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -11928,7 +12804,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let first_close = context.run_ui(egui::RawInput::default(), |ui| {
+        let first_close = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(app.lifecycle.close_authorized(revision));
@@ -11944,7 +12820,7 @@ mod tests {
         fs::write(&path, b"external revision")?;
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let inspected = context.run_ui(focused, |ui| {
+        let inspected = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         let commands = &inspected
@@ -12199,7 +13075,7 @@ mod tests {
             .expect("fixture edit should advance the revision");
         app.text = "scratch".to_owned();
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         assert!(!app.conflict.is_prompting());
@@ -12214,8 +13090,9 @@ mod tests {
         };
         arrange_saving_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         let commands = &output
@@ -12304,7 +13181,8 @@ mod tests {
         assert!(app.error_msg.is_none());
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         assert_eq!(
@@ -12336,7 +13214,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.render_frame(ui));
+        let output = context.run_headless_ui(input, |ui| app.render_frame(ui));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12506,7 +13384,7 @@ mod tests {
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rec"))
         );
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(
@@ -12564,7 +13442,7 @@ mod tests {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let commands = &output
@@ -12605,7 +13483,7 @@ mod tests {
         assert_eq!(fs::read(&other_link)?, b"shared original");
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.show_hard_link_confirmation(ui.ctx(), None);
         });
         assert_ne!(output.shapes.len(), 0);
@@ -12802,5 +13680,135 @@ mod tests {
         assert_eq!(app.save_recoveries.len(), 0);
         assert!(!app.document.is_dirty());
         Ok(())
+    }
+
+    fn sample_update_report(
+        availability: UpdateAvailability,
+        managed_by: Option<crate::updater::PackageManager>,
+    ) -> UpdateCheckReport {
+        UpdateCheckReport {
+            current_version: "0.1.0-beta.2.2".to_owned(),
+            latest: crate::updater::ReleaseInfo {
+                tag: "v0.1.0-beta.2.3".to_owned(),
+                version: "0.1.0-beta.2.3".to_owned(),
+                release_notes_url:
+                    "https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3".to_owned(),
+            },
+            availability,
+            managed_by,
+            asset: crate::updater::platform_asset_for("windows", "x86_64"),
+        }
+    }
+
+    fn render_updates_dialog_names(app: &mut NoterApp) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_updates(ui.ctx());
+        });
+        let output = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_updates(ui.ctx());
+        });
+        accesskit_names(&output)
+    }
+
+    #[test]
+    fn updates_dialog_opens_idle_without_starting_a_network_check() {
+        let mut app = NoterApp {
+            updates: UpdateStatusState::Open,
+            ..NoterApp::default()
+        };
+        let labels = render_updates_dialog_names(&mut app);
+        assert!(matches!(app.update_action, UpdateActionState::Idle));
+        assert!(app.updates.is_open());
+        assert!(labels.iter().any(|name| name == "Check for updates"));
+    }
+
+    #[test]
+    fn updates_dialog_blocks_install_while_document_is_dirty_and_supports_confirm_cancel() {
+        let report = sample_update_report(UpdateAvailability::UpdateAvailable, None);
+        let mut app = NoterApp {
+            updates: UpdateStatusState::Open,
+            update_action: UpdateActionState::Ready(report.clone()),
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text("dirty unsaved edit")
+            .expect("dirty document");
+        assert!(app.document.is_dirty());
+
+        let dirty_names = render_updates_dialog_names(&mut app);
+        assert!(
+            dirty_names
+                .iter()
+                .any(|name| name.contains("Save or discard unsaved changes"))
+        );
+        assert!(
+            !dirty_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+
+        // Clean document exposes the install button and confirm/cancel two-step gate.
+        let mut clean_app = NoterApp {
+            updates: UpdateStatusState::Open,
+            update_action: UpdateActionState::Ready(report.clone()),
+            ..NoterApp::default()
+        };
+        let clean_names = render_updates_dialog_names(&mut clean_app);
+        assert!(
+            clean_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+
+        // Confirm state displays archive + Confirm install + Cancel.
+        clean_app.update_action = UpdateActionState::ConfirmInstall(report);
+        let confirm_names = render_updates_dialog_names(&mut clean_app);
+        assert!(confirm_names.iter().any(|name| name == "Confirm install"));
+        assert!(confirm_names.iter().any(|name| name == "Cancel"));
+
+        // Package-manager deferral hides direct install and shows manager guidance.
+        clean_app.update_action = UpdateActionState::Ready(sample_update_report(
+            UpdateAvailability::UpdateAvailable,
+            Some(crate::updater::PackageManager::Homebrew),
+        ));
+        let brew_names = render_updates_dialog_names(&mut clean_app);
+        assert!(
+            brew_names
+                .iter()
+                .any(|name| name.contains("brew upgrade noter"))
+        );
+        assert!(
+            !brew_names
+                .iter()
+                .any(|name| name == "Install v0.1.0-beta.2.3...")
+        );
+    }
+
+    #[test]
+    fn poll_update_action_transitions_checking_and_installing_channels() {
+        let mut app = NoterApp::default();
+        let (check_tx, check_rx) = std::sync::mpsc::channel();
+        app.update_action = UpdateActionState::Checking(check_rx);
+        check_tx
+            .send(Ok(sample_update_report(
+                UpdateAvailability::AlreadyCurrent,
+                None,
+            )))
+            .expect("send check report");
+        app.poll_update_action();
+        assert!(matches!(app.update_action, UpdateActionState::Ready(_)));
+
+        let (install_tx, install_rx) = std::sync::mpsc::channel();
+        app.update_action = UpdateActionState::Installing(install_rx);
+        install_tx
+            .send(Err("checksum mismatch".to_owned()))
+            .expect("send install failure");
+        app.poll_update_action();
+        assert!(matches!(
+            app.update_action,
+            UpdateActionState::Failed(ref msg) if msg == "checksum mismatch"
+        ));
     }
 }

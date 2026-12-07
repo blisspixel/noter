@@ -127,6 +127,46 @@ fn set_editor_name(ui: &egui::Ui, id: egui::Id, name: &'static str) {
         .accesskit_node_builder(id, |node| node.set_label(name));
 }
 
+/// Holds `surrender_focus_on` across a `TextEdit` call when the active editor
+/// already owns focus so same-frame keyboard input commits before an outside
+/// click surrenders focus (egui 0.38's `WidgetAtom` runs pointer focus
+/// surrender before the `TextEdit` atom closure processes keystrokes).
+fn with_preserved_same_frame_focus<F>(
+    ui: &mut egui::Ui,
+    editor_accepts_input: bool,
+    restore_focus: bool,
+    show_edit: F,
+) -> (egui::text_edit::TextEditOutput, bool, Option<Selection>)
+where
+    F: FnOnce(&mut egui::Ui) -> (egui::text_edit::TextEditOutput, bool, Option<Selection>),
+{
+    let previous_surrender = editor_accepts_input.then(|| {
+        ui.ctx().options_mut(|options| {
+            std::mem::replace(
+                &mut options.input_options.surrender_focus_on,
+                egui::SurrenderFocusOn::Never,
+            )
+        })
+    });
+    let result = show_edit(ui);
+    if let Some(surrender_focus_on) = previous_surrender {
+        ui.ctx().options_mut(|options| {
+            options.input_options.surrender_focus_on = surrender_focus_on;
+        });
+        let should_surrender = match surrender_focus_on {
+            egui::SurrenderFocusOn::Presses => {
+                ui.input(|input| input.pointer.any_pressed()) && !result.0.response.hovered()
+            }
+            egui::SurrenderFocusOn::Clicks => result.0.response.clicked_elsewhere(),
+            egui::SurrenderFocusOn::Never => false,
+        };
+        if should_surrender && !restore_focus {
+            result.0.response.surrender_focus();
+        }
+    }
+    result
+}
+
 fn show_projected_markdown_text_edit(
     ui: &mut egui::Ui,
     draft: &mut String,
@@ -546,7 +586,7 @@ impl ActiveBlock {
     }
 
     fn editor_id(&self) -> egui::Id {
-        egui::Id::new((ACTIVE_EDITOR_ID, self.editor_serial))
+        egui::Id::unique((ACTIVE_EDITOR_ID, self.editor_serial))
     }
 
     fn apply(&mut self, command: MarkdownCommand) {
@@ -1319,7 +1359,7 @@ impl MarkdownEditor {
                 });
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::Button,
+                    egui::Role::Button,
                     enabled,
                     selected,
                     command.menu_label(),
@@ -1355,11 +1395,8 @@ impl MarkdownEditor {
             })
             .inner;
         response.widget_info(|| {
-            let mut info = egui::WidgetInfo::labeled(
-                egui::WidgetType::ComboBox,
-                style_enabled,
-                "Paragraph style",
-            );
+            let mut info =
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, style_enabled, "Paragraph style");
             info.current_text_value = Some(visible_label.to_owned());
             info
         });
@@ -1399,7 +1436,7 @@ impl MarkdownEditor {
                         .inner;
                     style_response.widget_info(|| {
                         let mut info = egui::WidgetInfo::labeled(
-                            egui::WidgetType::ComboBox,
+                            egui::Role::ComboBox,
                             style_enabled,
                             "Paragraph style",
                         );
@@ -2009,15 +2046,17 @@ impl MarkdownEditor {
             ui.fonts_mut(|fonts| fonts.layout_job(layout.job))
         };
         let (mut output, buffer_was_limited, widget_source_selection) =
-            show_projected_markdown_text_edit(
-                ui,
-                active.editable_draft(),
-                editor_id,
-                maximum_draft_bytes,
-                insertion_context,
-                rows,
-                &mut layouter,
-            );
+            with_preserved_same_frame_focus(ui, editor_accepts_input, restore_focus, |ui| {
+                show_projected_markdown_text_edit(
+                    ui,
+                    active.editable_draft(),
+                    editor_id,
+                    maximum_draft_bytes,
+                    insertion_context,
+                    rows,
+                    &mut layouter,
+                )
+            });
         self.input_was_limited |= buffer_was_limited;
         if restore_focus {
             // Toolbar and mode clicks can surrender the focus requested before
@@ -3208,7 +3247,7 @@ fn markdown_text_format(
         line_height: Some(line_height),
         color,
         background: if source_style.has(STYLE_CODE) {
-            style.visuals.code_bg_color
+            style.visuals.code.bg_color
         } else {
             egui::Color32::TRANSPARENT
         },
@@ -4457,6 +4496,7 @@ fn remap_disjoint_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HeadlessRunUiExt;
 
     fn accesskit_bounds(output: &egui::FullOutput, label: &str) -> egui::accesskit::Rect {
         let nodes = &output
@@ -4633,7 +4673,7 @@ mod tests {
         source: &mut String,
         input: egui::RawInput,
     ) -> egui::FullOutput {
-        context.run_ui(input, |ui| {
+        context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, source);
         })
@@ -4650,7 +4690,7 @@ mod tests {
     fn origin_from_input(input: egui::RawInput) -> EditOrigin {
         let context = egui::Context::default();
         let mut origin = EditOrigin::MarkdownInput;
-        let _ = context.run_ui(input, |ui| origin = direct_input_origin(ui));
+        let _ = context.run_headless_ui(input, |ui| origin = direct_input_origin(ui));
         origin
     }
 
@@ -4742,7 +4782,7 @@ mod tests {
         let mut editor = MarkdownEditor::default();
         editor.activate(0..1, "x".to_owned());
 
-        let compact = context.run_ui(egui::RawInput::default(), |ui| {
+        let compact = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(420.0);
             editor.toolbar(ui);
         });
@@ -4751,7 +4791,7 @@ mod tests {
             "the compact Format control must stay inside the minimum viewport"
         );
 
-        let expanded = context.run_ui(egui::RawInput::default(), |ui| {
+        let expanded = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(EXPANDED_FORMAT_MIN_WIDTH);
             editor.toolbar(ui);
         });
@@ -4790,7 +4830,7 @@ mod tests {
         let mut editor = MarkdownEditor::default();
         editor.activate(0..1, "x".to_owned());
 
-        let initial = context.run_ui(viewport_input(WIDTH, HEIGHT), |ui| {
+        let initial = context.run_headless_ui(viewport_input(WIDTH, HEIGHT), |ui| {
             ui.set_width(WIDTH);
             editor.toolbar(ui);
         });
@@ -4802,7 +4842,13 @@ mod tests {
             .center();
         let mut open_format = viewport_input(WIDTH, HEIGHT);
         append_primary_click(&mut open_format, format_position);
-        let format_menu = context.run_ui(open_format, |ui| {
+        let _ = context.run_headless_ui(open_format, |ui| {
+            ui.set_width(WIDTH);
+            editor.toolbar(ui);
+        });
+        // egui 0.38 runs a sizing pass on a newly opened popup before exposing
+        // its widgets to AccessKit on the rendered follow-up frame.
+        let format_menu = context.run_headless_ui(viewport_input(WIDTH, HEIGHT), |ui| {
             ui.set_width(WIDTH);
             editor.toolbar(ui);
         });
@@ -4841,7 +4887,11 @@ mod tests {
                 data: None,
             },
         ));
-        let style_menu = context.run_ui(open_style, |ui| {
+        let _ = context.run_headless_ui(open_style, |ui| {
+            ui.set_width(WIDTH);
+            editor.toolbar(ui);
+        });
+        let style_menu = context.run_headless_ui(viewport_input(WIDTH, HEIGHT), |ui| {
             ui.set_width(WIDTH);
             editor.toolbar(ui);
         });
@@ -4865,7 +4915,7 @@ mod tests {
         let mut editor = MarkdownEditor::default();
         editor.activate_with_selection(0..9, "# Heading".to_owned(), CharSelection::new(2, 9));
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(EXPANDED_FORMAT_MIN_WIDTH);
             editor.toolbar(ui);
         });
@@ -4996,7 +5046,7 @@ mod tests {
         let formatted_draft = &editor.active.as_ref().expect("active block").draft;
         assert_eq!(markdown_projection_limit(formatted_draft), None);
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 editor.show(ui, &mut source),
                 MarkdownShowOutcome::ProjectionLimitExceeded {
@@ -5690,9 +5740,9 @@ mod tests {
         let _ = show_markdown_frame(&context, &mut editor, &mut source, input);
         assert_eq!(source, "axb");
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert!(editor.restore_deferred_input(ui));
-            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("other-control")));
+            ui.memory_mut(|memory| memory.request_focus(egui::Id::unique("other-control")));
             assert_eq!(
                 editor.show(ui, &mut source),
                 MarkdownShowOutcome::Changed(EditOrigin::MarkdownFormatting)
@@ -5740,13 +5790,13 @@ mod tests {
             ],
             ..Default::default()
         };
-        let _ = context.run_ui(input, |ui| editor.serialize_next_custom_input(ui));
+        let _ = context.run_headless_ui(input, |ui| editor.serialize_next_custom_input(ui));
         assert!(editor.has_deferred_input());
         assert!(!editor.deferred_input_owns_editor);
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert!(!editor.restore_deferred_input(ui));
-            ui.memory_mut(|memory| memory.request_focus(egui::Id::new("other-control")));
+            ui.memory_mut(|memory| memory.request_focus(egui::Id::unique("other-control")));
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
 
@@ -6295,7 +6345,7 @@ mod tests {
         let mut editor = MarkdownEditor::default();
         editor.activate_with_selection(0..8, "**text**".to_owned(), CharSelection::new(2, 6));
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             editor.toolbar(ui);
         });
@@ -6317,7 +6367,7 @@ mod tests {
         let mut source = "text".to_owned();
         editor.activate_with_selection(0..4, source.clone(), CharSelection::new(0, 4));
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6329,7 +6379,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         });
-        let _ = context.run_ui(pressed, |ui| {
+        let _ = context.run_headless_ui(pressed, |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -6346,7 +6396,7 @@ mod tests {
             repeat: true,
             modifiers: egui::Modifiers::COMMAND,
         });
-        let _ = context.run_ui(repeated, |ui| {
+        let _ = context.run_headless_ui(repeated, |ui| {
             ui.set_width(800.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -6360,7 +6410,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         });
-        let _ = context.run_ui(released, |ui| {
+        let _ = context.run_headless_ui(released, |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6373,7 +6423,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         });
-        let _ = context.run_ui(pressed_again, |ui| {
+        let _ = context.run_headless_ui(pressed_again, |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -6423,7 +6473,7 @@ mod tests {
         let mut source = "# Heading\n\nA **formatted** paragraph.\n".to_owned();
         let original = source.clone();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             editor.toolbar(ui);
             assert!(!editor.show(ui, &mut source).changed());
@@ -6442,7 +6492,7 @@ mod tests {
         let context = egui::Context::default();
         let mut rendered_editor = MarkdownEditor::default();
         let mut rendered_source = source.to_owned();
-        let rendered = context.run_ui(egui::RawInput::default(), |ui| {
+        let rendered = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(width);
             assert!(!rendered_editor.show(ui, &mut rendered_source).changed());
         });
@@ -6456,7 +6506,7 @@ mod tests {
         let mut active_editor = MarkdownEditor::default();
         active_editor.activate_first_block(source);
         let mut active_source = source.to_owned();
-        let active = context.run_ui(egui::RawInput::default(), |ui| {
+        let active = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(width);
             assert!(!active_editor.show(ui, &mut active_source).changed());
         });
@@ -6482,7 +6532,7 @@ mod tests {
         let context = egui::Context::default();
         let mut editor = MarkdownEditor::default();
         let mut source = "Select this text".to_owned();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6501,7 +6551,7 @@ mod tests {
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(press, |ui| {
+        let _ = context.run_headless_ui(press, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, &mut source);
         });
@@ -6514,7 +6564,7 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(release, |ui| {
+        let _ = context.run_headless_ui(release, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, &mut source);
         });
@@ -6529,7 +6579,7 @@ mod tests {
         context.enable_accesskit();
         let mut editor = MarkdownEditor::default();
         let mut source = "# Heading".to_owned();
-        let rendered = context.run_ui(egui::RawInput::default(), |ui| {
+        let rendered = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6544,7 +6594,7 @@ mod tests {
                 data: None,
             },
         ));
-        let _ = context.run_ui(click, |ui| {
+        let _ = context.run_headless_ui(click, |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6561,7 +6611,7 @@ mod tests {
             context.enable_accesskit();
             let mut editor = MarkdownEditor::default();
             let mut source = "Keyboard block".to_owned();
-            let rendered = context.run_ui(egui::RawInput::default(), |ui| {
+            let rendered = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(800.0);
                 assert!(!editor.show(ui, &mut source).changed());
             });
@@ -6576,7 +6626,7 @@ mod tests {
                     data: None,
                 },
             ));
-            let _ = context.run_ui(focus, |ui| {
+            let _ = context.run_headless_ui(focus, |ui| {
                 ui.set_width(800.0);
                 assert!(!editor.show(ui, &mut source).changed());
             });
@@ -6589,7 +6639,7 @@ mod tests {
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
             });
-            let _ = context.run_ui(activate, |ui| {
+            let _ = context.run_headless_ui(activate, |ui| {
                 ui.set_width(800.0);
                 assert!(!editor.show(ui, &mut source).changed());
             });
@@ -6608,7 +6658,7 @@ mod tests {
         let mut source = "Accessible source".to_owned();
         editor.activate_first_block(&source);
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6627,7 +6677,7 @@ mod tests {
         let context = egui::Context::default();
         let mut editor = MarkdownEditor::default();
         let mut source = "Select this text directly".to_owned();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -6647,14 +6697,14 @@ mod tests {
             pressed: true,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(press, |ui| {
+        let _ = context.run_headless_ui(press, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, &mut source);
         });
 
         let mut drag = egui::RawInput::default();
         drag.events.push(egui::Event::PointerMoved(end));
-        let _ = context.run_ui(drag, |ui| {
+        let _ = context.run_headless_ui(drag, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, &mut source);
         });
@@ -6667,7 +6717,7 @@ mod tests {
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(release, |ui| {
+        let _ = context.run_headless_ui(release, |ui| {
             ui.set_width(800.0);
             let _ = editor.show(ui, &mut source);
         });
@@ -6680,7 +6730,7 @@ mod tests {
         assert!(selection.active() <= source.len());
 
         editor.apply_command(MarkdownCommand::Bold);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -7228,7 +7278,7 @@ mod tests {
         let scroll_offset = std::cell::Cell::new(0.0);
         {
             let mut show = |input| {
-                context.run_ui(input, |ui| {
+                context.run_headless_ui(input, |ui| {
                     ui.set_width(320.0);
                     scroll_offset.set(
                         egui::ScrollArea::vertical()
@@ -7236,7 +7286,7 @@ mod tests {
                             .max_height(96.0)
                             .show(ui, |ui| editor.show(ui, &mut source))
                             .state
-                            .offset
+                            .clamped_offset()
                             .y,
                     );
                 })
@@ -7372,7 +7422,7 @@ mod tests {
             editor.activate_with_selection(0..source.len(), source.clone(), selection);
             editor.apply_command(MarkdownCommand::Bold);
 
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(800.0);
                 assert_eq!(
                     editor.show(ui, &mut source),
@@ -7402,13 +7452,13 @@ mod tests {
                 .source_selection(CharSelection::caret(rendered.chars().count()));
             editor.activate_with_selection(0..source.len(), source.clone(), selection);
 
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(800.0);
                 assert!(!editor.show(ui, &mut source).changed());
             });
             let mut input = egui::RawInput::default();
             input.events.push(egui::Event::Text("X".to_owned()));
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 ui.set_width(800.0);
                 assert_eq!(
                     editor.show(ui, &mut source),
@@ -7429,7 +7479,7 @@ mod tests {
         assert!(editor.restore_source_selection_with_focus(&source, selected, true));
 
         editor.apply_command(MarkdownCommand::Bold);
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -7485,7 +7535,7 @@ mod tests {
         let context = egui::Context::default();
         let mut editor = MarkdownEditor::default();
         let mut source = "# Heading\n\nA **bold** paragraph.\n".to_owned();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
@@ -7804,7 +7854,7 @@ mod tests {
         assert_ne!(removed.strikethrough, egui::Stroke::NONE);
         assert_eq!(code_marker.color, egui::Color32::TRANSPARENT);
         assert_eq!(code.font_id.family, egui::FontFamily::Monospace);
-        assert_eq!(code.background, style.visuals.code_bg_color);
+        assert_eq!(code.background, style.visuals.code.bg_color);
     }
 
     #[test]
@@ -7820,7 +7870,7 @@ mod tests {
 
         assert_eq!(fence.color, egui::Color32::TRANSPARENT);
         assert_eq!(code.font_id.family, egui::FontFamily::Monospace);
-        assert_eq!(code.background, style.visuals.code_bg_color);
+        assert_eq!(code.background, style.visuals.code.bg_color);
     }
 
     #[test]
@@ -7925,7 +7975,7 @@ mod tests {
         let mut source = "text".to_owned();
 
         let mut outcome = MarkdownShowOutcome::Unchanged;
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             editor.toolbar(ui);
             outcome = editor.show(ui, &mut source);
@@ -8111,13 +8161,13 @@ mod tests {
         let selection = Selection::new(source.len(), "# ".len());
         assert!(editor.restore_source_selection_with_focus(&source, selection, true));
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("X".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -8149,7 +8199,7 @@ mod tests {
         let context = egui::Context::default();
         let mut outcome = MarkdownShowOutcome::Unchanged;
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             outcome = editor.show(ui, &mut source);
         });
@@ -8184,14 +8234,14 @@ mod tests {
         };
         let mut source = "# A\n\nParagraph\n".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert!(!editor.show(ui, &mut source).changed());
         });
 
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("x".to_owned()));
-        let output = context.run_ui(input, |ui| {
+        let output = context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             assert!(editor.show(ui, &mut source).changed());
         });
@@ -8217,7 +8267,7 @@ mod tests {
         };
         let mut source = "# A\n\nParagraph\n".to_owned();
 
-        let initial = context.run_ui(egui::RawInput::default(), |ui| {
+        let initial = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8231,7 +8281,7 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("x".to_owned()));
         append_primary_click(&mut input, paragraph);
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -8265,7 +8315,7 @@ mod tests {
         };
         let mut source = "Paragraph\n\n# A".to_owned();
 
-        let initial = context.run_ui(egui::RawInput::default(), |ui| {
+        let initial = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8279,7 +8329,7 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("x".to_owned()));
         append_primary_click(&mut input, paragraph);
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             assert_eq!(
                 editor.show(ui, &mut source),
@@ -8340,7 +8390,7 @@ mod tests {
                 };
                 let mut source = "abcXYZ".to_owned();
 
-                let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                     ui.set_width(800.0);
                     assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
                 });
@@ -8353,7 +8403,7 @@ mod tests {
                 if !escape_first {
                     input.events.push(escape());
                 }
-                let _ = context.run_ui(input, |ui| {
+                let _ = context.run_headless_ui(input, |ui| {
                     ui.set_width(800.0);
                     assert_eq!(
                         editor.show(ui, &mut source),
@@ -8402,7 +8452,7 @@ mod tests {
             };
             let mut source = "# A".to_owned();
 
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(800.0);
                 assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
             });
@@ -8415,7 +8465,7 @@ mod tests {
                 repeat: false,
                 modifiers,
             });
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 ui.set_width(800.0);
                 assert_eq!(
                     editor.show(ui, &mut source),
@@ -8464,13 +8514,13 @@ mod tests {
             .editor_id();
         let mut source = "bounded".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show(ui, &mut source);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("!".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             assert!(editor.show(ui, &mut source).changed());
         });
@@ -8496,7 +8546,7 @@ mod tests {
         editor.activate_with_selection(0..11, "hello world".to_owned(), CharSelection::caret(11));
         let mut source = "hello world".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8513,7 +8563,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(home, |ui| {
+        let _ = context.run_headless_ui(home, |ui| {
             ui.set_width(640.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8531,7 +8581,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(end, |ui| {
+        let _ = context.run_headless_ui(end, |ui| {
             ui.set_width(640.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8550,7 +8600,7 @@ mod tests {
         editor.activate_with_selection(0..11, "hello world".to_owned(), CharSelection::caret(0));
         let mut source = "hello world".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show(ui, &mut source);
         });
@@ -8563,7 +8613,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::SHIFT,
         });
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -8926,14 +8976,14 @@ mod tests {
         let (mut editor, editor_id) = editor_with_active(source_text, source_text.chars().count());
         let mut source = source_text.to_owned();
         context.memory_mut(|memory| memory.request_focus(editor_id));
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, maximum);
         });
 
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste("\nX".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, maximum);
         });
@@ -8963,7 +9013,7 @@ mod tests {
             };
             let mut source = source_text.to_owned();
             context.memory_mut(|memory| memory.request_focus(editor_id));
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(640.0);
                 assert!(
                     !editor
@@ -8978,7 +9028,7 @@ mod tests {
                 })],
                 ..Default::default()
             };
-            let _ = context.run_ui(preedit, |ui| {
+            let _ = context.run_headless_ui(preedit, |ui| {
                 ui.set_width(640.0);
                 assert!(
                     !editor
@@ -8996,7 +9046,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = context.run_ui(terminal, |ui| {
+            let _ = context.run_headless_ui(terminal, |ui| {
                 ui.set_width(640.0);
                 assert!(
                     !editor
@@ -9062,7 +9112,7 @@ mod tests {
                 ..Default::default()
             };
             let mut sanitized = None;
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 ui.set_width(800.0);
                 let _ = editor.show_with_source_byte_limit(ui, &mut source, 64);
                 sanitized = ui.input(|input| match &input.events[0] {
@@ -9096,7 +9146,7 @@ mod tests {
         let (mut editor, editor_id) = editor_with_active(source_text, 0);
         let mut source = source_text.to_owned();
         context.memory_mut(|memory| memory.request_focus(editor_id));
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(800.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, 7);
         });
@@ -9109,7 +9159,7 @@ mod tests {
             ..Default::default()
         };
         let mut sanitized = None;
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(800.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, 7);
             sanitized = ui.input(|input| match &input.events[0] {
@@ -9151,7 +9201,7 @@ mod tests {
         editor.activate(0..4, "text".to_owned());
         let mut source = "text".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert!(
                 !editor
@@ -9161,7 +9211,7 @@ mod tests {
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste("12345é".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             assert!(
                 editor
@@ -9183,13 +9233,13 @@ mod tests {
         let (mut editor, editor_id) = editor_with_active(&source, 4);
         context.memory_mut(|memory| memory.request_focus(editor_id));
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, maximum);
         });
         let mut enter = egui::RawInput::default();
         enter.events.push(enter_key());
-        let _ = context.run_ui(enter, |ui| {
+        let _ = context.run_headless_ui(enter, |ui| {
             ui.set_width(640.0);
             assert!(
                 editor
@@ -9201,7 +9251,7 @@ mod tests {
 
         let mut paste = egui::RawInput::default();
         paste.events.push(egui::Event::Paste("ABCDE".to_owned()));
-        let _ = context.run_ui(paste, |ui| {
+        let _ = context.run_headless_ui(paste, |ui| {
             ui.set_width(640.0);
             assert_eq!(
                 editor.show_with_source_byte_limit(ui, &mut source, maximum),
@@ -9221,13 +9271,13 @@ mod tests {
         let (mut editor, editor_id) = editor_with_active(&source, 6);
         context.memory_mut(|memory| memory.request_focus(editor_id));
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, maximum);
         });
         let mut enter = egui::RawInput::default();
         enter.events.push(enter_key());
-        let _ = context.run_ui(enter, |ui| {
+        let _ = context.run_headless_ui(enter, |ui| {
             ui.set_width(640.0);
             assert_eq!(
                 editor.show_with_source_byte_limit(ui, &mut source, maximum),
@@ -9247,13 +9297,13 @@ mod tests {
         let (mut editor, editor_id) = editor_with_active(&source, 4);
         context.memory_mut(|memory| memory.request_focus(editor_id));
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = editor.show_with_source_byte_limit(ui, &mut source, maximum);
         });
         let mut enter = egui::RawInput::default();
         enter.events.push(enter_key());
-        let _ = context.run_ui(enter, |ui| {
+        let _ = context.run_headless_ui(enter, |ui| {
             ui.set_width(640.0);
             assert_eq!(
                 editor.show_with_source_byte_limit(ui, &mut source, maximum),
@@ -9295,7 +9345,7 @@ mod tests {
         editor.activate(0..4, "text".to_owned());
         let mut source = "text".to_owned();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
@@ -9303,7 +9353,7 @@ mod tests {
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste(paste.clone()));
         let mut outcome = MarkdownShowOutcome::Unchanged;
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             outcome = editor.show(ui, &mut source);
         });

@@ -578,7 +578,8 @@ mod tests {
                     continue;
                 };
                 document.apply_transaction(&transaction).expect("the edit applies");
-                proptest::prop_assert_eq!(String::from(document.rope()), after.clone());
+                let actual = String::from(document.rope());
+                proptest::prop_assert_eq!(actual.as_str(), after.as_str());
                 proptest::prop_assert_eq!(*document.line_endings(), LineEndingProfile::detect(&after));
                 proptest::prop_assert_eq!(document.is_dirty(), document.to_bytes() != saved);
             }

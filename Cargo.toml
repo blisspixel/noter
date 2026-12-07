@@ -2,13 +2,11 @@
 name = "noter"
 version = "0.1.0-beta.2.2"
 edition = "2024"
-rust-version = "1.99.1" # Verified and pinned by rust-toolchain.toml and CI.
 authors = ["Nick"]
 description = "A focused, private text and Markdown editor for Windows, macOS, and Linux."
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/blisspixel/noter"
-homepage = "https://github.com/blisspixel/noter"
 keywords = ["notepad", "text-editor", "plain-text", "markdown", "cross-platform"]
 categories = ["gui", "text-editors"]
 
@@ -26,6 +24,10 @@ harness = false
 
 [[bench]]
 name = "navigation_latency"
+harness = false
+
+[[bench]]
+name = "word_count_latency"
 harness = false
 
 [package.metadata.wix]
@@ -55,14 +57,14 @@ resolver = "3"
 
 [dependencies]
 blake3 = { version = "1.8", default-features = false, features = ["std"] }
-eframe = { version = "0.35", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 getrandom = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 noter-platform = { version = "=0.1.0-beta.2.2", path = "crates/noter-platform" }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = { version = "1.13", default-features = false, features = ["perf", "std", "unicode-case"] }
-rfd = "0.17"
-skrifa = { version = "0.42", default-features = false, features = ["std"] }
+rfd = "0.18"
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 thiserror = "2.0"
 ropey = "1.6"
 unicode-width = { version = "0.2", default-features = false }
@@ -160,6 +162,6 @@ aarch64-apple-darwin = "macos-15"
 
 [workspace.metadata.dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1"
-"actions/upload-artifact" = "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
-"actions/download-artifact" = "70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3"
-"actions/attest" = "c32b4b8b198b65d0bd9d63490e847ff7b53989d4"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+"actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6"
