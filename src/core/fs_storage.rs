@@ -3860,7 +3860,7 @@ mod tests {
                 .file_name()
                 .is_some_and(is_retained_save_sibling_name)
         );
-        drop(temporary_a);
+        cleanup_fixture(temporary_a)?;
 
         // Destination-scoped listing returns only b.md's siblings (plus any legacy untagged ones).
         let legacy = directory
