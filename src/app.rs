@@ -4564,8 +4564,7 @@ impl NoterApp {
             let path_bytes = self
                 .crash_recovery
                 .active_offer()
-                .map(|offer| offer.metadata().original_path().to_vec())
-                .unwrap_or_default();
+                .map_or_default(|offer| offer.metadata().original_path().to_vec());
             match self.crash_recovery.restore_active_offer() {
                 Ok((mut document, selection)) => {
                     let notice = crate::crash_recovery::bind_recovered_destination(

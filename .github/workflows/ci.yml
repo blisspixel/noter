@@ -7,10 +7,6 @@ on:
   pull_request:
     branches: [ main ]
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -24,12 +20,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - name: Read Rust toolchain pin
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
           targets: aarch64-apple-darwin, x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo fmt
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -47,14 +50,14 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --workspace --no-deps
       - name: Install cargo-audit
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-audit@0.22.2
+          tool: cargo-audit@0.23.0
           fallback: none
       - name: Audit locked dependencies
         run: cargo audit --deny warnings
       - name: Install cargo-deny
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-deny@0.19.8
           fallback: none
@@ -70,10 +73,17 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - name: Read Rust toolchain pin
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Enable Cloud Files native test support
         if: runner.os == 'Windows'
@@ -96,7 +106,7 @@ jobs:
 
       - name: Upload native recovery identity evidence
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: recovery-identity-linux
           path: ${{ runner.temp }}/recovery-identity.json
@@ -163,27 +173,32 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: matrix.os == 'ubuntu-latest'
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19 # cargo-llvm-cov
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-llvm-cov@0.8.7
+          tool: cargo-llvm-cov@0.9.4
           fallback: none
-      - name: Enforce whole-workspace coverage (Linux only)
+      - name: Collect instrumented coverage once (Linux only)
         if: matrix.os == 'ubuntu-latest'
         run: >
           cargo llvm-cov --locked --all-targets --all-features --workspace
+          --no-report
+      - name: Enforce whole-workspace coverage (Linux only)
+        if: matrix.os == 'ubuntu-latest'
+        run: >
+          cargo llvm-cov report --locked -p noter -p noter-platform
           --fail-under-lines 80
           --lcov --output-path lcov.info
       - name: Enforce trust-kernel coverage (Linux only)
         if: matrix.os == 'ubuntu-latest'
         run: >
-          cargo llvm-cov --locked --all-targets --all-features --workspace
+          cargo llvm-cov report --locked -p noter -p noter-platform
           --ignore-filename-regex
           'src[/\\](app|bounded_text_input|desktop_session|editor_settings|find_ui|go_to_line_ui|idle_screen|main|markdown_ui|theme)\.rs$'
           --fail-under-lines 90
           --summary-only
       - name: Upload coverage artifact
         if: matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-linux
           path: lcov.info
@@ -264,16 +279,23 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - name: Read Rust toolchain pin
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Enable Cloud Files native test support
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/ensure_windows_cloud_filter.ps1
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-mutants@27.1.0
           fallback: none
@@ -352,7 +374,7 @@ jobs:
         run: python scripts/check_mutation_infrastructure.py mutants.out
       - name: Upload mutation results
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutation-results-${{ matrix.scope }}
           path: mutants.out

@@ -1121,7 +1121,7 @@ impl CrashRecoverySession {
     ) {
         let now = self.monotonic_now();
         let content = document.to_bytes();
-        let original_path = document.path().map(path_to_bytes).unwrap_or_default();
+        let original_path = document.path().map_or_default(path_to_bytes);
         let Ok(snapshot) = RecoverySnapshot::try_new_with_lineage(
             RecoverySnapshotParts {
                 document_id: self.document_id,
@@ -1245,8 +1245,7 @@ impl CrashRecoverySession {
         let batch = self
             .persist_outcomes
             .take()
-            .map(|outcomes| outcomes.try_iter().collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map_or_default(|outcomes| outcomes.try_iter().collect::<Vec<_>>());
         for outcome in batch {
             self.apply_persist_outcome(&outcome);
         }

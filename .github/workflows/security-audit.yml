@@ -5,10 +5,6 @@ on:
   schedule:
     - cron: '23 7 * * 1'
 
-concurrency:
-  group: security-audit-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
@@ -19,18 +15,25 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - name: Read Rust toolchain pin
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel="$(tr -d '\r' < rust-toolchain.toml | sed -n 's/^channel = "\([^"]*\)"$/\1/p')"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
-          toolchain: 1.99.1
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - name: Install cargo-audit
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-audit@0.22.2
+          tool: cargo-audit@0.23.0
           fallback: none
       - name: Audit locked dependencies
         run: cargo audit --deny warnings
       - name: Install cargo-deny
-        uses: taiki-e/install-action@e62b3bdab54265ba809383c8707cb0600da93f19
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-deny@0.19.8
           fallback: none

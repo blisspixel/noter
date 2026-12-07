@@ -67,8 +67,9 @@ cargo deny --locked check
 ruff check scripts
 ruff format --check scripts
 python -m unittest discover -s scripts -p 'test_*.py'
-cargo llvm-cov --locked --all-targets --all-features --workspace --fail-under-lines 80
-cargo llvm-cov --locked --all-targets --all-features --workspace --ignore-filename-regex 'src[/\\](app|bounded_text_input|desktop_session|editor_settings|find_ui|go_to_line_ui|idle_screen|main|markdown_ui|theme)\.rs$' --fail-under-lines 90
+cargo llvm-cov --locked --all-targets --all-features --workspace --no-report
+cargo llvm-cov report --locked -p noter -p noter-platform --fail-under-lines 80 --lcov --output-path lcov.info
+cargo llvm-cov report --locked -p noter -p noter-platform --ignore-filename-regex 'src[/\\](app|bounded_text_input|desktop_session|editor_settings|find_ui|go_to_line_ui|idle_screen|main|markdown_ui|theme)\.rs$' --fail-under-lines 90 --summary-only
 ```
 
 The excluded binary modules are immediate-mode GUI, presentation, and local

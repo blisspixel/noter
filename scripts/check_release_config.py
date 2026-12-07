@@ -36,14 +36,14 @@ PINNED_RELEASE_TOOL_DIGESTS = {
 }
 PINNED_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 REVIEWED_RELEASE_WORKFLOW_SHA256 = (
-    "ca2a96678798a0ae2b1156d307e8c6928fefb1ae1748a5c538f76ebdc786aa1c"
+    "b3deef6f91ba326a3f3098947cd3406958864013fe965cc31d5768930ef199bf"
 )
 REVIEWED_WIX_SHA256 = "e5d076bdc22fb9defddd69fda19150c50a48d6a82abba227b2d059de87d3d986"
 REVIEWED_CI_WORKFLOW_SHA256 = (
-    "523fce58c5ab966b099a0a6a9c87c2900a22e19ec7d177ee2a6d83d3ab87d523"
+    "1f4bd1a4495e4cf30d8c66353a06e6ac021350040818a83d2f138f0379dc13ba"
 )
 REVIEWED_CI_TEST_JOB_SHA256 = (
-    "b842e228aa0deb0fdada39014c4af4b01909a13d56bd3f4f6bdd138d519ee7ad"
+    "7c64264754130074ecf14345c91d58cd8610632c2c4251b4d1617bcde688a9cb"
 )
 REVIEWED_WINDOWS_CLOUD_FILTER_SCRIPT_SHA256 = (
     "11fe78e1c8347a546c7632338249d5bd89e907c169f5224736160886721a0e80"
@@ -986,6 +986,16 @@ def validate_license_inventory(
         (generator, '"--frozen",', "frozen license scan"),
         (
             ci_workflow,
+            "cargo llvm-cov --locked --all-targets --all-features --workspace\n          --no-report",
+            "single-pass instrumented coverage collection",
+        ),
+        (
+            ci_workflow,
+            "cargo llvm-cov report --locked -p noter -p noter-platform",
+            "workspace-complete coverage reporting",
+        ),
+        (
+            ci_workflow,
             "CARGO_PROFILE_TEST_CODEGEN_UNITS: '8'",
             "bounded macOS mutation codegen units",
         ),
@@ -1217,26 +1227,34 @@ def validate_toolchain_pin(
     platform_manifest: str,
     workflows: list[tuple[str, str]],
 ) -> list[str]:
-    """Require one Rust pin across the toolchain file, manifests, and CI."""
+    """Require one Rust pin in rust-toolchain.toml read dynamically by CI."""
 
     channel = re.search(r'(?m)^channel = "([^"]+)"\s*$', toolchain_file)
     if channel is None:
         return ["rust-toolchain.toml has no channel pin"]
-    pin = channel.group(1)
     errors: list[str] = []
     for name, manifest in (
         ("Cargo.toml", root_manifest),
         ("crates/noter-platform/Cargo.toml", platform_manifest),
     ):
-        rust_version = re.search(r'(?m)^rust-version = "([^"]+)"', manifest)
-        if rust_version is None or rust_version.group(1) != pin:
-            errors.append(f"{name} rust-version must match rust-toolchain.toml ({pin})")
-    for name, workflow in workflows:
-        pins = re.findall(r"(?m)^[ ]+toolchain: (\S+)\s*$", workflow)
-        if not pins or any(item != pin for item in pins):
+        if re.search(r"(?m)^rust-version\s*=", manifest):
             errors.append(
-                f"{name} toolchain pin must match rust-toolchain.toml ({pin})"
+                f"{name} must not duplicate rust-version; keep the pin only in rust-toolchain.toml"
             )
+    for name, workflow in workflows:
+        pins = re.findall(r"(?m)^[ ]+toolchain: (.+?)\s*$", workflow)
+        if not pins or any(
+            item != "${{ steps.rust-toolchain.outputs.channel }}" for item in pins
+        ):
+            errors.append(
+                f"{name} must read its Rust toolchain from rust-toolchain.toml"
+            )
+        if "rust-toolchain.toml" not in workflow:
+            errors.append(
+                f"{name} must read its Rust toolchain channel from rust-toolchain.toml"
+            )
+        if "cancel-in-progress: true" in workflow:
+            errors.append(f"{name} must not set cancel-in-progress: true")
     return errors
 
 

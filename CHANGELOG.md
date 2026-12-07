@@ -6,6 +6,17 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Adopt the shared `agent-baseline v1` working agreement in `AGENTS.md` with
+  `CLAUDE.md` pointing directly to it (#117).
+- Pin Rust 1.100.1 solely in `rust-toolchain.toml` and read it dynamically in
+  CI workflows; remove redundant `package.homepage` and `rust-version`
+  duplication; add daily grouped Dependabot updates, a Dependabot auto-merge
+  workflow, and version comments on SHA-pinned actions; and remove
+  `cancel-in-progress: true` from CI and security-audit workflows (#116).
+- Collect Linux coverage once with `cargo llvm-cov --no-report` and enforce
+  both the 80 percent workspace gate (with `lcov.info`) and the 90 percent
+  trust-kernel gate via independent `cargo llvm-cov report --locked -p noter -p noter-platform`
+  passes (#114).
 - Upgrade `url` to 2.5.9 (RUSTSEC-2026-0592), `rustix` to 1.1.6
   (RUSTSEC-2026-0486), `pin-project-lite` to 0.2.19 (replacing yanked 0.2.17),
   and `form_urlencoded` to 1.2.3, and refresh `THIRD-PARTY-LICENSES.html`.

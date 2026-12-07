@@ -446,8 +446,7 @@ impl TuiSession {
         let path_bytes = self
             .recovery
             .active_offer()
-            .map(|offer| offer.metadata().original_path().to_vec())
-            .unwrap_or_default();
+            .map_or_default(|offer| offer.metadata().original_path().to_vec());
         match self.recovery.restore_active_offer() {
             Ok((mut document, selection)) => {
                 let notice =
@@ -717,8 +716,7 @@ impl TuiSession {
         self.prompt_input = self
             .document
             .path()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_default(|path| path.to_string_lossy().into_owned());
         self.prompt = PromptMode::SaveAs;
         SaveStep::AwaitingInput
     }
@@ -3455,15 +3453,13 @@ mod tests {
 
     fn recovery_record_paths(store: &std::path::Path) -> Vec<std::path::PathBuf> {
         let records = crate::crash_recovery::recovery_store_root_for_test(store).join("records");
-        std::fs::read_dir(records)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "rec"))
-                    .collect()
-            })
-            .unwrap_or_default()
+        std::fs::read_dir(records).map_or_default(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "rec"))
+                .collect()
+        })
     }
 
     /// Changes the platform change token without changing bytes.
@@ -4987,8 +4983,7 @@ mod tests {
         session
             .status_message
             .as_ref()
-            .map(|(message, _)| message.clone())
-            .unwrap_or_default()
+            .map_or_default(|(message, _)| message.clone())
     }
 
     #[cfg(unix)]

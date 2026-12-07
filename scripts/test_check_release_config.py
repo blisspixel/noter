@@ -73,62 +73,70 @@ class ReleaseConfigurationTests(unittest.TestCase):
     def test_repository_configuration_is_consistent(self) -> None:
         self.assertEqual(validate_repository(), [])
 
-    def test_toolchain_pins_must_match_rust_toolchain_toml(self) -> None:
+    def test_toolchain_pins_reject_duplicate_manifest_rust_version(self) -> None:
         errors = validate_toolchain_pin(
-            'channel = "1.99.1"\n',
-            'rust-version = "1.97.1"\n',
-            'rust-version = "1.99.1"\n',
-            [(".github/workflows/ci.yml", "          toolchain: 1.99.1\n")],
-        )
-        self.assertEqual(
-            errors,
-            ["Cargo.toml rust-version must match rust-toolchain.toml (1.99.1)"],
-        )
-
-    def test_toolchain_pin_rejects_a_drifted_workflow_and_platform_manifest(
-        self,
-    ) -> None:
-        errors = validate_toolchain_pin(
-            'channel = "1.99.1"\n',
-            'rust-version = "1.99.1"\n',
-            'rust-version = "1.97.1"\n',
+            'channel = "1.100.1"\n',
+            'rust-version = "1.100.1"\n',
+            "\n",
             [
                 (
-                    ".github/workflows/security-audit.yml",
-                    "          toolchain: 1.97.1\n",
+                    ".github/workflows/ci.yml",
+                    "rust-toolchain.toml\n          toolchain: ${{ steps.rust-toolchain.outputs.channel }}\n",
                 )
             ],
         )
         self.assertEqual(
             errors,
             [
-                "crates/noter-platform/Cargo.toml rust-version must match "
-                "rust-toolchain.toml (1.99.1)",
-                ".github/workflows/security-audit.yml toolchain pin must match "
-                "rust-toolchain.toml (1.99.1)",
+                "Cargo.toml must not duplicate rust-version; keep the pin only in rust-toolchain.toml"
             ],
         )
 
-    def test_toolchain_pin_rejects_a_workflow_without_a_pin(self) -> None:
+    def test_toolchain_pin_rejects_a_hardcoded_workflow_and_platform_manifest(
+        self,
+    ) -> None:
         errors = validate_toolchain_pin(
-            'channel = "1.99.1"\n',
-            'rust-version = "1.99.1"\n',
-            'rust-version = "1.99.1"\n',
-            [(".github/workflows/ci.yml", "name: CI\n")],
+            'channel = "1.100.1"\n',
+            "\n",
+            'rust-version = "1.100.1"\n',
+            [
+                (
+                    ".github/workflows/security-audit.yml",
+                    "rust-toolchain.toml\n          toolchain: 1.99.1\n",
+                )
+            ],
         )
         self.assertEqual(
             errors,
             [
-                ".github/workflows/ci.yml toolchain pin must match "
-                "rust-toolchain.toml (1.99.1)"
+                "crates/noter-platform/Cargo.toml must not duplicate rust-version; "
+                "keep the pin only in rust-toolchain.toml",
+                ".github/workflows/security-audit.yml must read its Rust toolchain "
+                "from rust-toolchain.toml",
+            ],
+        )
+
+    def test_toolchain_pin_rejects_a_workflow_without_a_toolchain_step(self) -> None:
+        errors = validate_toolchain_pin(
+            'channel = "1.100.1"\n',
+            "\n",
+            "\n",
+            [(".github/workflows/ci.yml", "name: CI\ncancel-in-progress: true\n")],
+        )
+        self.assertEqual(
+            errors,
+            [
+                ".github/workflows/ci.yml must read its Rust toolchain from rust-toolchain.toml",
+                ".github/workflows/ci.yml must read its Rust toolchain channel from rust-toolchain.toml",
+                ".github/workflows/ci.yml must not set cancel-in-progress: true",
             ],
         )
 
     def test_toolchain_file_must_declare_a_channel(self) -> None:
         errors = validate_toolchain_pin(
             "\n",
-            'rust-version = "1.99.1"\n',
-            'rust-version = "1.99.1"\n',
+            "\n",
+            "\n",
             [],
         )
         self.assertEqual(errors, ["rust-toolchain.toml has no channel pin"])

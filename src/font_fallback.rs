@@ -551,8 +551,7 @@ fn rank_candidates(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
     files.sort_by_cached_key(|path| {
         let stem = path
             .file_stem()
-            .map(|stem| stem.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|stem| stem.to_string_lossy().to_lowercase());
         let preferred = PREFERRED_STEMS
             .iter()
             .position(|name| stem == *name)
