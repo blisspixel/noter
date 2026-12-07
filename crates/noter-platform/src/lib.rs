@@ -3587,7 +3587,7 @@ mod imp {
         TimedOut,
     }
 
-    const MAX_WINDOWS_WAIT_MS: u32 = u32::MAX - 1;
+    const MAX_WINDOWS_WAIT_MS: u32 = 0xffff_fffe;
 
     /// Converts a wait duration to a bounded Windows millisecond timeout that
     /// never becomes `INFINITE` (`u32::MAX`).
@@ -3616,7 +3616,7 @@ mod imp {
 
     /// Reports whether a Windows virtual-key code with a zero `UnicodeChar`
     /// still translates into a VT byte sequence under `ENABLE_VIRTUAL_TERMINAL_INPUT`.
-    const fn is_vt_translated_virtual_key(virtual_key: u16) -> bool {
+    const fn windows_is_vt_translated_virtual_key(virtual_key: u16) -> bool {
         matches!(
             virtual_key,
             0x08 // VK_BACK
@@ -3645,7 +3645,8 @@ mod imp {
                 #[allow(unsafe_code)]
                 let unicode_char = unsafe { key.uChar.UnicodeChar };
                 if key.bKeyDown != 0
-                    && (unicode_char != 0 || is_vt_translated_virtual_key(key.wVirtualKeyCode))
+                    && (unicode_char != 0
+                        || windows_is_vt_translated_virtual_key(key.wVirtualKeyCode))
                 {
                     WindowsConsoleRecord::Readable
                 } else {
@@ -5341,14 +5342,14 @@ mod imp {
             WINDOWS_SID_HEADER_SIZE, WINDOWS_SID_SUBAUTHORITY_SIZE, WindowsConsoleRecord,
             WindowsConsoleStream, WindowsLocalWideString, WindowsSecurityDescriptor,
             WindowsStateAceKind, WindowsWaitStatus, classify_windows_console_record,
-            classify_windows_wait_result, is_vt_translated_virtual_key,
-            windows_apply_directory_dacl_for_test, windows_classify_state_ace,
-            windows_combine_disjoint_flags, windows_console_streams_ready,
-            windows_create_new_file_with_security, windows_create_private_directory,
-            windows_create_private_new_file, windows_delete_open_file,
-            windows_descriptor_dacl_sddl, windows_directory_security_components_are_valid,
-            windows_extended_information, windows_finalize_private_creation,
-            windows_identity_from_information, windows_open_existing_no_follow,
+            classify_windows_wait_result, windows_apply_directory_dacl_for_test,
+            windows_classify_state_ace, windows_combine_disjoint_flags,
+            windows_console_streams_ready, windows_create_new_file_with_security,
+            windows_create_private_directory, windows_create_private_new_file,
+            windows_delete_open_file, windows_descriptor_dacl_sddl,
+            windows_directory_security_components_are_valid, windows_extended_information,
+            windows_finalize_private_creation, windows_identity_from_information,
+            windows_is_vt_translated_virtual_key, windows_open_existing_no_follow,
             windows_open_for_cleanup, windows_open_for_reconciliation,
             windows_private_directory_security_matches, windows_private_security_policy,
             windows_private_security_policy_for_sid, windows_raw_handle_is_bound,
@@ -6171,7 +6172,7 @@ mod imp {
                 0x88,
             ] {
                 assert!(
-                    !is_vt_translated_virtual_key(modifier_vk),
+                    !windows_is_vt_translated_virtual_key(modifier_vk),
                     "vk {modifier_vk:#x} must not be treated as VT-translated"
                 );
                 assert_eq!(
@@ -6182,7 +6183,7 @@ mod imp {
             for vt_vk in [
                 0x08, 0x09, 0x0D, 0x1B, 0x21, 0x26, 0x28, 0x2D, 0x2E, 0x70, 0x87,
             ] {
-                assert!(is_vt_translated_virtual_key(vt_vk));
+                assert!(windows_is_vt_translated_virtual_key(vt_vk));
                 assert_eq!(
                     classify_windows_console_record(&key_record(1, vt_vk, 0)),
                     WindowsConsoleRecord::Readable
