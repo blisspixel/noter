@@ -20,6 +20,11 @@ use noter::core::lifecycle::{
 };
 use noter::core::line_endings::LineEndingProfile;
 use noter::core::markdown::count_markdown_diagnostics;
+use noter::core::markdown_quality::{
+    CancellationFlag, DiagnosticCategory, FormatOutcome, FormatProposal, MarkdownProfile,
+    QualityAnalysis, QualityDiagnostic, QualityError, RuleSet, analyze_quality,
+    build_diagnostic_fix_transaction, format_markdown_document,
+};
 use noter::core::revision::Revision;
 use noter::core::save::{
     FileObservation, RetainedSaveSibling, SaveOutcome, SaveStage, TargetState,
@@ -755,6 +760,40 @@ impl RecoveryOffNotice {
 }
 
 #[derive(Default)]
+enum FormatDialogState {
+    #[default]
+    Closed,
+    Unchanged,
+    Proposed(Box<FormatProposal>),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct MarkdownQualityUiState {
+    format_dialog: FormatDialogState,
+    diagnostics_open: bool,
+    diagnostics_cache: Option<Result<QualityAnalysis, QualityError>>,
+}
+
+fn format_quality_error(error: &QualityError) -> String {
+    match error {
+        QualityError::SourceTooLarge { max_bytes, .. } => format!(
+            "Document exceeds the {max_bytes}-byte Markdown quality limit. Text Mode editing and saving remain available."
+        ),
+        QualityError::EventBudgetExceeded { max_events } => format!(
+            "Document exceeded the {max_events}-event parser budget. Text Mode editing and saving remain available."
+        ),
+        QualityError::Cancelled => "Markdown quality pass was cancelled.".to_owned(),
+        QualityError::SemanticMismatch => {
+            "Formatting was refused because the candidate would change document semantics. Source was left unchanged."
+                .to_owned()
+        }
+        QualityError::InvalidFix(reason) => format!("Could not apply fix: {reason}."),
+        QualityError::Transaction(err) => format!("Could not build edit transaction: {err}"),
+    }
+}
+
+#[derive(Default)]
 struct ThemeMenuState {
     slot: Option<ThemeSlot>,
     was_open: bool,
@@ -817,6 +856,7 @@ pub struct NoterApp {
     about_open: bool,
     updates: UpdateStatusState,
     update_action: UpdateActionState,
+    markdown_quality_ui: MarkdownQualityUiState,
     /// The last title handed to the window manager, so repeats are not resent.
     sent_window_title: Option<String>,
     pending_hard_link_save: Option<PendingHardLinkSave>,
@@ -899,6 +939,7 @@ impl NoterApp {
             about_open: false,
             updates: UpdateStatusState::Closed,
             update_action: UpdateActionState::Idle,
+            markdown_quality_ui: MarkdownQualityUiState::default(),
             sent_window_title: None,
             pending_hard_link_save: None,
             lifecycle: LifecycleState::default(),
@@ -2693,7 +2734,7 @@ impl NoterApp {
         }
     }
 
-    fn show_edit_menu(&self, ui: &mut egui::Ui, command: &mut Option<EditCommand>) {
+    fn show_edit_menu(&mut self, ui: &mut egui::Ui, command: &mut Option<EditCommand>) {
         for (index, candidate) in [
             EditCommand::Undo,
             EditCommand::Redo,
@@ -2728,6 +2769,11 @@ impl NoterApp {
                 command.get_or_insert(candidate);
                 ui.close();
             }
+        }
+        ui.separator();
+        if ui.button("Format Markdown...").clicked() {
+            self.open_format_markdown_preview();
+            ui.close();
         }
     }
 
@@ -2870,7 +2916,11 @@ impl NoterApp {
         self.show_view_preferences(ui, command);
     }
 
-    fn show_view_preferences(&self, ui: &mut egui::Ui, command: &mut Option<ViewCommandRequest>) {
+    fn show_view_preferences(
+        &mut self,
+        ui: &mut egui::Ui,
+        command: &mut Option<ViewCommandRequest>,
+    ) {
         let mut wrap_button = egui::Button::selectable(
             self.text_wrap.is_wrapped(),
             ViewCommand::ToggleWordWrap.label(),
@@ -2932,6 +2982,18 @@ impl NoterApp {
                 }
             }
         });
+        ui.separator();
+        let diag_button = egui::Button::selectable(
+            self.markdown_quality_ui.diagnostics_open,
+            "Markdown Diagnostics...",
+        );
+        if ui.add(diag_button).clicked() {
+            self.markdown_quality_ui.diagnostics_open = !self.markdown_quality_ui.diagnostics_open;
+            if self.markdown_quality_ui.diagnostics_open {
+                self.refresh_markdown_diagnostics();
+            }
+            ui.close();
+        }
     }
 
     const fn view_command_enabled(&self, command: ViewCommand) -> bool {
@@ -3708,6 +3770,235 @@ impl NoterApp {
 
         if !dialog_remains_open(open, close) {
             self.updates = UpdateStatusState::Closed;
+        }
+    }
+
+    fn apply_quality_transaction(&mut self, transaction: &EditTransaction) {
+        self.record_editor_change_with(transaction, Document::apply_transaction);
+        self.text = self.document.rope().to_string();
+        self.markdown_editor.reset();
+        self.text_projection_cache = None;
+        self.pending_selection_restore = Some(self.selection);
+        self.preserve_focus_on_selection_restore = false;
+    }
+
+    fn open_format_markdown_preview(&mut self) {
+        let cancel = CancellationFlag::new();
+        let source = self.document.rope().to_string();
+        let outcome = format_markdown_document(
+            self.document_editor_serial,
+            self.document.revision(),
+            &source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            self.selection,
+            &cancel,
+        );
+        self.markdown_quality_ui.format_dialog = match outcome {
+            Ok(FormatOutcome::Unchanged) => FormatDialogState::Unchanged,
+            Ok(FormatOutcome::Proposed(proposal)) => FormatDialogState::Proposed(proposal),
+            Err(error) => FormatDialogState::Failed(format_quality_error(&error)),
+        };
+    }
+
+    fn refresh_markdown_diagnostics(&mut self) {
+        let current_serial = self.document_editor_serial;
+        let current_rev = self.document.revision();
+        if let Some(Ok(cached)) = &self.markdown_quality_ui.diagnostics_cache
+            && cached.is_current_for(current_serial, current_rev)
+        {
+            return;
+        }
+        let cancel = CancellationFlag::new();
+        let source = self.document.rope().to_string();
+        let result = analyze_quality(
+            current_serial,
+            current_rev,
+            &source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        );
+        self.markdown_quality_ui.diagnostics_cache = Some(result);
+    }
+
+    fn show_format_markdown_dialog(&mut self, ctx: &egui::Context) {
+        if matches!(
+            self.markdown_quality_ui.format_dialog,
+            FormatDialogState::Closed
+        ) {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        let mut apply_proposal = false;
+        let current_serial = self.document_editor_serial;
+        let current_rev = self.document.revision();
+
+        egui::Window::new("Format Markdown")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| match &self.markdown_quality_ui.format_dialog {
+                FormatDialogState::Closed => {}
+                FormatDialogState::Unchanged => {
+                    ui.label("Document already satisfies the active Markdown formatting rules.");
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+                FormatDialogState::Failed(message) => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                }
+                FormatDialogState::Proposed(proposal) => {
+                    let is_current = proposal.is_current_for(current_serial, current_rev);
+                    ui.label(format!(
+                        "Profile: {} ({} changed line(s), semantic equivalence verified)",
+                        proposal.profile().name(),
+                        proposal.diff().changed_count()
+                    ));
+                    if !is_current {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            "Document changed since preview was generated. Close and reopen Format Markdown.",
+                        );
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for hunk in proposal.diff().hunks().iter().take(100) {
+                            ui.monospace(format!("Line {}:", hunk.original_line));
+                            if let Some(before) = &hunk.before {
+                                ui.monospace(format!("  - {before}"));
+                            }
+                            if let Some(after) = &hunk.after {
+                                ui.monospace(format!("  + {after}"));
+                            }
+                        }
+                        if proposal.diff().changed_count() > 100 {
+                            ui.label("... additional changed lines omitted from preview.");
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(is_current, egui::Button::new("Apply format"))
+                            .clicked()
+                        {
+                            apply_proposal = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+            });
+
+        if apply_proposal {
+            if let FormatDialogState::Proposed(proposal) =
+                std::mem::take(&mut self.markdown_quality_ui.format_dialog)
+                && proposal.is_current_for(self.document_editor_serial, self.document.revision())
+            {
+                self.apply_quality_transaction(proposal.transaction());
+            }
+            close = true;
+        }
+        if !dialog_remains_open(open, close) {
+            self.markdown_quality_ui.format_dialog = FormatDialogState::Closed;
+        }
+    }
+
+    fn show_markdown_diagnostics_dialog(&mut self, ctx: &egui::Context) {
+        if !self.markdown_quality_ui.diagnostics_open {
+            return;
+        }
+        self.refresh_markdown_diagnostics();
+        let mut open = true;
+        let mut close = false;
+        let mut fix_to_apply: Option<QualityDiagnostic> = None;
+
+        egui::Window::new("Markdown Diagnostics")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .show(ctx, |ui| {
+                match &self.markdown_quality_ui.diagnostics_cache {
+                    None => {
+                        ui.label("No analysis available.");
+                    }
+                    Some(Err(error)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, format_quality_error(error));
+                    }
+                    Some(Ok(analysis)) => {
+                        ui.label(format!(
+                            "Profile: {} ({} finding(s){})",
+                            analysis.profile().name(),
+                            analysis.diagnostics().len(),
+                            if analysis.is_truncated() {
+                                ", capped"
+                            } else {
+                                ""
+                            }
+                        ));
+                        ui.separator();
+                        if analysis.diagnostics().is_empty() {
+                            ui.label("No Markdown issues found.");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(280.0)
+                                .show(ui, |ui| {
+                                    for diag in analysis.diagnostics() {
+                                        let kind = match diag.category() {
+                                            DiagnosticCategory::PortableSyntax => "Syntax",
+                                            DiagnosticCategory::StylePolicy => "Style",
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.monospace(format!(
+                                                "[{kind}] {} L{}:",
+                                                diag.code(),
+                                                diag.line()
+                                            ));
+                                            ui.label(diag.message());
+                                            if let Some(fix) = diag.fix()
+                                                && ui.button(fix.description()).clicked()
+                                            {
+                                                fix_to_apply = Some(diag.clone());
+                                            }
+                                        });
+                                    }
+                                });
+                        }
+                    }
+                }
+                ui.separator();
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+
+        if let Some(diag) = fix_to_apply {
+            let source = self.document.rope().to_string();
+            match build_diagnostic_fix_transaction(
+                self.document.revision(),
+                &source,
+                &diag,
+                self.selection,
+            ) {
+                Ok(tx) => {
+                    self.apply_quality_transaction(&tx);
+                    self.markdown_quality_ui.diagnostics_cache = None;
+                }
+                Err(error) => {
+                    self.error_msg = Some(format_quality_error(&error));
+                }
+            }
+        }
+        if !dialog_remains_open(open, close) {
+            self.markdown_quality_ui.diagnostics_open = false;
         }
     }
 
@@ -4998,6 +5289,8 @@ impl NoterApp {
         self.update_title(ui.ctx());
         self.show_about(ui.ctx());
         self.show_updates(ui.ctx());
+        self.show_format_markdown_dialog(ui.ctx());
+        self.show_markdown_diagnostics_dialog(ui.ctx());
         if !blocking_modal_input.is_empty() {
             ui.input_mut(|input| {
                 blocking_modal_input.append(&mut input.events);
@@ -13810,5 +14103,68 @@ selection = \"#2b4f7a\"
             app.update_action,
             UpdateActionState::Failed(ref msg) if msg == "checksum mismatch"
         ));
+    }
+
+    #[test]
+    fn format_markdown_dialog_previews_diff_applies_and_undoes_in_one_step() {
+        let mut app = NoterApp::default();
+        let messy = "# Heading   \n\n\nBody without eol";
+        app.text = messy.to_owned();
+        app.document.replace_text(messy).expect("set messy text");
+        app.open_format_markdown_preview();
+
+        let FormatDialogState::Proposed(ref proposal) = app.markdown_quality_ui.format_dialog
+        else {
+            panic!("expected FormatDialogState::Proposed");
+        };
+        let tx = proposal.transaction().clone();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_format_markdown_dialog(ui.ctx());
+        });
+        let output = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_format_markdown_dialog(ui.ctx());
+        });
+        let names = accesskit_names(&output);
+        assert!(names.iter().any(|name| name == "Apply format"));
+        assert!(names.iter().any(|name| name == "Cancel"));
+
+        // Apply via canonical path and verify single-step Undo restores exact bytes.
+        app.apply_quality_transaction(&tx);
+        assert_eq!(
+            app.document.rope().to_string(),
+            format!(
+                "# Heading\n\nBody without eol{}",
+                noter::core::line_endings::LineEnding::Lf.as_str()
+            )
+        );
+        app.execute_edit_command(EditCommand::Undo, &ctx);
+        assert_eq!(app.document.rope().to_string(), messy);
+    }
+
+    #[test]
+    fn markdown_diagnostics_dialog_lists_findings_without_mutating_source() {
+        let mut app = NoterApp::default();
+        let source = "##Heading\n[empty]()\n";
+        app.text = source.to_owned();
+        app.document.replace_text(source).expect("set source");
+        app.markdown_quality_ui.diagnostics_open = true;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let _ = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_markdown_diagnostics_dialog(ui.ctx());
+        });
+        let output = ctx.run_headless_ui(egui::RawInput::default(), |ui| {
+            app.show_markdown_diagnostics_dialog(ui.ctx());
+        });
+        let names = accesskit_names(&output);
+        assert!(names.iter().any(|name| name.contains("MD018")));
+        assert!(names.iter().any(|name| name.contains("MD042")));
+        assert!(names.iter().any(|name| name == "Insert space after `#`"));
+        // Viewing diagnostics never mutates document bytes.
+        assert_eq!(app.document.rope().to_string(), source);
     }
 }
