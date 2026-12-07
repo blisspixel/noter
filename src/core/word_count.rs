@@ -716,4 +716,52 @@ mod tests {
         assert_eq!(after_reset.label, None);
         assert_eq!(after_reset.retry_after, Some(WORD_COUNT_IDLE_DELAY));
     }
+
+    #[test]
+    fn selection_cache_rejects_mismatched_serial_revision_and_range() {
+        let start = Instant::now();
+        let mut tracker = WordCountTracker::default();
+        let large_text = format!("{}z y x", "a ".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES / 2));
+        let rope = Rope::from_str(&large_text);
+        let rev1 = Revision::new(1);
+        let rev2 = Revision::new(2);
+        let range_a = Selection::new(0, WORD_COUNT_IMMEDIATE_MAX_BYTES + 1);
+        let range_b = Selection::new(2, WORD_COUNT_IMMEDIATE_MAX_BYTES + 3);
+
+        // Populate cached total and cached large selection for (serial=1, rev1, range_a).
+        let _ = tracker.observe(1, rev1, &rope, range_a, start);
+        let ready = tracker.observe(1, rev1, &rope, range_a, start + WORD_COUNT_IDLE_DELAY);
+        assert_eq!(ready.label.as_deref(), Some("32769 of 32771 words"));
+
+        // Exact key hits the cached selection count; each single-field mismatch must return None.
+        assert_eq!(
+            tracker.selection_words_for(1, rev1, &rope, range_a),
+            Some(32769)
+        );
+        assert_eq!(tracker.selection_words_for(2, rev1, &rope, range_a), None);
+        assert_eq!(tracker.selection_words_for(1, rev2, &rope, range_a), None);
+        assert_eq!(tracker.selection_words_for(1, rev1, &rope, range_b), None);
+
+        // Observing a new large selection range hides the stale count while pending.
+        let different_range = tracker.observe(
+            1,
+            rev1,
+            &rope,
+            range_b,
+            start + WORD_COUNT_IDLE_DELAY + Duration::from_millis(10),
+        );
+        assert_eq!(different_range.label.as_deref(), Some("32771 words"));
+        assert_eq!(different_range.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+
+        // Observing a new revision on the same range also hides the stale count while pending.
+        let different_rev = tracker.observe(
+            1,
+            rev2,
+            &rope,
+            range_a,
+            start + WORD_COUNT_IDLE_DELAY + Duration::from_millis(20),
+        );
+        assert_eq!(different_rev.label.as_deref(), Some("32771 words"));
+        assert_eq!(different_rev.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+    }
 }

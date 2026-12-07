@@ -6093,17 +6093,19 @@ mod imp {
         fn windows_timeout_ms_clamps_below_infinite() {
             use std::time::Duration;
 
+            // Literal 0xffff_fffe proves MAX_WINDOWS_WAIT_MS stays strictly below INFINITE (u32::MAX).
+            assert_eq!(MAX_WINDOWS_WAIT_MS, 0xffff_fffe);
             assert_eq!(windows_timeout_ms(Duration::ZERO), 0);
             assert_eq!(windows_timeout_ms(Duration::from_millis(100)), 100);
             assert_eq!(
                 windows_timeout_ms(Duration::from_millis(u64::from(MAX_WINDOWS_WAIT_MS))),
-                MAX_WINDOWS_WAIT_MS
+                0xffff_fffe
             );
             assert_eq!(
                 windows_timeout_ms(Duration::from_millis(u64::from(u32::MAX))),
-                MAX_WINDOWS_WAIT_MS
+                0xffff_fffe
             );
-            assert_eq!(windows_timeout_ms(Duration::MAX), MAX_WINDOWS_WAIT_MS);
+            assert_eq!(windows_timeout_ms(Duration::MAX), 0xffff_fffe);
         }
 
         #[test]
