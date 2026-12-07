@@ -901,12 +901,7 @@ impl<'a> DiagnosticCollector<'a> {
             if cancel.is_cancelled() {
                 return Err(QualityError::Cancelled);
             }
-            events_seen += 1;
-            if events_seen > MAX_QUALITY_EVENTS {
-                return Err(QualityError::EventBudgetExceeded {
-                    max_events: MAX_QUALITY_EVENTS,
-                });
-            }
+            advance_event_budget(&mut events_seen, MAX_QUALITY_EVENTS)?;
             if self.rules.contains(QualityRule::EmptyLinkDestination)
                 && let Event::Start(Tag::Link { dest_url, .. }) = event
                 && dest_url.is_empty()
@@ -983,12 +978,7 @@ fn collect_semantic_events(
         if cancel.is_cancelled() {
             return Err(QualityError::Cancelled);
         }
-        events_seen += 1;
-        if events_seen > MAX_QUALITY_EVENTS {
-            return Err(QualityError::EventBudgetExceeded {
-                max_events: MAX_QUALITY_EVENTS,
-            });
-        }
+        advance_event_budget(&mut events_seen, MAX_QUALITY_EVENTS)?;
         if let Some(mapped) = map_semantic_event(event) {
             // Merge adjacent Text tokens so splitting a paragraph across
             // harmless source whitespace produces one canonical semantic stream.
@@ -1102,12 +1092,7 @@ fn collect_opaque_ranges(
         if cancel.is_cancelled() {
             return Err(QualityError::Cancelled);
         }
-        events_seen += 1;
-        if events_seen > MAX_QUALITY_EVENTS {
-            return Err(QualityError::EventBudgetExceeded {
-                max_events: MAX_QUALITY_EVENTS,
-            });
-        }
+        advance_event_budget(&mut events_seen, MAX_QUALITY_EVENTS)?;
         if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)) {
             opaque.push(range);
         }
@@ -1379,11 +1364,22 @@ pub fn build_diagnostic_fix_transaction(
     ))
 }
 
+const fn advance_event_budget(
+    events_seen: &mut usize,
+    max_events: usize,
+) -> Result<(), QualityError> {
+    *events_seen += 1;
+    if *events_seen > max_events {
+        return Err(QualityError::EventBudgetExceeded { max_events });
+    }
+    Ok(())
+}
+
 const fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     if index >= text.len() {
         return text.len();
     }
-    while index > 0 && !text.is_char_boundary(index) {
+    while !text.is_char_boundary(index) {
         index -= 1;
     }
     index
@@ -1998,5 +1994,277 @@ mod tests {
             .expect("no rules means unchanged"),
             FormatOutcome::Unchanged
         );
+    }
+
+    #[test]
+    fn rule_set_re_enabling_an_enabled_rule_stays_idempotent() {
+        for rule in QualityRule::ALL {
+            let set = RuleSet::all().with(rule, true);
+            assert!(set.contains(rule));
+            assert_eq!(set, RuleSet::all());
+        }
+    }
+
+    #[test]
+    fn exact_size_limit_and_event_budget_boundaries_succeed_and_overflow_fails() {
+        let cancel = CancellationFlag::new();
+        let mut exact_max = "a".repeat(MAX_QUALITY_SOURCE_BYTES - 1);
+        exact_max.push('\n');
+        assert_eq!(exact_max.len(), MAX_QUALITY_SOURCE_BYTES);
+
+        let analysis = analyze_quality(
+            1,
+            Revision::INITIAL,
+            &exact_max,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        )
+        .expect("exact MAX_QUALITY_SOURCE_BYTES must be accepted by analyze_quality");
+        assert!(analysis.diagnostics().is_empty());
+
+        let outcome = format_markdown_document(
+            1,
+            Revision::INITIAL,
+            &exact_max,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            Selection::caret(0),
+            &cancel,
+        )
+        .expect("exact MAX_QUALITY_SOURCE_BYTES must be accepted by format_markdown_document");
+        assert_eq!(outcome, FormatOutcome::Unchanged);
+
+        let mut seen = 0_usize;
+        for step in 1..=3 {
+            advance_event_budget(&mut seen, 3).expect("within exact event budget");
+            assert_eq!(seen, step);
+        }
+        assert_eq!(
+            advance_event_budget(&mut seen, 3),
+            Err(QualityError::EventBudgetExceeded { max_events: 3 })
+        );
+    }
+
+    #[test]
+    fn diagnostics_report_exact_lines_byte_ranges_messages_and_multi_blank_lines() {
+        let source = concat!(
+            "---\n",
+            "title: demo\n",
+            "---\n",
+            "# Heading 1\n",
+            "## Heading 2\n",
+            "### Heading 3\n",
+            "##### Skipped Heading\n",
+            "body  \n",
+            "  \n",
+            "trailing   \n",
+            "\n",
+            "\n",
+            "\n",
+            "```\n",
+            "code\n",
+            "```\n",
+            "*bad emphasis *\n",
+            "[empty]()\n",
+        );
+        let cancel = CancellationFlag::new();
+        let analysis = analyze_quality(
+            1,
+            Revision::INITIAL,
+            source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        )
+        .expect("analysis should succeed");
+
+        let find = |rule: QualityRule| -> Vec<&QualityDiagnostic> {
+            analysis
+                .diagnostics()
+                .iter()
+                .filter(|d| d.rule() == rule)
+                .collect()
+        };
+
+        // MD001: # -> ## -> ### are valid increments; ### -> ##### skips level 4 on line 7.
+        let md001 = find(QualityRule::HeadingIncrement);
+        assert_eq!(md001.len(), 1);
+        assert_eq!(md001[0].line(), 7);
+        assert_eq!(
+            &source[md001[0].byte_range().clone()],
+            "##### Skipped Heading"
+        );
+        assert_eq!(md001[0].message(), "Heading levels should increment by one");
+
+        // MD009: "body  " is a hard break (allowed), "  " (whitespace-only) and "trailing   " fail.
+        let md009 = find(QualityRule::TrailingSpaces);
+        assert_eq!(md009.len(), 2);
+        assert_eq!(md009[0].line(), 9);
+        assert_eq!(&source[md009[0].byte_range().clone()], "  ");
+        assert_eq!(md009[1].line(), 10);
+        assert_eq!(&source[md009[1].byte_range().clone()], "   ");
+        assert_eq!(
+            md009[1].fix().expect("md009 fix").byte_range(),
+            md009[1].byte_range()
+        );
+        assert_eq!(
+            md009[1].message(),
+            "Trailing spaces should be removed or use exactly two for a hard break"
+        );
+
+        // MD012: 3 consecutive blank lines after "trailing   \n" produce 2 diagnostics (lines 12 and 13).
+        let md012 = find(QualityRule::MultipleBlankLines);
+        assert_eq!(md012.len(), 2);
+        assert_eq!(md012[0].line(), 12);
+        assert_eq!(&source[md012[0].byte_range().clone()], "\n");
+        assert_eq!(
+            md012[0].fix().expect("md012 fix").byte_range(),
+            md012[0].byte_range()
+        );
+        assert_eq!(md012[1].line(), 13);
+        assert_eq!(&source[md012[1].byte_range().clone()], "\n");
+
+        // MD040: bare fence on line 14.
+        let md040 = find(QualityRule::FencedCodeLanguage);
+        assert_eq!(md040.len(), 1);
+        assert_eq!(md040[0].line(), 14);
+        assert_eq!(&source[md040[0].byte_range().clone()], "```");
+
+        // MD037: recoverable emphasis spacing after front matter on line 17.
+        let md037 = find(QualityRule::EmphasisSpacing);
+        assert_eq!(md037.len(), 1);
+        assert_eq!(md037[0].line(), 17);
+        assert_eq!(&source[md037[0].byte_range().clone()], "*bad emphasis *");
+        let md037_fix = md037[0].fix().expect("md037 fix");
+        assert_eq!(&source[md037_fix.byte_range().clone()], " ");
+
+        // MD042: empty link destination after front matter on line 18.
+        let md042 = find(QualityRule::EmptyLinkDestination);
+        assert_eq!(md042.len(), 1);
+        assert_eq!(md042[0].line(), 18);
+        assert_eq!(&source[md042[0].byte_range().clone()], "[empty]()");
+    }
+
+    #[test]
+    fn semantic_equivalence_detects_end_tag_reordering_and_opaque_adjacent_line_formats() {
+        let cancel = CancellationFlag::new();
+        // End tags distinguish `*a*b` from `*ab*` because adjacent Text tokens
+        // cannot merge across `EndEmphasis`.
+        assert_eq!(
+            verify_semantic_equivalence("*a*b\n", "*ab*\n", MarkdownProfile::PortableGfm, &cancel),
+            Err(QualityError::SemanticMismatch)
+        );
+
+        // A line starting immediately at `opaque.end` is NOT opaque and must be formatted.
+        assert!(!overlaps_opaque(&[0..10], 10, 15));
+        assert!(overlaps_opaque(&[0..10], 9, 15));
+        assert!(!overlaps_opaque(&[5..10], 0, 5));
+        assert!(overlaps_opaque(&[5..10], 0, 6));
+
+        let source = "```rust\nlet x = 1;   \n```\nafter   \n";
+        let FormatOutcome::Proposed(proposal) = format_markdown_document(
+            1,
+            Revision::INITIAL,
+            source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            Selection::caret(0),
+            &cancel,
+        )
+        .expect("format adjacent to code block") else {
+            panic!("expected proposal");
+        };
+        assert_eq!(
+            proposal.formatted_source(),
+            "```rust\nlet x = 1;   \n```\nafter\n"
+        );
+        // Exactly one line changed (line 4), and no spurious extra diff hunk is appended.
+        assert_eq!(proposal.diff().hunks().len(), 1);
+        assert_eq!(proposal.diff().hunks()[0].original_line, 4);
+        assert_eq!(
+            proposal.diff().hunks()[0].before.as_deref(),
+            Some("after   ")
+        );
+        assert_eq!(proposal.diff().hunks()[0].after.as_deref(), Some("after"));
+    }
+
+    #[test]
+    fn build_diagnostic_fix_validates_all_range_boundaries_and_computes_after_caret() {
+        let source = "héllo";
+        let make_diag = |range: Range<usize>, replacement: &str| QualityDiagnostic {
+            rule: QualityRule::HeadingSpace,
+            line: 1,
+            byte_range: range.clone(),
+            message: "test",
+            fix: Some(DiagnosticFix {
+                byte_range: range,
+                replacement: replacement.to_owned(),
+                description: "test",
+            }),
+        };
+
+        // Inverted range.
+        assert!(matches!(
+            build_diagnostic_fix_transaction(
+                Revision::INITIAL,
+                source,
+                &make_diag(4..3, "x"),
+                Selection::caret(0),
+            ),
+            Err(QualityError::InvalidFix(_))
+        ));
+        // End beyond source length.
+        assert!(matches!(
+            build_diagnostic_fix_transaction(
+                Revision::INITIAL,
+                source,
+                &make_diag(0..source.len() + 1, "x"),
+                Selection::caret(0),
+            ),
+            Err(QualityError::InvalidFix(_))
+        ));
+        // Mid-UTF-8 start (`é` occupies bytes 1..3).
+        assert!(matches!(
+            build_diagnostic_fix_transaction(
+                Revision::INITIAL,
+                source,
+                &make_diag(2..3, "e"),
+                Selection::caret(0),
+            ),
+            Err(QualityError::InvalidFix(_))
+        ));
+        // Mid-UTF-8 end.
+        assert!(matches!(
+            build_diagnostic_fix_transaction(
+                Revision::INITIAL,
+                source,
+                &make_diag(1..2, "e"),
+                Selection::caret(0),
+            ),
+            Err(QualityError::InvalidFix(_))
+        ));
+        // Valid EOF insertion (`range.end == source.len()`) succeeds, and a
+        // mid-string insertion (`3 + 2 = 5 < after.len()`, distinct from `3 * 2 = 6`
+        // and `3 - 2 = 1`) verifies exact `after_caret = range.start + replacement.len()`.
+        let eof = source.len();
+        let tx = build_diagnostic_fix_transaction(
+            Revision::INITIAL,
+            source,
+            &make_diag(eof..eof, "!!\n"),
+            Selection::caret(0),
+        )
+        .expect("valid EOF fix must succeed");
+        assert_eq!(tx.selection_after(), Selection::caret(eof + 3));
+
+        let mid_source = "héllo world";
+        let mid_tx = build_diagnostic_fix_transaction(
+            Revision::INITIAL,
+            mid_source,
+            &make_diag(3..3, "!!"),
+            Selection::caret(0),
+        )
+        .expect("valid mid-string fix must succeed");
+        assert_eq!(mid_tx.selection_after(), Selection::caret(5));
     }
 }
