@@ -3412,6 +3412,9 @@ impl NoterApp {
                                 ui.label(label);
                             }
                             PersistenceText::Receipt { text, remaining } => {
+                                if let Some(fonts) = &mut self.font_fallback {
+                                    fonts.observe(&text);
+                                }
                                 ui.ctx().request_repaint_after(remaining);
                                 ui.colored_label(
                                     theme::save_receipt_color(self.theme, ui.visuals()),
@@ -8785,6 +8788,17 @@ mod tests {
         let _ = show_document_test_frame(&mut app, &context, 0.0, Vec::new());
         assert_eq!(recorded(&app), "中文档", "the status bar file name");
 
+        app.save_receipt = Some(crate::save_status::SaveReceipt::new(
+            "Saved 9 B, synced to disk 午後2:02".to_owned(),
+            Instant::now(),
+        ));
+        let _ = show_document_test_frame(&mut app, &context, 0.05, Vec::new());
+        assert!(
+            recorded(&app).contains("午後"),
+            "the save receipt locale clock reaches font fallback"
+        );
+        app.save_receipt = None;
+
         let _ = show_document_test_frame(
             &mut app,
             &context,
@@ -8794,11 +8808,11 @@ mod tests {
                 active_range_chars: None,
             })],
         );
-        assert_eq!(recorded(&app), "中文档かな", "an input-method draft");
+        assert!(recorded(&app).contains("かな"), "an input-method draft");
 
         let restored = Document::from_bytes("한국어".as_bytes()).expect("fixture should load");
         app.install_restored_document(restored, Selection::caret(0), None);
-        assert_eq!(recorded(&app), "中文档かな한국어");
+        assert!(recorded(&app).contains("한국어"));
         Ok(())
     }
 

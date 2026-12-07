@@ -6,6 +6,19 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Upgrade `url` to 2.5.9 (RUSTSEC-2026-0592), `rustix` to 1.1.6
+  (RUSTSEC-2026-0486), `pin-project-lite` to 0.2.19 (replacing yanked 0.2.17),
+  and `form_urlencoded` to 1.2.3, and refresh `THIRD-PARTY-LICENSES.html`.
+- Prevent `u16` overflow and tiny-terminal legend dispatch on SGR mouse press
+  events, and drop orphaned CSI parameter bytes when a sequence is interrupted
+  instead of inserting them as text.
+- Persist clean externally diverged documents in terminal crash recovery on
+  unexpected exit (`persist_before_exit`), render active feedback messages in
+  the `^R` save-warnings footer, clear stale retained-sibling paths on new save
+  errors, and keep refusal status text when clipboard paste is rejected.
+- Drop CJK seconds units (`秒`, `초`) when shortening POSIX `T_FMT` strings for
+  save receipts, and pass GUI save-receipt text to `FontFallback` so non-Latin
+  locale clocks render without missing-glyph boxes.
 - On Unix, wait up to 100 ms before interpreting a lone terminal ESC as
   Escape, so arrow, mouse, and paste sequences split immediately after ESC
   can finish without inserting their suffix as text. Windows retains the
