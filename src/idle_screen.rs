@@ -144,7 +144,7 @@ fn paint_digital_rain(context: &egui::Context, viewport: egui::Rect, now: f64) {
     }
     let painter = context.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("noter-green-screen-idle"),
+        egui::Id::unique("noter-green-screen-idle"),
     ));
     painter.rect_filled(viewport, 0.0, egui::Color32::from_rgb(1, 7, 3));
 
@@ -231,6 +231,7 @@ const fn mix64(mut value: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HeadlessRunUiExt;
 
     const EFFECT: Option<ThemeIdleEffect> = Some(ThemeIdleEffect::DigitalRain);
 
@@ -302,15 +303,9 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_and_focus_loss_are_not_misclassified_as_user_activity() {
-        let screenshot = egui::Event::Screenshot {
-            viewport_id: egui::ViewportId::ROOT,
-            user_data: egui::UserData::default(),
-            image: std::sync::Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK])),
-        };
-
-        assert!(!is_user_activity(&screenshot));
+    fn focus_loss_is_not_misclassified_as_user_activity() {
         assert!(!is_user_activity(&egui::Event::WindowFocused(false)));
+        assert!(is_user_activity(&egui::Event::WindowFocused(true)));
         assert!(is_user_activity(&egui::Event::Text("x".to_owned())));
         assert!(is_user_activity(&egui::Event::PointerMoved(
             egui::Pos2::ZERO
@@ -349,7 +344,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let _ = context.run_ui(initial_input, |ui| {
+        let _ = context.run_headless_ui(initial_input, |ui| {
             assert!(!screen.show(ui.ctx(), EFFECT));
         });
 
@@ -359,7 +354,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let output = context.run_ui(active_input, |ui| {
+        let output = context.run_headless_ui(active_input, |ui| {
             assert!(screen.show(ui.ctx(), EFFECT));
         });
         let mut rendered = Vec::new();
@@ -388,7 +383,7 @@ mod tests {
                 focused: true,
                 ..Default::default()
             };
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 let visible = screen.show(ui.ctx(), EFFECT);
                 assert_eq!(visible, time > 0.0);
             });
@@ -401,7 +396,7 @@ mod tests {
             ..Default::default()
         };
         dismissal.events.push(egui::Event::Text("x".to_owned()));
-        let _ = context.run_ui(dismissal, |ui| {
+        let _ = context.run_headless_ui(dismissal, |ui| {
             assert!(screen.show(ui.ctx(), EFFECT));
             assert!(!screen.active);
         });
@@ -412,7 +407,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let _ = context.run_ui(restored, |ui| {
+        let _ = context.run_headless_ui(restored, |ui| {
             assert!(!screen.show(ui.ctx(), EFFECT));
         });
     }
@@ -426,7 +421,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let _ = context.run_ui(initial, |ui| {
+        let _ = context.run_headless_ui(initial, |ui| {
             assert!(!screen.show(ui.ctx(), EFFECT));
         });
         let active = egui::RawInput {
@@ -434,7 +429,7 @@ mod tests {
             focused: true,
             ..Default::default()
         };
-        let _ = context.run_ui(active, |ui| {
+        let _ = context.run_headless_ui(active, |ui| {
             assert!(screen.show(ui.ctx(), EFFECT));
         });
 
@@ -449,7 +444,7 @@ mod tests {
             .or_default()
             .events
             .push(egui::ViewportEvent::Close);
-        let _ = context.run_ui(close, |ui| {
+        let _ = context.run_headless_ui(close, |ui| {
             assert!(!screen.show(ui.ctx(), EFFECT));
             assert!(!screen.active);
         });

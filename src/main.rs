@@ -22,6 +22,28 @@ mod save_status;
 mod theme;
 mod tui;
 
+#[cfg(test)]
+pub(crate) trait HeadlessRunUiExt {
+    fn run_headless_ui(
+        &self,
+        new_input: eframe::egui::RawInput,
+        run_ui: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput;
+}
+
+#[cfg(test)]
+impl HeadlessRunUiExt for eframe::egui::Context {
+    fn run_headless_ui(
+        &self,
+        new_input: eframe::egui::RawInput,
+        run_ui: impl FnMut(&mut eframe::egui::Ui),
+    ) -> eframe::egui::FullOutput {
+        let mut output = self.run_ui(new_input, run_ui);
+        output.textures_delta.clear();
+        output
+    }
+}
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 

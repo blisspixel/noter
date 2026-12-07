@@ -311,6 +311,7 @@ pub const fn modal_event_may_complete_action(event: &egui::Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HeadlessRunUiExt;
 
     fn none() -> Modifiers {
         Modifiers::NONE
@@ -401,7 +402,7 @@ mod tests {
         text_first
             .events
             .extend([egui::Event::Text("x".to_owned()), navigation.clone()]);
-        let _ = context.run_ui(text_first, |ui| {
+        let _ = context.run_headless_ui(text_first, |ui| {
             assert_eq!(
                 consume_navigation_gestures(ui, KeyboardPlatform::WindowsLike).len(),
                 0
@@ -414,7 +415,7 @@ mod tests {
         navigation_first
             .events
             .extend([navigation, egui::Event::Text("x".to_owned())]);
-        let _ = context.run_ui(navigation_first, |ui| {
+        let _ = context.run_headless_ui(navigation_first, |ui| {
             assert_eq!(
                 consume_navigation_gestures(ui, KeyboardPlatform::WindowsLike).len(),
                 1

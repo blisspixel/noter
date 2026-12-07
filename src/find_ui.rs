@@ -87,8 +87,8 @@ impl FindBar {
     pub(crate) fn owns_text_focus(&self, ctx: &egui::Context) -> bool {
         self.open
             && ctx.memory(|memory| {
-                memory.has_focus(egui::Id::new(FIND_QUERY_ID))
-                    || memory.has_focus(egui::Id::new(REPLACEMENT_ID))
+                memory.has_focus(egui::Id::unique(FIND_QUERY_ID))
+                    || memory.has_focus(egui::Id::unique(REPLACEMENT_ID))
             })
     }
 
@@ -108,14 +108,14 @@ impl FindBar {
         }
         self.restore_deferred_input(ui);
 
-        let query_has_focus = ui.memory(|memory| memory.has_focus(egui::Id::new(FIND_QUERY_ID)));
+        let query_has_focus = ui.memory(|memory| memory.has_focus(egui::Id::unique(FIND_QUERY_ID)));
         let replacement_has_focus =
-            ui.memory(|memory| memory.has_focus(egui::Id::new(REPLACEMENT_ID)));
+            ui.memory(|memory| memory.has_focus(egui::Id::unique(REPLACEMENT_ID)));
         let previous_focused_field = ui.memory(|memory| {
-            if memory.had_focus_last_frame(egui::Id::new(REPLACEMENT_ID)) {
-                Some(egui::Id::new(REPLACEMENT_ID))
-            } else if memory.had_focus_last_frame(egui::Id::new(FIND_QUERY_ID)) {
-                Some(egui::Id::new(FIND_QUERY_ID))
+            if memory.had_focus_last_frame(egui::Id::unique(REPLACEMENT_ID)) {
+                Some(egui::Id::unique(REPLACEMENT_ID))
+            } else if memory.had_focus_last_frame(egui::Id::unique(FIND_QUERY_ID)) {
+                Some(egui::Id::unique(FIND_QUERY_ID))
             } else {
                 None
             }
@@ -246,7 +246,7 @@ impl FindBar {
 
     fn show_query_field(&mut self, ui: &mut egui::Ui) {
         let label = ui.label("Find");
-        let id = egui::Id::new(FIND_QUERY_ID);
+        let id = egui::Id::unique(FIND_QUERY_ID);
         let query_was_clamped =
             truncate_to_utf8_byte_limit(&mut self.query, MAX_LITERAL_QUERY_BYTES);
         let accepts_input = self.request_query_focus || ui.memory(|memory| memory.has_focus(id));
@@ -331,7 +331,7 @@ impl FindBar {
 
     fn show_replacement_field(&mut self, ui: &mut egui::Ui) {
         let label = ui.label("Replace");
-        let id = egui::Id::new(REPLACEMENT_ID);
+        let id = egui::Id::unique(REPLACEMENT_ID);
         let replacement_was_clamped =
             truncate_to_utf8_byte_limit(&mut self.replacement, MAX_LITERAL_REPLACEMENT_BYTES);
         let event_was_clamped = ui.memory(|memory| memory.has_focus(id))
@@ -571,6 +571,7 @@ fn selected_query(source: &str, selection: Selection) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HeadlessRunUiExt;
 
     #[test]
     fn find_and_replace_inputs_reference_their_visible_labels() {
@@ -580,7 +581,7 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let _ = bar.show(ui, Revision::INITIAL, source, Selection::caret(0));
         });
         let update = output
@@ -607,11 +608,11 @@ mod tests {
         };
 
         assert_eq!(
-            node(egui::Id::new(FIND_QUERY_ID).accesskit_id()).labelled_by(),
+            node(egui::Id::unique(FIND_QUERY_ID).accesskit_id()).labelled_by(),
             &[label_id("Find")]
         );
         assert_eq!(
-            node(egui::Id::new(REPLACEMENT_ID).accesskit_id()).labelled_by(),
+            node(egui::Id::unique(REPLACEMENT_ID).accesskit_id()).labelled_by(),
             &[label_id("Replace")]
         );
     }
@@ -632,14 +633,14 @@ mod tests {
         let context = egui::Context::default();
         let mut bar = FindBar::default();
         bar.open(replace_visible, source, selection);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
         if replace_visible {
             context.memory_mut(|memory| {
-                memory.request_focus(egui::Id::new(REPLACEMENT_ID));
+                memory.request_focus(egui::Id::unique(REPLACEMENT_ID));
             });
-            let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
             });
         }
@@ -729,11 +730,11 @@ mod tests {
         let mut bar = FindBar::default();
         bar.open(false, source, selection);
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let action = bar.show(ui, Revision::INITIAL, source, selection);
             assert_eq!(action, None);
         });
-        assert!(context.memory(|memory| memory.has_focus(egui::Id::new(FIND_QUERY_ID))));
+        assert!(context.memory(|memory| memory.has_focus(egui::Id::unique(FIND_QUERY_ID))));
 
         let mut next = egui::RawInput::default();
         next.events.push(egui::Event::Key {
@@ -743,7 +744,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(next, |ui| {
+        let _ = context.run_headless_ui(next, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Next)
@@ -758,7 +759,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(close, |ui| {
+        let _ = context.run_headless_ui(close, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Close)
@@ -777,7 +778,7 @@ mod tests {
             events: vec![egui::Event::Text("x".to_owned()), enter_key()],
             ..Default::default()
         };
-        let _ = context.run_ui(prefix, |ui| {
+        let _ = context.run_headless_ui(prefix, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Next)
@@ -790,14 +791,14 @@ mod tests {
             events: vec![enter_key(), egui::Event::Text("x".to_owned())],
             ..Default::default()
         };
-        let _ = context.run_ui(suffix, |ui| {
+        let _ = context.run_headless_ui(suffix, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Next)
             );
         });
         assert_eq!(bar.query, "one");
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
         assert_eq!(bar.query, "onex");
@@ -807,19 +808,19 @@ mod tests {
             events: vec![enter_key(), enter_key()],
             ..Default::default()
         };
-        let _ = context.run_ui(repeated, |ui| {
+        let _ = context.run_headless_ui(repeated, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Next)
             );
         });
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Next)
             );
         });
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
     }
@@ -834,7 +835,7 @@ mod tests {
             events: vec![egui::Event::Text("x".to_owned()), enter_key()],
             ..Default::default()
         };
-        let _ = context.run_ui(prefix, |ui| {
+        let _ = context.run_headless_ui(prefix, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Replace)
@@ -847,14 +848,14 @@ mod tests {
             events: vec![enter_key(), egui::Event::Text("x".to_owned())],
             ..Default::default()
         };
-        let _ = context.run_ui(suffix, |ui| {
+        let _ = context.run_headless_ui(suffix, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Replace)
             );
         });
         assert_eq!(bar.replacement, "");
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
         assert_eq!(bar.replacement, "x");
@@ -864,19 +865,19 @@ mod tests {
             events: vec![enter_key(), enter_key()],
             ..Default::default()
         };
-        let _ = context.run_ui(repeated, |ui| {
+        let _ = context.run_headless_ui(repeated, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Replace)
             );
         });
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Replace)
             );
         });
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
     }
@@ -890,25 +891,25 @@ mod tests {
         context.enable_accesskit();
         let mut bar = FindBar::default();
         bar.open(true, source, selection);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
         let focus_replacement =
             egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
                 action: egui::accesskit::Action::Focus,
                 target_tree: egui::accesskit::TreeId::ROOT,
-                target_node: egui::Id::new(REPLACEMENT_ID).accesskit_id(),
+                target_node: egui::Id::unique(REPLACEMENT_ID).accesskit_id(),
                 data: None,
             });
         let focus_then_enter = egui::RawInput {
             events: vec![focus_replacement, enter_key()],
             ..Default::default()
         };
-        let _ = context.run_ui(focus_then_enter, |ui| {
+        let _ = context.run_headless_ui(focus_then_enter, |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
-        assert!(context.memory(|memory| memory.has_focus(egui::Id::new(REPLACEMENT_ID))));
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        assert!(context.memory(|memory| memory.has_focus(egui::Id::unique(REPLACEMENT_ID))));
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Replace)
@@ -933,12 +934,12 @@ mod tests {
             events: vec![egui::Event::Text("x".to_owned()), escape()],
             ..Default::default()
         };
-        let _ = context.run_ui(text_then_escape, |ui| {
+        let _ = context.run_headless_ui(text_then_escape, |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selection), None);
         });
         assert_eq!(bar.query, "onex");
         assert!(bar.is_open());
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Close)
@@ -951,7 +952,7 @@ mod tests {
             events: vec![escape(), egui::Event::Text("x".to_owned())],
             ..Default::default()
         };
-        let _ = context.run_ui(escape_then_text, |ui| {
+        let _ = context.run_headless_ui(escape_then_text, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selection),
                 Some(FindBarAction::Close)
@@ -968,11 +969,11 @@ mod tests {
         let mut bar = FindBar::default();
         bar.open(true, source, selected);
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selected), None);
         });
-        context.memory_mut(|memory| memory.request_focus(egui::Id::new(REPLACEMENT_ID)));
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique(REPLACEMENT_ID)));
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert_eq!(bar.show(ui, Revision::INITIAL, source, selected), None);
         });
 
@@ -984,14 +985,14 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(enter, |ui| {
+        let _ = context.run_headless_ui(enter, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, selected),
                 Some(FindBarAction::Replace)
             );
         });
 
-        context.memory_mut(|memory| memory.request_focus(egui::Id::new(REPLACEMENT_ID)));
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique(REPLACEMENT_ID)));
         let mut miss = egui::RawInput::default();
         miss.events.push(egui::Event::Key {
             key: egui::Key::Enter,
@@ -1000,7 +1001,7 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         });
-        let _ = context.run_ui(miss, |ui| {
+        let _ = context.run_headless_ui(miss, |ui| {
             assert_eq!(
                 bar.show(ui, Revision::INITIAL, source, Selection::caret(4)),
                 Some(FindBarAction::Next)
@@ -1035,7 +1036,7 @@ mod tests {
     #[test]
     fn oversized_paste_is_sanitized_before_text_edit_records_undo_state() {
         let context = egui::Context::default();
-        let id = egui::Id::new(FIND_QUERY_ID);
+        let id = egui::Id::unique(FIND_QUERY_ID);
         context.memory_mut(|memory| memory.request_focus(id));
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste(format!(
@@ -1044,7 +1045,7 @@ mod tests {
         )));
         let mut value = String::new();
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             assert!(sanitize_bounded_text_events(
                 ui,
                 id,

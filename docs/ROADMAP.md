@@ -900,16 +900,16 @@ files above 8 MiB before creating the mirror, preserves the open document, and
 explains the limit. The same 64 MiB run then peaked at 196 MiB without entering
 the editor. This is defensive containment, not M5 completion; the release still
 requires a measured 50 MiB editable path. The current bundled Inter
-configuration retains egui's complete default fallback chain, including its
-emoji fonts, so pasted Unicode remains intact, and adds local system fonts as
-lowest-priority fallbacks when text needs a script those fonts lack, so CJK,
-Arabic, Hebrew, Indic, Thai, and other text draws instead of replacement boxes.
+configuration retains egui's complete default fallback chain (covering Latin,
+Greek, and Cyrillic since egui 0.38 removed its bundled monochrome emoji fonts)
+and adds local system fonts as lowest-priority fallbacks when text needs a
+script or emoji those fonts lack, so CJK, Arabic, Hebrew, Indic, Thai, emoji,
+and other text draw from installed system fonts instead of replacement boxes.
 egui shapes each font run, but mixed-direction lines are not yet reordered by
 the Unicode bidirectional algorithm; that stays part of the text-engine gate
-below. The current renderer's emoji
-output is monochrome and is not accepted as final cross-platform appearance
-evidence. The status bar now renders after the editor and has a same-frame
-caret-coordinate test. No spell-check provider is implemented.
+below. Color emoji rendering is not yet accepted as final cross-platform
+appearance evidence. The status bar now renders after the editor and has a
+same-frame caret-coordinate test. No spell-check provider is implemented.
 
 The [2026-10-12 CPU baseline](M5_EDITOR_EVIDENCE.md#recorded-windows-baseline)
 records eight current-adapter cases with all raw samples. At 8 MiB, active

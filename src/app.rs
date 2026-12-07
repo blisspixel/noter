@@ -1701,7 +1701,7 @@ impl NoterApp {
             && self.document.path().is_some();
 
         let response =
-            egui::Modal::new(egui::Id::new("external-change-confirmation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("external-change-confirmation")).show(ctx, |ui| {
                 ui.set_min_width(440.0);
                 ui.set_max_width(560.0);
                 ui.heading("File changed on disk");
@@ -1764,7 +1764,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
         let response =
-            egui::Modal::new(egui::Id::new("external-change-overwrite-confirm")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("external-change-overwrite-confirm")).show(ctx, |ui| {
                 ui.set_min_width(440.0);
                 ui.set_max_width(560.0);
                 ui.heading("Replace the disk version?");
@@ -2444,7 +2444,7 @@ impl NoterApp {
             );
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::RadioButton,
+                    egui::Role::RadioButton,
                     true,
                     is_selected,
                     format!("{} Mode", view.label()),
@@ -2471,8 +2471,7 @@ impl NoterApp {
                 self.show_document_mode_choices(ui);
             })
             .response;
-        response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
     }
 
     fn show_theme_menu_button(&mut self, ui: &mut egui::Ui, label: &str) {
@@ -2484,7 +2483,7 @@ impl NoterApp {
             .response;
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::ComboBox,
+                egui::Role::ComboBox,
                 true,
                 format!("Theme: {}", self.theme.label()),
             )
@@ -3082,7 +3081,7 @@ impl NoterApp {
         let save_recoveries = &self.save_recoveries;
 
         let response =
-            egui::Modal::new(egui::Id::new("unsaved-changes-confirmation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("unsaved-changes-confirmation")).show(ctx, |ui| {
                 ui.set_min_width(420.0);
                 ui.set_max_width(560.0);
                 ui.heading("Save changes?");
@@ -3131,7 +3130,7 @@ impl NoterApp {
             Some(RetainedSiblingPrompt::Result(message)) => Some(message.clone()),
             _ => None,
         };
-        let response = egui::Modal::new(egui::Id::new("retained-sibling-removal")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("retained-sibling-removal")).show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.heading("Remove verified retained sibling");
             if let Some(message) = &result {
@@ -3174,7 +3173,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
 
-        let response = egui::Modal::new(egui::Id::new("hard-link-save-confirmation")).show(
+        let response = egui::Modal::new(egui::Id::unique("hard-link-save-confirmation")).show(
             ctx,
             |ui| {
                 ui.set_min_width(440.0);
@@ -3309,7 +3308,7 @@ impl NoterApp {
         let mut confirm = false;
         let mut cancel = false;
         let response =
-            egui::Modal::new(egui::Id::new("save-recovery-reconciliation")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("save-recovery-reconciliation")).show(ctx, |ui| {
                 (confirm, cancel) = show_save_recovery_reconciliation_contents(ui, recovery);
             });
 
@@ -3619,7 +3618,7 @@ impl NoterApp {
             command.label().to_owned()
         };
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &accessible_label)
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, &accessible_label)
         });
         if command == ViewCommand::ResetZoom {
             ui.ctx().accesskit_node_builder(response.id, |node| {
@@ -4522,7 +4521,7 @@ impl NoterApp {
         let mut restore = false;
         let mut discard = false;
         let mut later = false;
-        let response = egui::Modal::new(egui::Id::new("startup-crash-recovery")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("startup-crash-recovery")).show(ctx, |ui| {
             ui.set_width(420.0);
             ui.heading("Recover unsaved work?");
             ui.add_space(8.0);
@@ -4617,7 +4616,7 @@ impl NoterApp {
     }
 
     fn editor_id(&self) -> egui::Id {
-        egui::Id::new((EDITOR_ID_SALT, self.document_editor_serial))
+        egui::Id::unique((EDITOR_ID_SALT, self.document_editor_serial))
     }
 
     fn document_ime_composition_active(&self) -> bool {
@@ -4682,21 +4681,12 @@ impl NoterApp {
     #[cfg(feature = "screenshot-qa")]
     fn advance_screenshot_capture(&mut self, ctx: &egui::Context) {
         self.markdown_editor.suppress_capture_focus(ctx);
-        let completed = ctx.input(|input| {
-            input.events.iter().find_map(|event| {
-                let egui::Event::Screenshot {
-                    user_data, image, ..
-                } = event
-                else {
-                    return None;
-                };
-                user_data
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.downcast_ref::<String>())
-                    .filter(|marker| marker.as_str() == ScreenshotCapture::MARKER)
-                    .map(|_| image.clone())
-            })
+        let completed = self.screenshot.as_ref().and_then(|capture| {
+            capture
+                .completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
         });
 
         if let Some(image) = completed {
@@ -4722,9 +4712,14 @@ impl NoterApp {
             return;
         }
         capture.requested = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(
-            ScreenshotCapture::MARKER.to_owned(),
-        )));
+        let slot = std::sync::Arc::clone(&capture.completed);
+        let repaint_ctx = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
+            repaint_ctx.request_repaint();
+        });
     }
 }
 
@@ -4951,17 +4946,17 @@ struct ScreenshotCapture {
     path: PathBuf,
     frames_remaining: u8,
     requested: bool,
+    completed: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 #[cfg(feature = "screenshot-qa")]
 impl ScreenshotCapture {
-    const MARKER: &str = "noter-readme-screenshot";
-
-    const fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf) -> Self {
         Self {
             path,
             frames_remaining: 5,
             requested: false,
+            completed: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -4977,12 +4972,12 @@ fn write_screenshot_png(path: &std::path::Path, image: &egui::ColorImage) -> std
     {
         std::fs::create_dir_all(parent)?;
     }
-    let width = u32::try_from(image.size[0])
+    let width = u32::try_from(image.resolution()[0])
         .map_err(|_| std::io::Error::other("screenshot width exceeds PNG limits"))?;
-    let height = u32::try_from(image.size[1])
+    let height = u32::try_from(image.resolution()[1])
         .map_err(|_| std::io::Error::other("screenshot height exceeds PNG limits"))?;
     let bytes = image
-        .pixels
+        .pixels()
         .iter()
         .flat_map(egui::Color32::to_srgba_unmultiplied)
         .collect::<Vec<_>>();
@@ -5027,6 +5022,7 @@ impl eframe::App for NoterApp {
 
 #[cfg(test)]
 mod tests {
+    use crate::HeadlessRunUiExt;
     use std::collections::HashMap;
     use std::fs;
 
@@ -5528,7 +5524,7 @@ mod tests {
         context.set_os(operating_system);
         let mut app = NoterApp::default();
         let mut command = None;
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             command = app.collect_input_shortcut(
                 ui,
                 document_shortcuts_enabled,
@@ -5541,19 +5537,19 @@ mod tests {
     fn direct_origin_from_input(input: egui::RawInput, fallback: EditOrigin) -> EditOrigin {
         let context = egui::Context::default();
         let mut origin = fallback;
-        let _ = context.run_ui(input, |ui| origin = direct_input_origin(ui, fallback));
+        let _ = context.run_headless_ui(input, |ui| origin = direct_input_origin(ui, fallback));
         origin
     }
 
     fn focus_empty_replacement_field(app: &mut NoterApp, context: &egui::Context, time: f64) {
         app.find_bar.open(true, &app.text, app.selection);
         app.find_bar.set_replacement_for_test(String::new());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
             app.render_frame(ui);
         });
-        let replacement_id = egui::Id::new("noter-find-replacement");
+        let replacement_id = egui::Id::unique("noter-find-replacement");
         context.memory_mut(|memory| memory.request_focus(replacement_id));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, time + 0.01), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time + 0.01), |ui| {
             app.render_frame(ui);
         });
         assert!(context.memory(|memory| memory.has_focus(replacement_id)));
@@ -5564,7 +5560,7 @@ mod tests {
         context: &egui::Context,
         input: egui::RawInput,
     ) -> egui::FullOutput {
-        context.run_ui(input, |ui| {
+        context.run_headless_ui(input, |ui| {
             let mut file_command = None;
             let mut edit_command = None;
             let mut view_command = None;
@@ -5634,7 +5630,7 @@ mod tests {
     ) -> egui::FullOutput {
         let mut input = ui_input(800.0, 600.0, time);
         input.events = events;
-        context.run_ui(input, |ui| app.show_editor(ui))
+        context.run_headless_ui(input, |ui| app.show_editor(ui))
     }
 
     fn document_ime_test_app(view: DocumentView) -> NoterApp {
@@ -5658,7 +5654,7 @@ mod tests {
     ) -> egui::FullOutput {
         let mut input = ui_input(1_200.0, 760.0, time);
         input.events = events;
-        context.run_ui(input, |ui| app.render_frame(ui))
+        context.run_headless_ui(input, |ui| app.render_frame(ui))
     }
 
     fn active_document_ime_draft(app: &NoterApp) -> Option<&str> {
@@ -5737,7 +5733,7 @@ mod tests {
     fn inspect_external_change_for_test(app: &mut NoterApp, context: &egui::Context) {
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let _ = context.run_ui(focused, |ui| {
+        let _ = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
     }
@@ -5843,7 +5839,7 @@ mod tests {
             1_400.0,
         ] {
             let mut app = NoterApp::default();
-            let output = context.run_ui(ui_input(width, 300.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(width, 300.0, 0.0), |ui| {
                 let (mut file, mut edit, mut view) = (None, None, None);
                 app.show_menu(ui, &mut file, &mut edit, &mut view);
             });
@@ -5890,7 +5886,7 @@ mod tests {
                 view,
                 ..NoterApp::default()
             };
-            let output = context.run_ui(ui_input(900.0, 300.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(900.0, 300.0, 0.0), |ui| {
                 let (mut file, mut edit, mut view_command) = (None, None, None);
                 app.show_menu(ui, &mut file, &mut edit, &mut view_command);
             });
@@ -5928,12 +5924,15 @@ mod tests {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
 
-        let first = context.run_ui(ui_input(600.0, 400.0, 0.0), |ui| app.update_title(ui.ctx()));
-        let repeat = context.run_ui(ui_input(600.0, 400.0, 0.1), |ui| app.update_title(ui.ctx()));
+        let first =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.0), |ui| app.update_title(ui.ctx()));
+        let repeat =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.1), |ui| app.update_title(ui.ctx()));
         app.document
             .replace_text("unsaved text")
             .expect("the test edit should advance the document revision");
-        let edited = context.run_ui(ui_input(600.0, 400.0, 0.2), |ui| app.update_title(ui.ctx()));
+        let edited =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.2), |ui| app.update_title(ui.ctx()));
 
         assert_eq!(viewport_titles(&first), ["Untitled - Noter"]);
         assert_eq!(viewport_titles(&repeat).len(), 0);
@@ -5945,7 +5944,7 @@ mod tests {
         let mut app = NoterApp::default();
         app.request_untitled_editor_focus();
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         assert!(context.memory(|memory| memory.has_focus(app.editor_id())));
         assert_eq!(app.pending_selection_restore, None);
@@ -5956,10 +5955,10 @@ mod tests {
         let mut app = NoterApp::default();
         app.request_untitled_editor_focus();
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let mut typed = ui_input(800.0, 600.0, 0.05);
         typed.events.push(egui::Event::Text("hello".to_owned()));
-        let _ = context.run_ui(typed, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(typed, |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "hello");
         assert!(app.document.is_dirty());
@@ -5984,7 +5983,10 @@ mod tests {
         context.enable_accesskit();
         theme::configure_styles(&context);
         app.request_destructive_action(PendingAbandonAction::New, &context, None);
-        let modal = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            app.render_frame(ui);
+        });
+        let modal = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
             app.render_frame(ui);
         });
         let cancel = accesskit_node_id(&modal, "Cancel");
@@ -6003,10 +6005,10 @@ mod tests {
             ));
         }
 
-        let _ = context.run_ui(dismiss, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(dismiss, |ui| app.render_frame(ui));
         assert!(app.lifecycle.pending_intent().is_none());
         assert_eq!(app.pending_selection_restore, Some(selection));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -6052,7 +6054,10 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let modal = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            app.render_frame(ui);
+        });
+        let modal = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
             app.render_frame(ui);
         });
         let later = accesskit_node_id(&modal, "Later");
@@ -6071,10 +6076,10 @@ mod tests {
             ));
         }
 
-        let _ = context.run_ui(dismiss, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(dismiss, |ui| app.render_frame(ui));
         assert!(app.crash_recovery.active_offer().is_none());
         assert_eq!(app.pending_selection_restore, Some(Selection::caret(0)));
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -6097,13 +6102,13 @@ mod tests {
             let context = egui::Context::default();
             context.set_os(egui::os::OperatingSystem::Windows);
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(800.0, 600.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
             (app.text, app.selection)
@@ -6136,7 +6141,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Windows);
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         let command = egui::Modifiers {
             ctrl: true,
@@ -6149,15 +6154,15 @@ mod tests {
             egui::Event::Text("x".to_owned()),
             key_press(command, egui::Key::S),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "ab cd");
         assert_eq!(fs::read_to_string(&path)?, "ab cd");
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| app.render_frame(ui));
         assert_eq!(app.text, "ab xcd");
         assert_eq!(fs::read_to_string(&path)?, "ab cd");
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.3), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.3), |ui| app.render_frame(ui));
         assert_eq!(fs::read_to_string(path)?, "ab xcd");
         assert!(!app.document.is_dirty());
         Ok(())
@@ -6176,7 +6181,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Windows);
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         let mode = egui::Modifiers {
             ctrl: true,
@@ -6190,9 +6195,10 @@ mod tests {
             egui::Event::Text("x".to_owned()),
             key_press(mode, egui::Key::M),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         for time in [0.2, 0.3] {
-            let _ = context.run_ui(ui_input(800.0, 600.0, time), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ui_input(800.0, 600.0, time), |ui| app.render_frame(ui));
         }
 
         assert_eq!(app.text, "ab xcd");
@@ -6399,7 +6405,7 @@ mod tests {
         for theme in [AppTheme::Light, AppTheme::GreenScreen] {
             app.theme = theme;
             theme.apply(&context);
-            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.show_status(ui);
             });
             let egui_theme = if theme == AppTheme::Light {
@@ -6481,12 +6487,13 @@ mod tests {
 
         let context = egui::Context::default();
         // The floating status window settles its layout on the second pass.
-        let _ = context.run_ui(ui_input(600.0, 400.0, 0.0), |ui| app.show_updates(ui.ctx()));
-        let opened = context.run_ui(ui_input(600.0, 400.0, 0.05), |ui| {
+        let _ =
+            context.run_headless_ui(ui_input(600.0, 400.0, 0.0), |ui| app.show_updates(ui.ctx()));
+        let opened = context.run_headless_ui(ui_input(600.0, 400.0, 0.05), |ui| {
             app.show_updates(ui.ctx());
         });
         let close = text_position(&rendered_text(&opened), "Close") + egui::vec2(4.0, 4.0);
-        let _ = context.run_ui(click_input(600.0, 400.0, 0.1, close), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 400.0, 0.1, close), |ui| {
             app.show_updates(ui.ctx());
         });
 
@@ -6501,7 +6508,8 @@ mod tests {
 
         assert!(app.about_open);
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| app.show_about(ui.ctx()));
+        let output =
+            context.run_headless_ui(egui::RawInput::default(), |ui| app.show_about(ui.ctx()));
         assert_ne!(output.shapes.len(), 0);
         assert_eq!(
             ABOUT_SUMMARY,
@@ -6534,7 +6542,9 @@ mod tests {
         assert!(app.updates.is_open());
         let context = egui::Context::default();
         context.enable_accesskit();
-        let output = context.run_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
+        let output =
+            context.run_headless_ui(egui::RawInput::default(), |ui| app.show_updates(ui.ctx()));
         let rendered = accesskit_labels(&output);
 
         for expected in ["Noter Updates", "Open Noter releases", "Close"] {
@@ -6584,18 +6594,19 @@ mod tests {
     fn help_menu_actions_open_their_dialogs_from_pointer_clicks() {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(600.0, 300.0, 0.0), |ui| app.show_help_menu(ui));
+        let initial =
+            context.run_headless_ui(ui_input(600.0, 300.0, 0.0), |ui| app.show_help_menu(ui));
         let text = rendered_text(&initial);
         let updates = text_position(&text, "Check for Updates...") + egui::vec2(4.0, 4.0);
         let about = text_position(&text, "About Noter") + egui::vec2(4.0, 4.0);
 
-        let _ = context.run_ui(click_input(600.0, 300.0, 0.1, updates), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 300.0, 0.1, updates), |ui| {
             app.show_help_menu(ui);
         });
         assert!(app.updates.is_open());
         assert!(!app.about_open);
 
-        let _ = context.run_ui(click_input(600.0, 300.0, 0.2, about), |ui| {
+        let _ = context.run_headless_ui(click_input(600.0, 300.0, 0.2, about), |ui| {
             app.show_help_menu(ui);
         });
         assert!(app.updates.is_open());
@@ -6698,7 +6709,8 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let output = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let output =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let strings: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
         assert!(
             strings.iter().any(|s| s.contains("Ln 1, Col 1")),
@@ -6706,7 +6718,8 @@ mod tests {
         );
 
         app.selection = Selection::caret(6);
-        let output2 = context.run_ui(ui_input(800.0, 600.0, 0.1), |ui| app.render_frame(ui));
+        let output2 =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.1), |ui| app.render_frame(ui));
         let strings2: Vec<String> = rendered_text(&output2)
             .into_iter()
             .map(|(t, _)| t)
@@ -6779,7 +6792,7 @@ mod tests {
             let context = egui::Context::default();
             context.set_os(operating_system);
             let mut command = None;
-            let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(320.0);
                 NoterApp::default().show_file_menu(ui, &mut command);
             });
@@ -6813,7 +6826,7 @@ mod tests {
         let context = egui::Context::default();
         context.set_os(egui::os::OperatingSystem::Nix);
         let mut command = None;
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             NoterApp::default().show_file_menu(ui, &mut command);
         });
 
@@ -6846,7 +6859,7 @@ mod tests {
         context.enable_accesskit();
         let mut command = None;
         let untitled = NoterApp::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             untitled.show_file_menu(ui, &mut command);
         });
 
@@ -6864,7 +6877,7 @@ mod tests {
         };
         let context = egui::Context::default();
         context.enable_accesskit();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             saved.show_file_menu(ui, &mut command);
         });
 
@@ -6890,7 +6903,8 @@ mod tests {
                 ..NoterApp::default()
             };
 
-            let output = context.run_ui(egui::RawInput::default(), |ui| app.show_error(ui));
+            let output =
+                context.run_headless_ui(egui::RawInput::default(), |ui| app.show_error(ui));
             let actual = output
                 .shapes
                 .iter()
@@ -6912,10 +6926,10 @@ mod tests {
         };
         let context = egui::Context::default();
         // The panel learns its wrapped height from the first paint.
-        let _ = context.run_ui(ui_input(420.0, 280.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(420.0, 280.0, 0.0), |ui| {
             app.show_save_follow_up(ui);
         });
-        let output = context.run_ui(ui_input(420.0, 280.0, 0.1), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 280.0, 0.1), |ui| {
             app.show_save_follow_up(ui);
         });
         let text = rendered_text(&output);
@@ -6944,7 +6958,7 @@ mod tests {
         );
         assert!(text.iter().all(|(value, _)| !value.starts_with("Error:")));
 
-        let _ = context.run_ui(click_input(420.0, 280.0, 1.0, dismiss), |ui| {
+        let _ = context.run_headless_ui(click_input(420.0, 280.0, 1.0, dismiss), |ui| {
             app.show_save_follow_up(ui);
         });
         assert!(app.save_follow_up.is_none());
@@ -6970,10 +6984,10 @@ mod tests {
             "recovery being off is not unsaved work"
         );
 
-        let _ = context.run_ui(ui_input(420.0, 280.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(420.0, 280.0, 0.0), |ui| {
             app.show_recovery_unavailable(ui);
         });
-        let output = context.run_ui(ui_input(420.0, 280.0, 0.1), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 280.0, 0.1), |ui| {
             app.show_recovery_unavailable(ui);
         });
         let rows = galley_rows(&output, "Recovery is off");
@@ -6999,7 +7013,7 @@ mod tests {
             "Dismiss must stay inside the window, at {dismiss:?}"
         );
 
-        let _ = context.run_ui(click_input(420.0, 280.0, 0.2, dismiss), |ui| {
+        let _ = context.run_headless_ui(click_input(420.0, 280.0, 0.2, dismiss), |ui| {
             app.show_recovery_unavailable(ui);
         });
         assert!(app.recovery_off.message.is_none());
@@ -7150,7 +7164,7 @@ mod tests {
         let initially_wrapped = app.text_wrap.is_wrapped();
         let collect_next = |app: &mut NoterApp, input: egui::RawInput| {
             let mut command = None;
-            let _ = context.run_ui(input, |ui| {
+            let _ = context.run_headless_ui(input, |ui| {
                 app.restore_deferred_input(ui);
                 command = app.collect_input_shortcut(ui, true, true);
             });
@@ -7202,14 +7216,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
             for (step, time) in [0.2, 0.3, 0.4].into_iter().enumerate() {
-                let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+                let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
                     app.render_frame(ui);
                 });
                 assert!(
@@ -7257,7 +7271,7 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         let command = egui::Modifiers {
@@ -7272,9 +7286,9 @@ mod tests {
             key_press(command, egui::Key::B),
             key_press(mode, egui::Key::M),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         for time in [0.2, 0.3, 0.4] {
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, time), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, time), |ui| {
                 app.render_frame(ui);
             });
         }
@@ -7301,7 +7315,7 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         let command = egui::Modifiers {
@@ -7314,7 +7328,7 @@ mod tests {
             key_press(command, egui::Key::N),
             egui::Event::Text("x".to_owned()),
         ];
-        let _ = context.run_ui(request_new, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(request_new, |ui| app.render_frame(ui));
 
         assert_eq!(
             app.lifecycle.pending_intent(),
@@ -7326,12 +7340,12 @@ mod tests {
 
         let mut typed_behind_modal = ui_input(1_200.0, 760.0, 0.2);
         typed_behind_modal.events = vec![egui::Event::Text("y".to_owned())];
-        let _ = context.run_ui(typed_behind_modal, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(typed_behind_modal, |ui| app.render_frame(ui));
         assert_eq!(app.text, "dirty");
         assert_eq!(String::from(app.document.rope()), "dirty");
 
         app.cancel_pending_abandon();
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(app.text, "dirty");
@@ -7370,11 +7384,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.request_destructive_action(PendingAbandonAction::New, &context, None);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7384,12 +7398,12 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Escape),
                 event,
             ];
-            let _ = context.run_ui(close_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(close_then_edit, |ui| app.render_frame(ui));
 
             assert!(app.lifecycle.pending_intent().is_none(), "{label}");
             assert_eq!(app.text, "dirty", "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7430,11 +7444,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.go_to_line.open(1);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
             assert!(app.go_to_line.owns_text_focus(&context), "{label}");
@@ -7445,18 +7459,18 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Escape),
                 event,
             ];
-            let _ = context.run_ui(close_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(close_then_edit, |ui| app.render_frame(ui));
 
             assert!(app.go_to_line.is_open(), "{label}");
             assert_eq!(app.text, source, "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.15), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.15), |ui| {
                 app.render_frame(ui);
             });
 
             assert!(!app.go_to_line.is_open(), "{label}");
             assert_eq!(app.text, source, "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7503,11 +7517,11 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             app.go_to_line.open(2);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7518,14 +7532,14 @@ mod tests {
                 key_press(egui::Modifiers::NONE, egui::Key::Enter),
                 event,
             ];
-            let _ = context.run_ui(navigate_then_edit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(navigate_then_edit, |ui| app.render_frame(ui));
 
             assert!(!app.go_to_line.is_open(), "{label}");
             assert_eq!(app.selection, Selection::caret(4), "{label}");
             assert_eq!(app.text, source, "{label}");
             assert!(!app.document.is_dirty(), "{label}");
             assert!(!app.deferred_input_events.is_empty(), "{label}");
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -7550,11 +7564,14 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         app.go_to_line.open(1);
-        let dialog = context.run_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.05), |ui| {
+            app.render_frame(ui);
+        });
+        let dialog = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.08), |ui| {
             app.render_frame(ui);
         });
         let cancel = accesskit_node_id(&dialog, "Cancel");
@@ -7575,13 +7592,13 @@ mod tests {
             }),
             egui::Event::Text("x".to_owned()),
         ];
-        let _ = context.run_ui(cancel_then_edit, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(cancel_then_edit, |ui| app.render_frame(ui));
 
         assert!(!app.go_to_line.is_open());
         assert_eq!(app.text, source);
         assert!(!app.document.is_dirty());
         assert_ne!(app.deferred_input_events.len(), 0);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -7665,10 +7682,10 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let markdown_output = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let markdown_output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             let _ = markdown_app.show_markdown_editor(ui);
         });
-        let text_output = context.run_ui(ui_input(1_200.0, 760.0, 0.1), |ui| {
+        let text_output = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.1), |ui| {
             let _ = text_app.show_text_editor(ui);
         });
         let markdown_x = text_position(&rendered_text(&markdown_output), source).x;
@@ -7717,14 +7734,15 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let zoom_out = text_position(&rendered_text(&initial), "-");
         let reset = text_position(&rendered_text(&initial), "100%");
         let zoom_in = text_position(&rendered_text(&initial), "+");
         assert!(zoom_out.x < reset.x);
         assert!(reset.x < zoom_in.x);
 
-        let _ = context.run_ui(
+        let _ = context.run_headless_ui(
             click_input(1_200.0, 760.0, 0.1, zoom_in + egui::vec2(4.0, 4.0)),
             |ui| app.render_frame(ui),
         );
@@ -7747,7 +7765,8 @@ mod tests {
         let revision = app.document.revision();
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let reset = text_position(&rendered_text(&initial), "100%") + egui::vec2(4.0, 4.0);
         let mut wheel = ui_input(1_200.0, 760.0, 0.1);
         wheel.events.extend([
@@ -7757,10 +7776,11 @@ mod tests {
                 delta: egui::vec2(0.0, 12.0),
                 modifiers: egui::Modifiers::NONE,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
             },
         ]);
 
-        let _ = context.run_ui(wheel, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(wheel, |ui| app.render_frame(ui));
 
         assert_eq!(app.editor_zoom.percent(), 110);
         assert_eq!(app.document.revision(), revision);
@@ -7782,7 +7802,8 @@ mod tests {
         let revision = app.document.revision();
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let initial = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         let reset = text_position(&rendered_text(&initial), "300%") + egui::vec2(4.0, 4.0);
         let command = egui::Modifiers {
             ctrl: true,
@@ -7797,12 +7818,13 @@ mod tests {
                 delta: egui::vec2(0.0, -12.0),
                 modifiers: egui::Modifiers::NONE,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
             },
             key_press(command, egui::Key::Plus),
         ];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 290);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
 
@@ -7823,7 +7845,8 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let initial = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let initial =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
         let initial_menu_size = rendered_font_size(&initial, "File");
         let initial_document_size = rendered_font_size(&initial, source);
 
@@ -7832,7 +7855,7 @@ mod tests {
             egui::Event::PointerMoved(egui::pos2(20.0, 15.0)),
             egui::Event::Zoom(1.1),
         ]);
-        let _ = context.run_ui(menu_zoom, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(menu_zoom, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 100);
 
         let mut document_zoom = ui_input(800.0, 600.0, 0.2);
@@ -7840,7 +7863,7 @@ mod tests {
             egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
             egui::Event::Zoom(1.1),
         ]);
-        let zoomed = context.run_ui(document_zoom, |ui| app.render_frame(ui));
+        let zoomed = context.run_headless_ui(document_zoom, |ui| app.render_frame(ui));
 
         assert_eq!(app.editor_zoom.percent(), 110);
         assert_eq!(
@@ -7893,7 +7916,7 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
         app.find_bar.open(false, &app.text, app.selection);
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
             app.render_frame(ui);
         });
         assert!(app.find_bar.owns_text_focus(&context));
@@ -7902,13 +7925,13 @@ mod tests {
         let mut zoom = ui_input(1_200.0, 760.0, 0.1);
         zoom.events
             .push(key_press(shortcut.modifiers, shortcut.logical_key));
-        let _ = context.run_ui(zoom, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(zoom, |ui| app.render_frame(ui));
         assert_eq!(app.editor_zoom.percent(), 110);
         assert!(app.find_bar.owns_text_focus(&context));
 
         let mut text = ui_input(1_200.0, 760.0, 0.2);
         text.events.push(egui::Event::Text("x".to_owned()));
-        let _ = context.run_ui(text, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(text, |ui| app.render_frame(ui));
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
         assert!(!app.document.is_dirty());
@@ -7930,7 +7953,7 @@ mod tests {
         app.execute_find_bar_action(FindBarAction::Close, EditTimestamp::default());
         let context = egui::Context::default();
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.render_frame(ui));
 
         assert!(context.memory(|memory| memory.has_focus(app.editor_id())));
     }
@@ -7958,11 +7981,11 @@ mod tests {
         focus_empty_replacement_field(&mut app, &context, 0.0);
         let mut input = ui_input(1_200.0, 760.0, 0.1);
         input.events = vec![key_press(command, egui::Key::S), enter()];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "one");
         assert_eq!(fs::read_to_string(&save_first)?, "one");
         assert!(!app.document.is_dirty());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(app.text, "");
@@ -7982,11 +8005,11 @@ mod tests {
         focus_empty_replacement_field(&mut app, &context, 1.0);
         let mut input = ui_input(1_200.0, 760.0, 1.1);
         input.events = vec![enter(), key_press(command, egui::Key::S)];
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
         assert_eq!(app.text, "");
         assert_eq!(fs::read_to_string(&enter_first)?, "one");
         assert!(app.document.is_dirty());
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 1.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 1.2), |ui| {
             app.render_frame(ui);
         });
         assert_eq!(fs::read_to_string(&enter_first)?, "");
@@ -8014,8 +8037,8 @@ mod tests {
             } else {
                 vec![enter(), find_next]
             };
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 2.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 2.2), |ui| {
                 app.render_frame(ui);
             });
             assert_eq!(app.text, expected_text);
@@ -8041,13 +8064,13 @@ mod tests {
             let context = egui::Context::default();
             theme::configure_styles(&context);
             app.find_bar.open(false, &app.text, app.selection);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = events;
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
             assert_eq!(app.text, source);
@@ -8165,7 +8188,7 @@ mod tests {
             context.set_os(operating_system);
             let mut app = NoterApp::default();
             let mut command = None;
-            let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
                 ui.set_width(240.0);
                 app.show_edit_menu(ui, &mut command);
             });
@@ -8313,7 +8336,7 @@ mod tests {
             ..egui::Modifiers::NONE
         };
 
-        let _ = context.run_ui(shortcut_input(command, egui::Key::A), |ui| {
+        let _ = context.run_headless_ui(shortcut_input(command, egui::Key::A), |ui| {
             ui.set_width(800.0);
             app.render_frame(ui);
         });
@@ -8340,7 +8363,7 @@ mod tests {
 
         app.select_document_view(DocumentView::Markdown);
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
 
@@ -8413,7 +8436,7 @@ mod tests {
 
         app.select_document_view(DocumentView::Markdown);
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
 
@@ -8435,14 +8458,14 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             let _ = app.show_markdown_editor(ui);
         });
         assert!(app.markdown_editor.is_editing());
 
         let mut typed = ui_input(800.0, 600.0, 0.1);
         typed.events.push(egui::Event::Text("!".to_owned()));
-        let _ = context.run_ui(typed, |ui| {
+        let _ = context.run_headless_ui(typed, |ui| {
             let _ = app.show_markdown_editor(ui);
         });
         assert_eq!(app.text, "plain!");
@@ -8453,7 +8476,7 @@ mod tests {
         app.preserve_focus_on_selection_restore = true;
         let mut more = ui_input(800.0, 600.0, 0.2);
         more.events.push(egui::Event::Text("?".to_owned()));
-        let _ = context.run_ui(more, |ui| {
+        let _ = context.run_headless_ui(more, |ui| {
             let outcome = app.show_markdown_editor(ui);
             assert!(
                 outcome.changed || app.text.contains('!'),
@@ -8480,7 +8503,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let mut input = ui_input(800.0, 600.0, 0.1);
         input.events.push(egui::Event::Text("q".to_owned()));
         input.events.push(egui::Event::Key {
@@ -8491,7 +8514,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
 
-        let _ = context.run_ui(input, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(input, |ui| app.show_editor(ui));
 
         assert_eq!(app.text, "qXYZ");
         assert_eq!(String::from(app.document.rope()), "qXYZ");
@@ -8691,7 +8714,7 @@ mod tests {
             ..egui::Modifiers::NONE
         };
 
-        let _ = context.run_ui(shortcut_input(modifiers, egui::Key::Z), |ui| {
+        let _ = context.run_headless_ui(shortcut_input(modifiers, egui::Key::Z), |ui| {
             app.render_frame(ui);
         });
 
@@ -8717,9 +8740,10 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
-        let first = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let first =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&first)
                 .iter()
@@ -8732,7 +8756,8 @@ mod tests {
         assert!(!app.history.can_undo());
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let second = context.run_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
+        let second =
+            context.run_headless_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&second)
                 .iter()
@@ -8743,7 +8768,7 @@ mod tests {
         assert_eq!(app.history.len(), 0);
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let _ = context.run_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.selection, Selection::caret(4));
@@ -8851,10 +8876,11 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.2, ""), |ui| app.show_editor(ui));
-        let restored = context.run_ui(ui_input(800.0, 600.0, 0.3), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.2, ""), |ui| app.show_editor(ui));
+        let restored =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.3), |ui| app.show_editor(ui));
 
         assert!(
             rendered_text(&restored)
@@ -8888,7 +8914,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let mut combined = ui_input(800.0, 600.0, 0.1);
         combined.events.extend([
             egui::Event::Ime(egui::ImeEvent::Commit("漢".to_owned())),
@@ -8898,12 +8924,12 @@ mod tests {
             }),
         ]);
 
-        let _ = context.run_ui(combined, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(combined, |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
 
-        let preedit = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+        let preedit = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
             app.restore_deferred_input(ui);
             app.show_editor(ui);
         });
@@ -8916,7 +8942,7 @@ mod tests {
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
 
-        let _ = context.run_ui(ime_commit_input(0.3, ""), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, ""), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.history.len(), 1);
@@ -8936,11 +8962,12 @@ mod tests {
                 ..NoterApp::default()
             };
             let context = egui::Context::default();
-            let other_control = egui::Id::new(("ime-focus-transfer", view.label()));
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+            let other_control = egui::Id::unique(("ime-focus-transfer", view.label()));
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+            let _ =
+                context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
 
-            let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| {
+            let _ = context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| {
                 ui.memory_mut(|memory| memory.request_focus(other_control));
                 app.show_editor(ui);
             });
@@ -8968,10 +8995,10 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| {
                 app.render_frame(ui);
             });
             let mut new_then_commit = ui_input(1_000.0, 700.0, 0.2);
@@ -8980,7 +9007,7 @@ mod tests {
                 egui::Event::Ime(egui::ImeEvent::Commit("漢".to_owned())),
             ];
 
-            let _ = context.run_ui(new_then_commit, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(new_then_commit, |ui| app.render_frame(ui));
 
             assert_eq!(app.text, "a漢c", "{view:?}");
             assert_eq!(String::from(app.document.rope()), "a漢c", "{view:?}");
@@ -9013,11 +9040,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
-            let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
             app.find_bar.open(false, &app.text, Selection::caret(0));
 
-            let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
+            let _ =
+                context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
 
             assert_eq!(app.text, "a漢c", "{view:?}");
             assert_eq!(String::from(app.document.rope()), "a漢c", "{view:?}");
@@ -9045,11 +9075,11 @@ mod tests {
         };
         let context = egui::Context::default();
         theme::configure_styles(&context);
-        let _ = context.run_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
-        let _ = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(1_000.0, 700.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.render_frame(ui));
         app.go_to_line.open(1);
 
-        let _ = context.run_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.2, "漢"), |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
@@ -9071,9 +9101,10 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
-        let first = context.run_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
+        let first =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&first)
                 .iter()
@@ -9086,7 +9117,8 @@ mod tests {
         assert!(!app.history.can_undo());
         assert!(app.crash_recovery.next_persist_delay().is_none());
 
-        let second = context.run_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
+        let second =
+            context.run_headless_ui(ime_preedit_input(0.2, "仮名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&second)
                 .iter()
@@ -9095,7 +9127,7 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(app.history.len(), 0);
 
-        let _ = context.run_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.3, "漢"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a漢c");
         assert_eq!(String::from(app.document.rope()), "a漢c");
         assert_eq!(app.selection, Selection::caret(4));
@@ -9104,10 +9136,11 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(app.selection, base_selection);
 
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.4), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.5, "仮"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_commit_input(0.6, ""), |ui| app.show_editor(ui));
-        let restored = context.run_ui(ui_input(800.0, 600.0, 0.7), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.4), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.5, "仮"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_commit_input(0.6, ""), |ui| app.show_editor(ui));
+        let restored =
+            context.run_headless_ui(ui_input(800.0, 600.0, 0.7), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&restored)
                 .iter()
@@ -9132,13 +9165,13 @@ mod tests {
         };
         let editor_id = app.editor_id();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             let _ = app.show_text_editor(ui);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("!".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             let outcome = app.show_text_editor(ui);
             assert!(outcome.changed);
@@ -9167,7 +9200,7 @@ mod tests {
             ..NoterApp::default()
         };
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert!(!app.show_text_editor(ui).changed);
         });
@@ -9188,7 +9221,7 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
 
-        let output = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let output = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
 
         assert_eq!(
             accesskit_value(&output, TEXT_EDITOR_ACCESSIBLE_NAME),
@@ -9322,7 +9355,7 @@ mod tests {
         let mut input = ui_input(800.0, 600.0, 0.0);
         input.events = vec![egui::Event::Paste("A\nB\r\nC\rD".to_owned())];
 
-        let _ = context.run_ui(input, |ui| app.clipboard_paste(ui.ctx()));
+        let _ = context.run_headless_ui(input, |ui| app.clipboard_paste(ui.ctx()));
 
         assert_eq!(app.text, expected);
         assert_eq!(String::from(app.document.rope()), expected);
@@ -9492,9 +9525,10 @@ mod tests {
                         };
                         let mut copied = Vec::new();
                         if action_first {
-                            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
-                                app.execute_edit_command(action, ui.ctx());
-                            });
+                            let output =
+                                context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+                                    app.execute_edit_command(action, ui.ctx());
+                                });
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
                             assert_eq!(active_document_ime_draft(&app), Some("a\r\n漢c"));
                             assert_eq!(app.text, "a\r\nbc");
@@ -9508,9 +9542,10 @@ mod tests {
                             let output =
                                 show_document_test_frame(&mut app, &context, 0.2, vec![terminal]);
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
-                            let output = context.run_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
-                                app.execute_edit_command(action, ui.ctx());
-                            });
+                            let output =
+                                context.run_headless_ui(ui_input(1_200.0, 760.0, 0.3), |ui| {
+                                    app.execute_edit_command(action, ui.ctx());
+                                });
                             copied.extend(copied_text(&output).into_iter().map(str::to_owned));
                         }
 
@@ -9693,7 +9728,8 @@ mod tests {
         let context = egui::Context::default();
         let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
 
-        let preedit = context.run_ui(ime_preedit_input(0.1, "仮\n名"), |ui| app.show_editor(ui));
+        let preedit =
+            context.run_headless_ui(ime_preedit_input(0.1, "仮\n名"), |ui| app.show_editor(ui));
         assert!(
             rendered_text(&preedit)
                 .iter()
@@ -9702,7 +9738,8 @@ mod tests {
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
 
-        let _ = context.run_ui(ime_commit_input(0.2, "漢\n字"), |ui| app.show_editor(ui));
+        let _ =
+            context.run_headless_ui(ime_commit_input(0.2, "漢\n字"), |ui| app.show_editor(ui));
         assert_eq!(app.text, "a\r\n漢\r\n字");
         assert_eq!(app.selection, Selection::caret(11));
         assert_eq!(app.history.len(), 1);
@@ -9711,8 +9748,9 @@ mod tests {
         assert_eq!(app.selection, selection);
 
         let _ = show_text_test_frame(&mut app, &context, 0.3, Vec::new());
-        let _ = context.run_ui(ime_preedit_input(0.4, "仮\n名"), |ui| app.show_editor(ui));
-        let _ = context.run_ui(ime_preedit_input(0.5, ""), |ui| app.show_editor(ui));
+        let _ =
+            context.run_headless_ui(ime_preedit_input(0.4, "仮\n名"), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ime_preedit_input(0.5, ""), |ui| app.show_editor(ui));
         let _ = show_text_test_frame(&mut app, &context, 0.6, Vec::new());
         assert_eq!(app.text, source);
         assert_eq!(String::from(app.document.rope()), source);
@@ -9733,7 +9771,7 @@ mod tests {
                 let context = egui::Context::default();
                 let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
 
-                let _ = context.run_ui(ime_commit_input(0.1, payload), |ui| {
+                let _ = context.run_headless_ui(ime_commit_input(0.1, payload), |ui| {
                     app.show_editor(ui);
                 });
 
@@ -9759,7 +9797,7 @@ mod tests {
             let mut app = text_mode_test_app(source, Selection::caret(1));
             let context = egui::Context::default();
             let _ = show_text_test_frame(&mut app, &context, 0.0, Vec::new());
-            let _ = context.run_ui(ime_preedit_input(0.1, "draft"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "draft"), |ui| {
                 app.show_editor(ui);
             });
             assert!(app.text_ime_composition.is_some());
@@ -9789,10 +9827,10 @@ mod tests {
             let selection = Selection::new(3, 4);
             let mut app = text_mode_test_app(source, selection);
             let context = egui::Context::default();
-            let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
-            let _ = context.run_ui(ime_preedit_input(0.1, "x"), |ui| {
+            let _ = context.run_headless_ui(ime_preedit_input(0.1, "x"), |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
             assert_eq!(
@@ -9808,7 +9846,7 @@ mod tests {
                     .events
                     .insert(0, key_press(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            let _ = context.run_ui(terminal, |ui| {
+            let _ = context.run_headless_ui(terminal, |ui| {
                 assert!(!app.show_text_editor_with_limit(ui, source.len()).changed);
             });
 
@@ -9824,23 +9862,23 @@ mod tests {
     fn text_editor_enforces_source_byte_limits_across_crlf_projection() {
         let context = egui::Context::default();
         let mut app = text_mode_test_app("a\r\nb", Selection::new(1, 3));
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         let mut replacement = ui_input(800.0, 600.0, 0.1);
         replacement.events = vec![egui::Event::Paste("é".to_owned())];
-        let _ = context.run_ui(replacement, |ui| {
+        let _ = context.run_headless_ui(replacement, |ui| {
             assert!(app.show_text_editor_with_limit(ui, 4).changed);
         });
         assert_eq!(app.text, "aéb");
 
         let mut app = text_mode_test_app("a\r\nb", Selection::new(3, 4));
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.2), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.2), |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         let mut newline = ui_input(800.0, 600.0, 0.3);
         newline.events = vec![egui::Event::Paste("\n".to_owned())];
-        let _ = context.run_ui(newline, |ui| {
+        let _ = context.run_headless_ui(newline, |ui| {
             assert!(!app.show_text_editor_with_limit(ui, 4).changed);
         });
         assert_eq!(app.text, "a\r\nb");
@@ -9859,13 +9897,13 @@ mod tests {
             ..NoterApp::default()
         };
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(640.0);
             assert!(!app.show_text_editor_with_limit(ui, 8).changed);
         });
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Paste("12345é".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(640.0);
             assert!(app.show_text_editor_with_limit(ui, 8).changed);
         });
@@ -9903,7 +9941,7 @@ mod tests {
 
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Text("X".to_owned()));
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             ui.set_width(900.0);
             app.render_frame(ui);
         });
@@ -9951,7 +9989,7 @@ mod tests {
         );
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(app.document.is_dirty());
@@ -10023,7 +10061,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        let output = context.run_ui(input, |ui| {
+        let output = context.run_headless_ui(input, |ui| {
             let mut file_command = None;
             let mut edit_command = None;
             let mut view_command = None;
@@ -10168,12 +10206,12 @@ mod tests {
         let context = egui::Context::default();
         theme::configure_styles(&context);
 
-        let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| app.render_frame(ui));
         app.request_document_view(DocumentView::Text);
         let mut input = ui_input(1_200.0, 760.0, 0.1);
         input.events.push(egui::Event::Text("x".to_owned()));
 
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
         assert_eq!(app.view, DocumentView::Text);
         assert_eq!(app.text, "x");
@@ -10273,7 +10311,7 @@ mod tests {
         theme::configure_styles(&context);
         let mut view_command = None;
 
-        let text_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let text_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(1_200.0);
             app.show_format_toolbar(ui, &mut view_command);
         });
@@ -10281,7 +10319,7 @@ mod tests {
         assert_eq!(view_command, None);
 
         app.select_document_view(DocumentView::Markdown);
-        let markdown_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let markdown_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             ui.set_width(1_200.0);
             app.show_format_toolbar(ui, &mut view_command);
         });
@@ -10334,7 +10372,7 @@ mod tests {
         theme::configure_styles(&context);
         let mut command = None;
 
-        let output = context.run_ui(ui_input(420.0, 100.0, 0.0), |ui| {
+        let output = context.run_headless_ui(ui_input(420.0, 100.0, 0.0), |ui| {
             app.show_format_toolbar(ui, &mut command);
         });
         let format = accesskit_bounds(&output, "Format");
@@ -10366,7 +10404,7 @@ mod tests {
         theme::configure_styles(&context);
         let viewport = egui::vec2(420.0, 300.0);
 
-        let initial = context.run_ui(ui_input(viewport.x, viewport.y, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(viewport.x, viewport.y, 0.0), |ui| {
             app.render_frame(ui);
         });
         let zoom_in = accesskit_node_id(&initial, "Zoom In");
@@ -10384,7 +10422,7 @@ mod tests {
                 },
             ));
         }
-        let activated = context.run_ui(input, |ui| app.render_frame(ui));
+        let activated = context.run_headless_ui(input, |ui| app.render_frame(ui));
         let update = activated
             .platform_output
             .accesskit_update
@@ -10562,12 +10600,12 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.0), |ui| app.show_editor(ui));
         let paste = "*x* ".repeat(3_000);
         let mut input = ui_input(800.0, 600.0, 0.1);
         input.events.push(egui::Event::Paste(paste.clone()));
 
-        let _ = context.run_ui(input, |ui| app.show_editor(ui));
+        let _ = context.run_headless_ui(input, |ui| app.show_editor(ui));
 
         assert_eq!(app.view, DocumentView::Text);
         assert_eq!(app.text, format!("text{paste}"));
@@ -10724,7 +10762,7 @@ mod tests {
             Some(PendingAbandonAction::Reload)
         );
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
         assert_eq!(app.text, "third");
@@ -10804,7 +10842,7 @@ mod tests {
             .expect("the test edit should advance the document revision");
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let commands = &output
@@ -10837,7 +10875,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10860,7 +10898,7 @@ mod tests {
             .expect("the test edit should advance the document revision");
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.protect_native_close(ui.ctx());
         });
         let commands = &output
@@ -10885,7 +10923,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10912,7 +10950,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+        let output = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -10932,7 +10970,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
         let commands = &output
@@ -10988,7 +11026,7 @@ mod tests {
                 Trigger::New => app.request_new_document(&context),
                 Trigger::Open => app.request_open(&context),
                 Trigger::Quit => {
-                    let _ = context.run_ui(egui::RawInput::default(), |ui| {
+                    let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
                         app.request_close(ui.ctx());
                     });
                 }
@@ -11000,7 +11038,7 @@ mod tests {
                         .or_default()
                         .events
                         .push(egui::ViewportEvent::Close);
-                    let _ = context.run_ui(input, |ui| app.protect_native_close(ui.ctx()));
+                    let _ = context.run_headless_ui(input, |ui| app.protect_native_close(ui.ctx()));
                 }
             }
 
@@ -11375,13 +11413,13 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(800.0, 240.0, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(800.0, 240.0, 0.0), |ui| {
             app.show_save_recovery_notice(ui);
         });
         let dismiss_position =
             text_position(&rendered_text(&initial), "Dismiss notice") + egui::vec2(4.0, 4.0);
 
-        let _ = context.run_ui(click_input(800.0, 240.0, 1.0, dismiss_position), |ui| {
+        let _ = context.run_headless_ui(click_input(800.0, 240.0, 1.0, dismiss_position), |ui| {
             app.show_save_recovery_notice(ui);
         });
 
@@ -11400,7 +11438,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let initial = context.run_ui(ui_input(900.0, 320.0, 0.0), |ui| {
+        let initial = context.run_headless_ui(ui_input(900.0, 320.0, 0.0), |ui| {
             let _ = show_save_recovery_records(ui, &app.save_recoveries, false);
         });
         let text = rendered_text(&initial);
@@ -11416,7 +11454,7 @@ mod tests {
         let reconcile_position = text_position(&text, "Reconcile...") + egui::vec2(4.0, 4.0);
 
         let mut requested = None;
-        let _ = context.run_ui(click_input(900.0, 320.0, 1.0, reconcile_position), |ui| {
+        let _ = context.run_headless_ui(click_input(900.0, 320.0, 1.0, reconcile_position), |ui| {
             requested = show_save_recovery_records(ui, &app.save_recoveries, false);
         });
         app.pending_recovery_reconciliation = requested;
@@ -11425,9 +11463,10 @@ mod tests {
         assert_eq!(app.save_recoveries.len(), 1);
 
         let confirmation_context = egui::Context::default();
-        let confirmation = confirmation_context.run_ui(ui_input(900.0, 420.0, 0.0), |ui| {
-            let _ = show_save_recovery_reconciliation_contents(ui, &app.save_recoveries[0]);
-        });
+        let confirmation =
+            confirmation_context.run_headless_ui(ui_input(900.0, 420.0, 0.0), |ui| {
+                let _ = show_save_recovery_reconciliation_contents(ui, &app.save_recoveries[0]);
+            });
         let modal_text = rendered_text(&confirmation);
         assert!(
             modal_text
@@ -11459,7 +11498,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::New);
         let context = egui::Context::default();
 
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.discard_pending_abandon(ui.ctx());
         });
 
@@ -11507,7 +11546,7 @@ mod tests {
         arrange_pending_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.save_pending_abandon(ui.ctx());
         });
         let commands = &output
@@ -11551,7 +11590,7 @@ mod tests {
         };
         app.last_external_inspect_at = Some(0.0);
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |_| {});
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
         let mut input = egui::RawInput {
             time: Some(20.0),
             ..Default::default()
@@ -11563,7 +11602,8 @@ mod tests {
         };
         input.viewports.insert(egui::ViewportId::ROOT, info);
 
-        let output = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
+        let output = context.run_headless_ui(input, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
 
@@ -11584,8 +11624,9 @@ mod tests {
             .expect("the test edit should advance the document revision");
         arrange_pending_intent(&mut app, PendingAbandonAction::New);
         let context = egui::Context::default();
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         let commands = &output
@@ -11620,7 +11661,7 @@ mod tests {
         let context = egui::Context::default();
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let _ = context.run_ui(focused, |ui| {
+        let _ = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         assert!(app.conflict.is_prompting());
@@ -11638,7 +11679,7 @@ mod tests {
         );
         assert!(app.window_title().contains("shared.txt*"));
 
-        let close_output = context.run_ui(egui::RawInput::default(), |ui| {
+        let close_output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let close_commands = &close_output
@@ -11804,7 +11845,7 @@ mod tests {
         assert!(app.lifecycle.pending_intent().is_none());
         assert!(!app.conflict.is_prompting());
         assert!(!app.external_memory_at_risk);
-        let _ = context.run_ui(ui_input(800.0, 600.0, 0.1), |ui| {
+        let _ = context.run_headless_ui(ui_input(800.0, 600.0, 0.1), |ui| {
             app.restore_deferred_input(ui);
             app.show_editor(ui);
         });
@@ -11846,7 +11887,7 @@ mod tests {
             key_press(command, egui::Key::N),
         ];
 
-        let _ = context.run_ui(input, |ui| app.render_frame(ui));
+        let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
         assert_eq!(app.text, "retained memory");
         assert_eq!(app.document.path(), Some(path.as_path()));
@@ -11885,14 +11926,14 @@ mod tests {
             };
             let context = egui::Context::default();
             theme::configure_styles(&context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.0), |ui| {
                 app.render_frame(ui);
             });
             fs::write(&path, b"external revision")?;
             let mut input = ui_input(1_200.0, 760.0, 0.1);
             input.events = vec![egui::Event::WindowFocused(true), event];
 
-            let _ = context.run_ui(input, |ui| app.render_frame(ui));
+            let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
 
             assert!(app.conflict.is_prompting(), "{label}");
             assert_eq!(app.text, "original", "{label}");
@@ -11901,7 +11942,7 @@ mod tests {
                 .conflict
                 .reduce(ConflictCommand::Decide(ConflictDecision::KeepEditing));
             app.apply_conflict_effect(effect, &context);
-            let _ = context.run_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
+            let _ = context.run_headless_ui(ui_input(1_200.0, 760.0, 0.2), |ui| {
                 app.render_frame(ui);
             });
 
@@ -11927,7 +11968,7 @@ mod tests {
             ..NoterApp::default()
         };
         let context = egui::Context::default();
-        let first_close = context.run_ui(egui::RawInput::default(), |ui| {
+        let first_close = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(app.lifecycle.close_authorized(revision));
@@ -11943,7 +11984,7 @@ mod tests {
         fs::write(&path, b"external revision")?;
         let mut focused = egui::RawInput::default();
         focused.events.push(egui::Event::WindowFocused(true));
-        let inspected = context.run_ui(focused, |ui| {
+        let inspected = context.run_headless_ui(focused, |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         let commands = &inspected
@@ -12198,7 +12239,7 @@ mod tests {
             .expect("fixture edit should advance the revision");
         app.text = "scratch".to_owned();
         let context = egui::Context::default();
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.maybe_inspect_external_change(ui.ctx());
         });
         assert!(!app.conflict.is_prompting());
@@ -12213,8 +12254,9 @@ mod tests {
         };
         arrange_saving_intent(&mut app, PendingAbandonAction::Quit);
         let context = egui::Context::default();
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         let commands = &output
@@ -12303,7 +12345,8 @@ mod tests {
         assert!(app.error_msg.is_none());
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |_| {});
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.continue_pending_abandon_if_clean(ui.ctx(), None);
         });
         assert_eq!(
@@ -12335,7 +12378,7 @@ mod tests {
             .events
             .push(egui::ViewportEvent::Close);
 
-        let output = context.run_ui(input, |ui| app.render_frame(ui));
+        let output = context.run_headless_ui(input, |ui| app.render_frame(ui));
         let commands = &output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -12505,7 +12548,7 @@ mod tests {
                 .any(|entry| entry.path().extension().is_some_and(|ext| ext == "rec"))
         );
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         assert!(
@@ -12563,7 +12606,7 @@ mod tests {
         let mut app = NoterApp::default();
         let context = egui::Context::default();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.request_close(ui.ctx());
         });
         let commands = &output
@@ -12604,7 +12647,7 @@ mod tests {
         assert_eq!(fs::read(&other_link)?, b"shared original");
 
         let context = egui::Context::default();
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             app.show_hard_link_confirmation(ui.ctx(), None);
         });
         assert_ne!(output.shapes.len(), 0);

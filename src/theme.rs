@@ -160,8 +160,8 @@ fn overlay_session_visuals(visuals: &mut egui::Visuals, colors: &SessionColors) 
     if contrast_ratio(foreground, visuals.faint_bg_color) < TEXT_CONTRAST {
         visuals.faint_bg_color = background;
     }
-    if contrast_ratio(foreground, visuals.code_bg_color) < TEXT_CONTRAST {
-        visuals.code_bg_color = background;
+    if contrast_ratio(foreground, visuals.code.bg_color) < TEXT_CONTRAST {
+        visuals.code.bg_color = background;
     }
     visuals.selection.bg_fill = colors.selection();
     visuals.selection.stroke = egui::Stroke::new(1.0, colors.selection_text());
@@ -231,7 +231,7 @@ pub fn paint_crt_overlay(context: &egui::Context, theme: AppTheme) {
     }
     let painter = context.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("noter-crt-glass"),
+        egui::Id::unique("noter-crt-glass"),
     ));
     for line in 0..CRT_MAX_SCANLINES {
         let y = rect.top() + (line as f32).mul_add(CRT_SCANLINE_SPACING, 0.5);
@@ -377,7 +377,7 @@ fn apply_light_palette(visuals: &mut egui::Visuals) {
     visuals.extreme_bg_color = egui::Color32::from_rgb(255, 255, 254);
     visuals.text_edit_bg_color = Some(egui::Color32::from_rgb(255, 255, 254));
     visuals.faint_bg_color = egui::Color32::from_rgb(238, 240, 243);
-    visuals.code_bg_color = egui::Color32::from_rgb(238, 240, 243);
+    visuals.code.bg_color = egui::Color32::from_rgb(238, 240, 243);
     visuals.hyperlink_color = egui::Color32::from_rgb(36, 91, 161);
     visuals.error_fg_color = LIGHT_ERROR_COLOR;
     visuals.selection.bg_fill = egui::Color32::from_rgb(190, 215, 245);
@@ -393,7 +393,7 @@ fn apply_dark_palette(visuals: &mut egui::Visuals) {
     visuals.extreme_bg_color = egui::Color32::from_rgb(23, 25, 30);
     visuals.text_edit_bg_color = Some(egui::Color32::from_rgb(23, 25, 30));
     visuals.faint_bg_color = egui::Color32::from_rgb(38, 42, 50);
-    visuals.code_bg_color = egui::Color32::from_rgb(38, 42, 50);
+    visuals.code.bg_color = egui::Color32::from_rgb(38, 42, 50);
     visuals.hyperlink_color = egui::Color32::from_rgb(126, 172, 238);
     visuals.error_fg_color = DARK_ERROR_COLOR;
     visuals.selection.bg_fill = egui::Color32::from_rgb(55, 92, 139);
@@ -510,7 +510,7 @@ fn apply_terminal_palette(visuals: &mut egui::Visuals, palette: TerminalPalette)
     visuals.extreme_bg_color = palette.editor;
     visuals.text_edit_bg_color = Some(palette.editor);
     visuals.faint_bg_color = palette.raised;
-    visuals.code_bg_color = palette.raised;
+    visuals.code.bg_color = palette.raised;
     visuals.hyperlink_color = palette.hyperlink;
     visuals.selection.bg_fill = palette.selection;
     visuals.selection.stroke = egui::Stroke::new(1.0, palette.selected_text);

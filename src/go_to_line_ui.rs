@@ -34,7 +34,7 @@ impl GoToLineDialog {
     }
 
     pub fn owns_text_focus(&self, context: &egui::Context) -> bool {
-        self.open && context.memory(|memory| memory.has_focus(egui::Id::new(LINE_INPUT_ID)))
+        self.open && context.memory(|memory| memory.has_focus(egui::Id::unique(LINE_INPUT_ID)))
     }
 
     pub fn reset(&mut self) {
@@ -72,7 +72,7 @@ impl GoToLineDialog {
             .resizable(false)
             .show(context, |ui| {
                 let label = ui.label("Line number");
-                let id = egui::Id::new(LINE_INPUT_ID);
+                let id = egui::Id::unique(LINE_INPUT_ID);
                 let stored_input_was_clamped =
                     truncate_to_utf8_byte_limit(&mut self.input, MAX_LINE_NUMBER_BYTES);
                 let accepts_input = self.request_focus || ui.memory(|memory| memory.has_focus(id));
@@ -235,6 +235,7 @@ fn resolve_line_offset(source: &str, input: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HeadlessRunUiExt;
 
     #[test]
     fn line_number_input_references_its_visible_label() {
@@ -243,7 +244,10 @@ mod tests {
         let context = egui::Context::default();
         context.enable_accesskit();
 
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
+            let _ = dialog.show(ui.ctx(), "one");
+        });
+        let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let _ = dialog.show(ui.ctx(), "one");
         });
         let update = output
@@ -263,7 +267,7 @@ mod tests {
             .nodes
             .iter()
             .find_map(|(id, node)| {
-                (*id == egui::Id::new(LINE_INPUT_ID).accesskit_id()).then_some(node)
+                (*id == egui::Id::unique(LINE_INPUT_ID).accesskit_id()).then_some(node)
             })
             .expect("expected the line-number input node");
 
@@ -339,12 +343,12 @@ mod tests {
     fn focus_ownership_requires_both_an_open_dialog_and_its_input_focus() {
         let context = egui::Context::default();
         let mut dialog = GoToLineDialog::default();
-        context.memory_mut(|memory| memory.request_focus(egui::Id::new(LINE_INPUT_ID)));
+        context.memory_mut(|memory| memory.request_focus(egui::Id::unique(LINE_INPUT_ID)));
         assert!(!dialog.owns_text_focus(&context));
 
         dialog.open(1);
         assert!(dialog.owns_text_focus(&context));
-        context.memory_mut(|memory| memory.surrender_focus(egui::Id::new(LINE_INPUT_ID)));
+        context.memory_mut(|memory| memory.surrender_focus(egui::Id::unique(LINE_INPUT_ID)));
         assert!(!dialog.owns_text_focus(&context));
     }
 
@@ -353,7 +357,7 @@ mod tests {
         let context = egui::Context::default();
         let mut dialog = GoToLineDialog::default();
         dialog.open(1);
-        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+        let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             let _ = dialog.show(ui.ctx(), "one");
         });
         let mut input = egui::RawInput::default();
@@ -361,7 +365,7 @@ mod tests {
             .events
             .push(egui::Event::Paste("9".repeat(1024 * 1024)));
 
-        let _ = context.run_ui(input, |ui| {
+        let _ = context.run_headless_ui(input, |ui| {
             let _ = dialog.show(ui.ctx(), "one");
         });
 

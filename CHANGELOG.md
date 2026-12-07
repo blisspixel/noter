@@ -6,6 +6,11 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Upgrade `eframe` to 0.38.0, `skrifa` to 0.50.0, and `rfd` to 0.18.0; adapt
+  screenshot capture, theme code-block visuals, Markdown focus preservation,
+  headless test frame cleanup, and font-fallback expectations for egui 0.38
+  removing bundled monochrome emoji fonts; and refresh `THIRD-PARTY-LICENSES.html`
+  and the README screenshots (#113).
 - Adopt the shared `agent-baseline v1` working agreement in `AGENTS.md` with
   `CLAUDE.md` pointing directly to it (#117).
 - Pin Rust 1.100.1 solely in `rust-toolchain.toml` and read it dynamically in

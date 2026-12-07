@@ -1092,7 +1092,7 @@ partial or unreadable palette. The future custom-theme loader is declarative
 and accepts no scripts, shaders, assets, URLs, commands, or behavior overrides.
 
 The window bundles Inter and keeps egui's default fonts, which cover Latin,
-Greek, Cyrillic, and emoji. Every other script comes from fonts already on the
+Greek, and Cyrillic. Emoji and every other script come from fonts already on the
 computer, loaded only when text needs them (`src/font_fallback.rs`). Coverage
 is tracked per font family, because the text editor draws in the monospace
 family, which does not include Inter. Opened and restored documents, inserted
