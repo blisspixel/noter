@@ -18,6 +18,8 @@ pub mod limits;
 pub mod line_endings;
 /// Conservative, source-based Markdown diagnostics.
 pub mod markdown;
+/// Ratified Markdown quality engine: diagnostics, safe fixes, and Format Document.
+pub mod markdown_quality;
 /// Allocation-free logical-line and UTF-8 caret navigation.
 pub mod navigation;
 /// Pure crash-recovery scheduling, integrity, and startup disposition.
