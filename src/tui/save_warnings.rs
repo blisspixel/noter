@@ -144,6 +144,17 @@ pub(super) fn render(session: &TuiSession, cols: u16, rows: u16, paint: Paint) -
     } else {
         " Closing does not remove files | Delete by hand after checking | Esc cancels "
     };
-    push_bar(&mut out, hint, columns, paint, Role::BarStrong);
+    let (footer, role) =
+        session
+            .status_message
+            .as_ref()
+            .map_or((hint, Role::BarStrong), |(message, created)| {
+                if created.elapsed() < super::STATUS_LIFETIME {
+                    (message.as_str(), super::tone_role(session.status_tone))
+                } else {
+                    (hint, Role::BarStrong)
+                }
+            });
+    push_bar(&mut out, footer, columns, paint, role);
     out
 }

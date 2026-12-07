@@ -160,6 +160,14 @@ fn locale_short_time_format(format: &str) -> Option<String> {
                 if out.ends_with([':', '.', ',', '-']) {
                     out.pop();
                 }
+                if let Some(unit) = format[index..].chars().next()
+                    && matches!(unit, '秒' | '초')
+                {
+                    index = index.checked_add(unit.len_utf8())?;
+                    if out.ends_with(' ') {
+                        out.pop();
+                    }
+                }
             }
             b'T' => out.push_str("%H:%M"),
             b'r' => out.push_str("%I:%M %p"),
@@ -414,6 +422,22 @@ mod tests {
         assert_eq!(
             locale_short_time_format("午後 %H:%M:%S").as_deref(),
             Some("午後 %H:%M")
+        );
+        assert_eq!(
+            locale_short_time_format("%H時%M分%S秒").as_deref(),
+            Some("%H時%M分")
+        );
+        assert_eq!(
+            locale_short_time_format("%H时%M分%S秒").as_deref(),
+            Some("%H时%M分")
+        );
+        assert_eq!(
+            locale_short_time_format("%H시 %M분 %S초").as_deref(),
+            Some("%H시 %M분")
+        );
+        assert_eq!(
+            locale_short_time_format("%H시 %M분 %S초 %Z").as_deref(),
+            Some("%H시 %M분 %Z")
         );
         // `%n` and `%t` stay in the format. The clock gate below refuses the
         // newline or tab that `strftime` would write. Trimming first would

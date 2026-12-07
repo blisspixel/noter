@@ -405,11 +405,13 @@ impl TuiSession {
     /// not choose, such as a terminal hangup.
     pub fn persist_before_exit(&mut self) -> bool {
         let selection = Selection::caret(self.caret_byte);
+        let clean_content_at_risk = self.save_durability.is_at_risk()
+            || self.external_retention == ExternalRetention::AtRisk;
         self.recovery.persist_before_exit(
             &self.document,
             selection,
             EXIT_PERSIST_LIMIT,
-            self.save_durability.is_at_risk(),
+            clean_content_at_risk,
         )
     }
 
@@ -477,6 +479,7 @@ impl TuiSession {
 
     fn set_save_error(&mut self, message: impl Into<String>) {
         let msg = message.into();
+        self.last_save_retained_paths = None;
         self.last_save_error = Some(msg.clone());
         self.set_toned_status(msg, StatusTone::Error);
     }
@@ -534,10 +537,10 @@ impl TuiSession {
         inserted: &str,
         caret_after: usize,
         origin: EditOrigin,
-    ) {
+    ) -> bool {
         let removed = self.document.rope().byte_slice(range.clone()).to_string();
         if removed.is_empty() && inserted.is_empty() {
-            return;
+            return false;
         }
         let transaction = EditTransaction::new(
             self.document.revision(),
@@ -561,8 +564,12 @@ impl TuiSession {
                 }
                 self.recovery
                     .on_edited(&self.document, Selection::caret(self.caret_byte));
+                true
             }
-            Err(error) => self.set_status(format!("Edit refused: {error}")),
+            Err(error) => {
+                self.set_status(format!("Edit refused: {error}"));
+                false
+            }
         }
     }
 
@@ -586,9 +593,9 @@ impl TuiSession {
         self.insert_with_origin(insert, EditOrigin::TextInput);
     }
 
-    fn insert_with_origin(&mut self, insert: &str, origin: EditOrigin) {
+    fn insert_with_origin(&mut self, insert: &str, origin: EditOrigin) -> bool {
         let caret = self.caret_byte.min(self.document.rope().len_bytes());
-        self.replace_range(caret..caret, insert, caret + insert.len(), origin);
+        self.replace_range(caret..caret, insert, caret + insert.len(), origin)
     }
 
     /// Inserts a newline matching the document's line-ending profile.
@@ -629,9 +636,10 @@ impl TuiSession {
         let span = table.line(table.line_of(self.caret_byte.min(text.len())));
         let (start, next_start) = (span.start, span.next);
 
-        text[start..next_start].clone_into(&mut self.clipboard);
-        self.replace_range(start..next_start, "", start, EditOrigin::Programmatic);
-        self.set_status("Cut 1 line to clipboard");
+        if self.replace_range(start..next_start, "", start, EditOrigin::Programmatic) {
+            text[start..next_start].clone_into(&mut self.clipboard);
+            self.set_status("Cut 1 line to clipboard");
+        }
     }
 
     /// Pastes the clipboard at the current caret (^U).
@@ -641,8 +649,9 @@ impl TuiSession {
             return;
         }
         let clip = self.clipboard.clone();
-        self.insert_with_origin(&clip, EditOrigin::Paste);
-        self.set_status("Pasted from clipboard");
+        if self.insert_with_origin(&clip, EditOrigin::Paste) {
+            self.set_status("Pasted from clipboard");
+        }
     }
 
     /// Undoes the last edit transaction (^Z).
@@ -802,6 +811,7 @@ impl TuiSession {
                 self.prompt = PromptMode::SaveWarnings;
                 self.reconcile_scroll = 0;
                 self.retained_sibling_removal = RetainedSiblingRemoval::Idle;
+                self.status_message = None;
             } else {
                 self.set_status("No save warnings or uncertain outcomes to review");
             }
@@ -1284,6 +1294,11 @@ impl TuiSession {
                 // The engine diagnostic stays on the outcome for recovery.
                 // The status names the folder instead of that diagnostic.
                 self.dismiss_disk_conflict();
+                self.set_save_error(crate::save_status::not_committed_status(
+                    &reservation.destination,
+                    &error,
+                    cleanup_error.as_ref(),
+                ));
                 if error.message().contains("retained .noter-save siblings") {
                     let parent = reservation
                         .destination
@@ -1292,14 +1307,7 @@ impl TuiSession {
                         .unwrap_or_else(|| std::path::Path::new("."));
                     self.last_save_retained_paths =
                         noter::core::save::list_retained_save_siblings(parent).ok();
-                } else {
-                    self.last_save_retained_paths = None;
                 }
-                self.set_save_error(crate::save_status::not_committed_status(
-                    &reservation.destination,
-                    &error,
-                    cleanup_error.as_ref(),
-                ));
                 SaveStep::NotSaved
             }
             Ok(SaveOutcome::CommitStateUnknown {
@@ -2176,7 +2184,10 @@ fn legend_line(entries: &[LegendEntry], columns: usize) -> (String, Vec<LegendSp
 }
 
 fn legend_command(row: u16, col: u16, rows: u16, columns: usize) -> Option<LegendCommand> {
-    let entries = if row + 1 == rows {
+    if usize::from(rows) <= CHROME_ROWS || columns < MIN_COLUMNS {
+        return None;
+    }
+    let entries = if row.checked_add(1) == Some(rows) {
         LEGEND_TOP
     } else if row == rows {
         LEGEND_BOTTOM
@@ -5901,5 +5912,96 @@ mod tests {
         assert_eq!(markdown_spans("```rust"), vec![(0..7, Style::Muted)]);
         assert_eq!(markdown_spans("#hashtag").len(), 0);
         assert_eq!(markdown_spans("plain").len(), 0);
+    }
+
+    #[test]
+    fn sgr_mouse_max_row_and_tiny_terminal_do_not_panic_or_dispatch_legend() {
+        let mut session = untitled();
+        let mut decoder = InputDecoder::default();
+        let events = decoder.feed(b"\x1b[<0;1;65535M");
+        assert_eq!(events.len(), 1);
+        handle_event(&mut session, events[0].clone(), 80, 24);
+        assert!(!session.should_exit);
+        assert_eq!(session.prompt, PromptMode::None);
+
+        assert_eq!(legend_command(u16::MAX, 1, 24, 80), None);
+        assert_eq!(legend_command(4, 1, 4, 80), None);
+        assert_eq!(legend_command(23, 1, 24, MIN_COLUMNS - 1), None);
+    }
+
+    #[test]
+    fn persist_before_exit_retains_clean_externally_diverged_document() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = tempfile::tempdir()?;
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "original")?;
+
+        {
+            let mut session = session_for_with_store(&path, store.path());
+            std::fs::write(&path, "external")?;
+            handle_event(&mut session, TuiEvent::Key(TuiKey::Ctrl('s')), 80, 24);
+            assert!(!session.document.is_dirty());
+            assert!(session.has_unsaved_state());
+            assert!(session.persist_before_exit());
+        }
+
+        let mut relaunched = untitled_with_store(store.path());
+        assert_eq!(relaunched.prompt, PromptMode::RecoveryOffer);
+        key(&mut relaunched, TuiKey::Char('r'));
+        assert_eq!(relaunched.text(), "original");
+        Ok(())
+    }
+
+    #[test]
+    fn save_warnings_pane_renders_active_status_feedback() {
+        use noter::core::save::{SaveStage, SaveWarnings, StorageError};
+
+        let mut session = untitled();
+        session.last_save_warnings = Some(SaveWarnings::new(
+            vec![StorageError::new(SaveStage::Cleanup, "kept a sibling")],
+            Vec::new(),
+        ));
+        session.set_status("prior editor status");
+        session.open_save_reconciliation();
+        assert_eq!(session.prompt, PromptMode::SaveWarnings);
+        let initial = strip_own_sequences(&render_frame(&session, 120, 12));
+        assert!(initial.contains("Closing does not remove files"));
+        assert!(!initial.contains("prior editor status"));
+
+        handle_event(&mut session, TuiEvent::Key(TuiKey::Char('x')), 120, 12);
+        if cfg!(windows) {
+            handle_event(&mut session, TuiEvent::Key(TuiKey::Char('x')), 120, 12);
+            let after = strip_own_sequences(&render_frame(&session, 120, 12));
+            assert!(after.contains("No verified single-link retained sibling"));
+        } else {
+            let after = strip_own_sequences(&render_frame(&session, 120, 12));
+            assert!(after.contains("automatic removal is not supported on Unix"));
+        }
+    }
+
+    #[test]
+    fn paste_keeps_refusal_status_when_edit_exceeds_document_limit() {
+        let mut session = untitled();
+        let filler = "a".repeat(MAX_DOCUMENT_BYTES);
+        assert!(session.replace_range(0..0, &filler, filler.len(), EditOrigin::Programmatic));
+        session.clipboard = "extra".to_owned();
+        session.paste();
+        let message = session
+            .status_message
+            .as_ref()
+            .map_or_default(|(text, _)| text.as_str());
+        assert!(
+            message.starts_with("Edit refused:"),
+            "expected refusal status, got {message:?}"
+        );
+        assert_eq!(session.document.rope().len_bytes(), MAX_DOCUMENT_BYTES);
+    }
+
+    #[test]
+    fn set_save_error_clears_stale_retained_sibling_paths() {
+        let mut session = untitled();
+        session.last_save_retained_paths = Some(vec![PathBuf::from("stale.tmp")]);
+        session.set_save_error("Not saved: target is a directory");
+        assert!(session.last_save_retained_paths.is_none());
     }
 }

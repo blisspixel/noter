@@ -248,9 +248,9 @@ fn decode_csi(bytes: &[u8]) -> Decoded {
         .count();
     match bytes.get(final_index) {
         Some(0x40..=0x7e) => {}
-        // Anything else cannot continue a sequence: this was Alt+[, and the
-        // byte that follows is decoded on its own.
-        Some(_) => return Decoded::Ignored(2),
+        // Anything else cannot continue a sequence: drop ESC [ plus any
+        // orphaned parameter bytes, and decode the interrupting byte on its own.
+        Some(_) => return Decoded::Ignored(final_index),
         None if bytes.len() < MAX_SEQUENCE_BYTES => return Decoded::Incomplete,
         None => return Decoded::Ignored(bytes.len()),
     }
@@ -692,6 +692,12 @@ mod tests {
         noise.extend(std::iter::repeat_n(b'1', MAX_SEQUENCE_BYTES));
         assert_eq!(decoder.feed(&noise).len(), 0);
         assert_eq!(decoder.feed(b"z"), vec![key(TuiKey::Char('z'))]);
+    }
+
+    #[test]
+    fn interrupted_csi_sequence_drops_parameter_bytes() {
+        assert_eq!(decode_all(b"\x1b[1;5\x1b[A"), vec![key(TuiKey::Up)]);
+        assert_eq!(decode_all(b"\x1b[\x1b[A"), vec![key(TuiKey::Up)]);
     }
 
     proptest::proptest! {
