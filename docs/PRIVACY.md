@@ -82,8 +82,11 @@ the ACL and verifies its absence. If validation or restriction fails, Noter
 reports the retained artifact and does not claim that owner-only access was
 established.
 
-A destination directory may hold at most eight exact `.noter-save-<hex>.tmp`
-names. Another save refuses before creating a sibling, leaves the in-memory
+Each destination file may accumulate at most eight retained
+`.noter-save-<tag>-<hex>.tmp` siblings tagged for its filename (plus any legacy
+untagged `.noter-save-<hex>.tmp` siblings in that folder), so one note's
+retained copies do not block saving other notes in the same directory. Another
+save for that file refuses before creating a sibling, leaves the in-memory
 document unreplaced, and does not delete by name. Save As to another directory
 remains available. The window and the terminal can ask to remove the latest verified
 single-link sibling. That action deletes the open handle only when the path

@@ -467,7 +467,7 @@ fn check_document_argument(path: &Path) -> Result<(), String> {
 /// Describes a filesystem failure without leaking the operating-system code.
 fn open_failure(error: &std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => "no such file".to_owned(),
+        std::io::ErrorKind::NotFound => "no such file. Noter does not create files from the command line; start noter without a file and use Save As, or create the file first".to_owned(),
         std::io::ErrorKind::PermissionDenied => "permission denied".to_owned(),
         _ => error.to_string(),
     }
@@ -866,8 +866,12 @@ mod tests {
         let error = check_document_argument(&path).expect_err("a missing path must be refused");
 
         assert!(error.starts_with("cannot open `"));
-        assert!(error.ends_with(": no such file"));
+        assert!(error.contains(": no such file."));
+        assert!(
+            error.contains("start noter without a file and use Save As, or create the file first")
+        );
         assert!(error.contains("does-not-exist.md"));
+        assert_eq!(error.lines().count(), 1);
     }
 
     #[test]

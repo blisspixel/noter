@@ -38,3 +38,5 @@ pub mod terminal_text;
 pub mod text_format;
 /// Bounded, revision-aware undo and redo history.
 pub mod undo;
+/// Shared Unicode word counting and idle-deferred status tracking.
+pub mod word_count;

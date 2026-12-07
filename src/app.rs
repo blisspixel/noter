@@ -33,6 +33,7 @@ use noter::core::save_recovery::{
 };
 use noter::core::search::SearchDirection;
 use noter::core::undo::{HistoryApplyOutcome, HistoryRecordOutcome, UndoHistory};
+use noter::core::word_count::WordCountTracker;
 use noter::error::NoterError;
 
 use crate::bounded_text_input::{
@@ -672,6 +673,7 @@ pub struct NoterApp {
     document_editor_serial: u64,
     markdown_issue_cache: Option<MarkdownIssueCache>,
     status_cache: Option<StatusCache>,
+    word_count: WordCountTracker,
     error_msg: Option<String>,
     /// Follow-up after a committed save. It is not a failed save.
     save_follow_up: Option<String>,
@@ -749,6 +751,7 @@ impl NoterApp {
             document_editor_serial: 0,
             markdown_issue_cache: None,
             status_cache: None,
+            word_count: WordCountTracker::default(),
             error_msg: None,
             save_follow_up: None,
             save_receipt: None,
@@ -3356,6 +3359,20 @@ impl NoterApp {
         issue_count
     }
 
+    fn observe_status_word_count(&mut self, ctx: &egui::Context, now: Instant) -> Option<String> {
+        let word_count = self.word_count.observe(
+            self.document_editor_serial,
+            self.document.revision(),
+            self.document.rope(),
+            self.selection,
+            now,
+        );
+        if let Some(delay) = word_count.retry_after {
+            ctx.request_repaint_after(delay);
+        }
+        word_count.label
+    }
+
     fn show_status(&mut self, ui: &mut egui::Ui) {
         let available_width = ui.available_width();
         let show_extended = available_width >= 680.0;
@@ -3368,6 +3385,7 @@ impl NoterApp {
             selected_characters,
         } = self.status_snapshot();
         let now = Instant::now();
+        let word_count_label = self.observe_status_word_count(ui.ctx(), now);
         let persistence = self.persistence_text(now);
         egui::Frame::NONE
             .fill(ui.visuals().panel_fill)
@@ -3404,6 +3422,10 @@ impl NoterApp {
                         ui.separator();
                         if selected_characters > 0 {
                             ui.label(format!("Selected: {selected_characters}"));
+                            ui.separator();
+                        }
+                        if let Some(words) = &word_count_label {
+                            ui.label(words);
                             ui.separator();
                         }
                         match persistence {
@@ -6694,6 +6716,44 @@ mod tests {
         app.advance_document_editor();
         assert_eq!(app.status_snapshot_with(analyze).line, 4);
         assert_eq!(calls.get(), 4);
+    }
+
+    #[test]
+    fn status_bar_shows_document_and_selection_word_counts_in_text_and_markdown_modes() {
+        let source = "# Heading\n\nHello 世界 world";
+        let mut app = NoterApp {
+            text: source.to_owned(),
+            selection: Selection::caret(0),
+            view: DocumentView::Markdown,
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("fixture text should become authoritative");
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+
+        let output =
+            context.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let strings: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            strings.iter().any(|s| s == "5 words"),
+            "Markdown Mode status bar should count exact source words (5 words), got {strings:?}"
+        );
+
+        let sel_start = source.find("Hello").expect("Hello offset");
+        app.view = DocumentView::Text;
+        app.selection = Selection::new(sel_start, source.len());
+        let output_sel =
+            context.run_headless_ui(ui_input(960.0, 600.0, 0.1), |ui| app.render_frame(ui));
+        let sel_strings: Vec<String> = rendered_text(&output_sel)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            sel_strings.iter().any(|s| s == "4 of 5 words"),
+            "status bar should show selection word count `4 of 5 words`, got {sel_strings:?}"
+        );
     }
 
     #[test]

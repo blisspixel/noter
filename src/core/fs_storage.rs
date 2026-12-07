@@ -12,9 +12,15 @@ use super::save::{
     StorageError, TargetState, TemporaryCreationFailure,
 };
 
+const DESTINATION_TAG_BYTES: usize = 8;
 const RANDOM_NAME_BYTES: usize = 16;
 const MAX_CREATE_ATTEMPTS: usize = 16;
-/// Maximum retained `.noter-save-<hex>.tmp` directory entries beside one destination.
+/// Maximum retained `.noter-save-*.tmp` directory entries counted for one destination.
+///
+/// Each save creates a sibling tagged with a short hash of the destination
+/// filename so retained copies for one note do not block saving other notes in
+/// the same folder. Legacy untagged `.noter-save-<32hex>.tmp` siblings still
+/// count conservatively toward the limit.
 ///
 /// The next save refuses before creating another sibling. Refusal does not
 /// delete an existing sibling, because a name is not authority for removal.
@@ -151,32 +157,91 @@ fn normalized_parent(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn is_retained_save_sibling_name(name: &std::ffi::OsStr) -> bool {
-    let Some(text) = name.to_str() else {
-        return false;
-    };
-    let Some(hex) = text
-        .strip_prefix(TEMPORARY_PREFIX)
-        .and_then(|rest| rest.strip_suffix(TEMPORARY_SUFFIX))
-    else {
-        return false;
-    };
-    hex.len() == RANDOM_NAME_BYTES * 2
-        && hex
+fn encode_lowercase_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
+fn destination_tag_hex(destination: &Path) -> Option<String> {
+    let file_name = destination.file_name()?;
+    let digest = blake3::hash(file_name.as_encoded_bytes());
+    Some(encode_lowercase_hex(
+        &digest.as_bytes()[..DESTINATION_TAG_BYTES],
+    ))
+}
+
+fn is_lowercase_hex(text: &str, expected_len: usize) -> bool {
+    text.len() == expected_len
+        && text
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedSiblingTag<'a> {
+    Legacy,
+    Destination(&'a str),
+}
+
+/// Parses a Noter retained-save sibling basename.
+///
+/// Returns `None` for non-matching names, `Some(RetainedSiblingTag::Legacy)`
+/// for the legacy untagged `.noter-save-<32 lowercase hex>.tmp` format, and
+/// `Some(RetainedSiblingTag::Destination(tag))` for the per-destination
+/// `.noter-save-<16 lowercase hex>-<32 lowercase hex>.tmp` format.
+fn parse_retained_save_sibling_tag(name: &std::ffi::OsStr) -> Option<RetainedSiblingTag<'_>> {
+    let text = name.to_str()?;
+    let inner = text
+        .strip_prefix(TEMPORARY_PREFIX)
+        .and_then(|rest| rest.strip_suffix(TEMPORARY_SUFFIX))?;
+    if is_lowercase_hex(inner, RANDOM_NAME_BYTES * 2) {
+        return Some(RetainedSiblingTag::Legacy);
+    }
+    let (tag, random) = inner.split_once('-')?;
+    if is_lowercase_hex(tag, DESTINATION_TAG_BYTES * 2)
+        && is_lowercase_hex(random, RANDOM_NAME_BYTES * 2)
+    {
+        Some(RetainedSiblingTag::Destination(tag))
+    } else {
+        None
+    }
+}
+
+fn is_retained_save_sibling_name(name: &std::ffi::OsStr) -> bool {
+    parse_retained_save_sibling_tag(name).is_some()
+}
+
+fn is_retained_save_sibling_for_destination(
+    name: &std::ffi::OsStr,
+    destination_tag: Option<&str>,
+) -> bool {
+    match parse_retained_save_sibling_tag(name) {
+        None => false,
+        Some(RetainedSiblingTag::Legacy) => true,
+        Some(RetainedSiblingTag::Destination(tag)) => {
+            destination_tag.is_none_or(|expected| tag == expected)
+        }
+    }
+}
+
 fn retained_sibling_limit_message(count: usize) -> String {
     format!(
-        "the destination directory already holds {count} retained .noter-save siblings. The limit is {MAX_RETAINED_SAVE_SIBLINGS}. Noter did not replace the document and did not delete any sibling by name. Save As to another directory remains available. Inspect the siblings beside the destination and remove only a file you have checked, then save again."
+        "the destination directory already holds {count} retained .noter-save siblings for this file. The limit is {MAX_RETAINED_SAVE_SIBLINGS}. Noter did not replace the document and did not delete any sibling by name. Save As to another directory remains available. Inspect the siblings beside the destination and remove only a file you have checked, then save again."
     )
 }
 
-fn count_retained_save_siblings(parent: &Path) -> io::Result<usize> {
+fn count_retained_save_siblings_for_destination(destination: &Path) -> io::Result<usize> {
+    let parent = normalized_parent(destination);
+    let tag = destination_tag_hex(destination);
     let mut count = 0usize;
     for entry in fs::read_dir(parent)? {
-        if is_retained_save_sibling_name(&entry?.file_name()) {
+        if is_retained_save_sibling_for_destination(&entry?.file_name(), tag.as_deref()) {
             count = count.saturating_add(1);
         }
     }
@@ -203,8 +268,33 @@ pub fn list_retained_save_siblings(parent: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(siblings)
 }
 
+/// Lists up to [`MAX_ENUMERATED_RETAINED_SIBLINGS`] `.noter-save-*.tmp` entries
+/// beside `destination` that count toward its retention bound.
+///
+/// Includes siblings tagged for `destination` as well as any legacy untagged
+/// `.noter-save-<32hex>.tmp` entries in the same directory.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if reading the parent directory fails.
+pub fn list_retained_save_siblings_for_destination(destination: &Path) -> io::Result<Vec<PathBuf>> {
+    let parent = normalized_parent(destination);
+    let tag = destination_tag_hex(destination);
+    let mut siblings = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_retained_save_sibling_for_destination(&name, tag.as_deref()) {
+            siblings.push(entry.path());
+        }
+    }
+    siblings.sort();
+    siblings.truncate(MAX_ENUMERATED_RETAINED_SIBLINGS);
+    Ok(siblings)
+}
+
 fn retained_sibling_bound(destination: &Path) -> Result<(), StorageError> {
-    let count = count_retained_save_siblings(normalized_parent(destination)).map_err(|error| {
+    let count = count_retained_save_siblings_for_destination(destination).map_err(|error| {
         redacted_io_error(
             SaveStage::CreateTemporary,
             "count retained save siblings",
@@ -578,7 +668,7 @@ fn create_unique_sibling_with_identity(
     for _ in 0..MAX_CREATE_ATTEMPTS {
         let mut random_bytes = [0_u8; RANDOM_NAME_BYTES];
         random.fill(&mut random_bytes)?;
-        let basename = candidate_name(&random_bytes);
+        let basename = candidate_name_for_destination(destination, &random_bytes);
         let path = parent.join(&basename);
 
         match open_exclusive(&path) {
@@ -658,21 +748,24 @@ fn open_exclusive(path: &Path) -> io::Result<File> {
     noter_platform::create_private_new_file(path)
 }
 
+fn candidate_name_for_destination(destination: &Path, random: &[u8; RANDOM_NAME_BYTES]) -> String {
+    destination_tag_hex(destination).map_or_else(
+        || candidate_name(random),
+        |tag| {
+            format!(
+                "{TEMPORARY_PREFIX}{tag}-{}{TEMPORARY_SUFFIX}",
+                encode_lowercase_hex(random)
+            )
+        },
+    )
+}
+
 fn candidate_name(random: &[u8; RANDOM_NAME_BYTES]) -> String {
     artifact_name(TEMPORARY_PREFIX, random, TEMPORARY_SUFFIX)
 }
 
 fn artifact_name(prefix: &str, random: &[u8; RANDOM_NAME_BYTES], suffix: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let mut name = String::with_capacity(prefix.len() + (RANDOM_NAME_BYTES * 2) + suffix.len());
-    name.push_str(prefix);
-    for byte in random {
-        name.push(char::from(HEX[usize::from(byte >> 4)]));
-        name.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    name.push_str(suffix);
-    name
+    format!("{prefix}{}{suffix}", encode_lowercase_hex(random))
 }
 
 trait RandomSource {
@@ -1868,9 +1961,10 @@ mod tests {
     fn exclusive_creation_retries_collision_without_reusing_file() -> io::Result<()> {
         let directory = tempdir()?;
         let destination = directory.path().join("note.txt");
-        let collision = directory
-            .path()
-            .join(candidate_name(&[0; RANDOM_NAME_BYTES]));
+        let collision = directory.path().join(candidate_name_for_destination(
+            &destination,
+            &[0; RANDOM_NAME_BYTES],
+        ));
         fs::write(&collision, b"belongs to someone else")?;
         let mut random = SequenceRandom::new([[0; RANDOM_NAME_BYTES], [1; RANDOM_NAME_BYTES]]);
 
@@ -1880,7 +1974,7 @@ mod tests {
         assert_eq!(fs::read(&collision)?, b"belongs to someone else");
         assert_eq!(
             temporary.path().file_name(),
-            Some(candidate_name(&[1; RANDOM_NAME_BYTES]).as_ref())
+            Some(candidate_name_for_destination(&destination, &[1; RANDOM_NAME_BYTES]).as_ref())
         );
         Ok(())
     }
@@ -1889,9 +1983,10 @@ mod tests {
     fn repeated_collisions_stop_at_the_bounded_limit() -> io::Result<()> {
         let directory = tempdir()?;
         let destination = directory.path().join("note.txt");
-        let collision = directory
-            .path()
-            .join(candidate_name(&[0; RANDOM_NAME_BYTES]));
+        let collision = directory.path().join(candidate_name_for_destination(
+            &destination,
+            &[0; RANDOM_NAME_BYTES],
+        ));
         fs::write(collision, b"untouched")?;
         let mut random = SequenceRandom::new([]);
 
@@ -1924,7 +2019,9 @@ mod tests {
         let directory = tempdir()?;
         let destination = directory.path().join("note.txt");
         let random_bytes = [8; RANDOM_NAME_BYTES];
-        let retained = directory.path().join(candidate_name(&random_bytes));
+        let retained = directory
+            .path()
+            .join(candidate_name_for_destination(&destination, &random_bytes));
         let mut random = SequenceRandom::new([random_bytes]);
 
         let error = create_unique_sibling_with_identity(&destination, &mut random, |_file| {
@@ -3717,6 +3814,141 @@ mod tests {
         let nonexistent = directory.path().join("missing_dir");
         assert!(list_retained_save_siblings(&nonexistent).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn retained_sibling_bound_is_scoped_per_destination_file() -> io::Result<()> {
+        let directory = tempdir()?;
+        let note_a = directory.path().join("a.md");
+        let note_b = directory.path().join("b.md");
+        fs::write(&note_a, b"note a")?;
+        fs::write(&note_b, b"note b")?;
+
+        let mut expected_b = Vec::new();
+        for index in 0..MAX_RETAINED_SAVE_SIBLINGS {
+            let mut random = [0_u8; RANDOM_NAME_BYTES];
+            random[0] = u8::try_from(index).expect("the bound fits in one byte");
+            let path = directory
+                .path()
+                .join(candidate_name_for_destination(&note_b, &random));
+            fs::write(&path, b"kept b")?;
+            expected_b.push(path);
+        }
+        expected_b.sort();
+
+        let mut storage = FilesystemStorage;
+        // b.md has reached its own per-file limit and refuses another save.
+        let failure = storage
+            .create_unique_sibling(&note_b)
+            .expect_err("b.md must refuse after reaching its per-file bound");
+        assert_eq!(failure.error().stage(), SaveStage::CreateTemporary);
+        assert!(
+            failure
+                .error()
+                .message()
+                .contains("retained .noter-save siblings for this file")
+        );
+
+        // a.md in the same folder has zero retained siblings and still saves.
+        let temporary_a = storage
+            .create_unique_sibling(&note_a)
+            .expect("retained copies for b.md must not block a.md in the same folder");
+        assert!(temporary_a.path().exists());
+        assert!(
+            temporary_a
+                .path()
+                .file_name()
+                .is_some_and(is_retained_save_sibling_name)
+        );
+        drop(temporary_a);
+
+        // Destination-scoped listing returns only b.md's siblings (plus any legacy untagged ones).
+        let legacy = directory
+            .path()
+            .join(candidate_name(&[0xfe; RANDOM_NAME_BYTES]));
+        fs::write(&legacy, b"legacy")?;
+        let listed_a = list_retained_save_siblings_for_destination(&note_a)?;
+        assert_eq!(listed_a, vec![legacy.clone()]);
+
+        expected_b.push(legacy);
+        expected_b.sort();
+        let listed_b = list_retained_save_siblings_for_destination(&note_b)?;
+        assert_eq!(listed_b, expected_b);
+
+        // Verified removal recognizes tagged sibling names as well as legacy names.
+        let verified = verified_single_link_sibling(&expected_b[0])
+            .expect("tagged sibling must be recognized as a single-link Noter artifact");
+        assert_eq!(verified.path(), expected_b[0].as_path());
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_retained_save_sibling_names_enforce_exact_lowercase_hex_segments() {
+        let note_a = Path::new("folder/a.md");
+        let note_b = Path::new("folder/b.md");
+        let tag_a = destination_tag_hex(note_a).expect("a.md has a filename");
+        let tag_b = destination_tag_hex(note_b).expect("b.md has a filename");
+        assert_eq!(tag_a.len(), DESTINATION_TAG_BYTES * 2);
+        assert_ne!(tag_a, tag_b);
+        assert_eq!(
+            destination_tag_hex(Path::new("a.md")),
+            Some(tag_a.clone()),
+            "tag depends only on destination filename"
+        );
+        assert_eq!(destination_tag_hex(Path::new("")), None);
+
+        let tagged = candidate_name_for_destination(note_a, &[0xcd; RANDOM_NAME_BYTES]);
+        assert!(is_retained_save_sibling_name(std::ffi::OsStr::new(&tagged)));
+        assert!(is_retained_save_sibling_for_destination(
+            std::ffi::OsStr::new(&tagged),
+            Some(&tag_a)
+        ));
+        assert!(!is_retained_save_sibling_for_destination(
+            std::ffi::OsStr::new(&tagged),
+            Some(&tag_b)
+        ));
+        assert!(is_retained_save_sibling_for_destination(
+            std::ffi::OsStr::new(&tagged),
+            None
+        ));
+
+        // Uppercase in tag or random segment is rejected.
+        let mut upper_tag = tagged.clone();
+        upper_tag.replace_range(TEMPORARY_PREFIX.len()..=TEMPORARY_PREFIX.len(), "A");
+        assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
+            &upper_tag
+        )));
+
+        let random_start = TEMPORARY_PREFIX.len() + DESTINATION_TAG_BYTES * 2 + 1;
+        let mut upper_random = tagged;
+        upper_random.replace_range(random_start..=random_start, "C");
+        assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
+            &upper_random
+        )));
+
+        // Wrong tag length, wrong random length, and extra hyphens are rejected.
+        let short_tag = format!(
+            "{TEMPORARY_PREFIX}{}-{}{TEMPORARY_SUFFIX}",
+            &tag_a[..tag_a.len() - 1],
+            encode_lowercase_hex(&[0xcd; RANDOM_NAME_BYTES])
+        );
+        assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
+            &short_tag
+        )));
+        let short_random = format!(
+            "{TEMPORARY_PREFIX}{tag_a}-{}{TEMPORARY_SUFFIX}",
+            &encode_lowercase_hex(&[0xcd; RANDOM_NAME_BYTES])[..RANDOM_NAME_BYTES * 2 - 1]
+        );
+        assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
+            &short_random
+        )));
+        let extra_dash = format!(
+            "{TEMPORARY_PREFIX}{tag_a}--{}{TEMPORARY_SUFFIX}",
+            encode_lowercase_hex(&[0xcd; RANDOM_NAME_BYTES])
+        );
+        assert!(!is_retained_save_sibling_name(std::ffi::OsStr::new(
+            &extra_dash
+        )));
     }
 
     #[test]

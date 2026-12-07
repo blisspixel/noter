@@ -4,63 +4,71 @@
 [![Release](https://img.shields.io/github/v/release/blisspixel/noter?include_prereleases)](https://github.com/blisspixel/noter/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**A clean, private, buttery-smooth text and Markdown editor. Nothing else.**
+**Noter: a private, native Notepad replacement for plain text and Markdown.**
 
-Privacy first. Zero spyware. Zero telemetry. Zero activity logging. No analytics
-panel, no usage funnel, no silent crash phone-home, no background history of
-what you wrote or which files you opened. Noter is only the tool you asked for:
-open a file, write, save. The rest is deliberately not there.
+Open any `.txt` or `.md` file and write. Text and Markdown are both
+first-class: in the window, Markdown files open with formatting while plain text
+stays exact to the byte; the terminal edits both as exact text. Saves are
+verified and crash recovery is private. Native Rust in a desktop window or your
+terminal, one document per window with no tabs by design. No built-in AI
+features, no account, no telemetry, no analytics, and no WebView.
 
-Noter is a local, cross-platform editor for plain text and Markdown. Use it for
-notes, drafts, journals, fiction, arguments, code comments, anything you need
-to put into words. Write freely. No account, no feed, no product that studies
-you while you work. Freedom of creativity and freedom of speech both need
-software that does not second-guess, score, or siphon the work.
-
-Your files stay ordinary portable `.txt` and `.md` on disk. Noter does not lock
-them into a proprietary cloud format, a subscription vault, or a bundled AI
-pipeline. You choose how to store, sync, back up, or publish. Local preferences
-such as theme, wrap, and zoom are ordinary settings on your machine, not a
-dossier.
+Privacy comes first. Zero spyware, zero telemetry, zero activity logging, no
+silent crash phone-home, and no background history of what you wrote or which
+files you opened. Your files remain ordinary `.txt` and `.md` on disk, with no
+proprietary cloud format or subscription vault. Local preferences such as theme,
+wrap, and zoom stay ordinary settings on your machine.
 
 ## Highlights
 
-- **Private by Design:** A compiled native desktop and terminal application. No
-  WebView, no browser engine, no background network access, and zero telemetry.
-  An idle window sleeps instead of draining battery on continuous repaints.
+- **Private and Local:** Compiled native Rust with no browser engine, no
+  background network access, and no bundled AI. An idle window sleeps instead of
+  draining battery on continuous repaints.
 - **One File, Three Exact Views:**
   - **Text Mode:** UTF-8 byte fidelity, explicit line endings, and exact source
     inspection.
   - **Markdown Mode:** Editable source-backed blocks, formatting commands, and
-    document-wide selection. Continuous editing, sticky formatting, and
-    caret-aware delimiter reveal remain roadmap work.
-  - **Terminal TUI Mode:** A fast, lightweight terminal interface ("Like Nano...
-    but better") with dual modern and Nano shortcuts, mouse support, and CRT
-    themes (`noter --tui`).
-- **Defensive Durability:** Atomic file replacement, BLAKE3 content hashing,
-  sibling staging, verified permissions, and owner-restricted crash recovery.
-  On Linux and macOS each in-place save keeps the displaced previous version
-  beside the destination, and pauses after eight until removed.
-- **Quiet and Responsive:** Native rendering, an idle window that sleeps
-  instead of repainting, and a rope-backed document core. The measured
-  latency budgets and the virtualized large-file editor (target: 50 MiB) are
-  roadmap work; today the window edits files up to 8 MiB.
-- **Any Language:** Text in every script is kept byte for byte. The window
+    document-wide selection while leaving `.md` source untouched unless you edit
+    it. Continuous editing, sticky formatting, and caret-aware delimiter reveal
+    remain roadmap work.
+  - **Terminal TUI Mode (`noter --tui`):** Lightweight terminal editing with
+    modern and Nano shortcuts, mouse support, host terminal colors, and
+    `NO_COLOR` support.
+- **Verified Saves and Private Recovery:** Atomic file replacement, BLAKE3
+  content hashing, sibling staging, verified permissions, and owner-restricted
+  crash recovery. On Linux and macOS, each in-place save keeps the displaced
+  previous version beside the destination and pauses after eight retained copies
+  for that file until you inspect and remove unneeded ones.
+- **Native and Responsive:** Native rendering, an idle window that sleeps
+  instead of repainting, and a rope-backed document core. Today the window edits
+  files up to 8 MiB; the measured latency budgets and virtualized 50 MiB editor
+  remain roadmap work ([#51](https://github.com/blisspixel/noter/issues/51)).
+- **Any Language:** Text in every script is preserved byte for byte. The window
   draws scripts beyond Latin, Greek, and Cyrillic with fonts already on your
-  computer, loaded only when text needs them. Reordering lines that mix
-  left-to-right and right-to-left text is roadmap work. The terminal
-  interface measures wide and combining characters and relies on the
-  terminal's own layout. Current source has a known
-  [RTL accessible-text duplication defect](https://github.com/blisspixel/noter/issues/60)
-  under some fallback fonts, and a
-  [visible RTL caret and hit-testing defect](https://github.com/blisspixel/noter/issues/69).
-  Window edits can change a different letter from the one beside the drawn
-  caret, including within a single-script line. Use care when editing RTL text;
-  Undo restores an unintended edit.
-- **One Document, Full Focus:** Single-document ergonomics instead of a
-  workspace that wants to become a platform.
+  computer, loaded only when text needs them. The terminal interface measures
+  wide and combining characters and relies on the terminal's own layout.
+- **One Document, Full Focus:** Single-document ergonomics with no tabs, no
+  sidebar workspace, and no platform creep. Word counts update live in both the
+  window and terminal status bars.
 
 The full privacy contract is in [docs/PRIVACY.md](docs/PRIVACY.md).
+
+## Known issues
+
+- **Right-to-left editing in the window
+  ([#60](https://github.com/blisspixel/noter/issues/60),
+  [#69](https://github.com/blisspixel/noter/issues/69)):** Under some fallback
+  fonts, accessible text runs duplicate characters, and visible RTL caret
+  placement and hit testing can diverge from the edited character even on a
+  single-script line. Mixed left-to-right and right-to-left line reordering is
+  also roadmap work. Use care when editing RTL text in the window; Undo restores
+  an unintended edit.
+- **Manual cleanup of retained save copies on Unix
+  ([#59](https://github.com/blisspixel/noter/issues/59)):** Portable Unix APIs
+  cannot bind deletion atomically to a verified open handle, so Linux and macOS
+  keep displaced `.noter-save-*.tmp` copies for you to inspect and delete by
+  hand rather than unlinking by name. Windows removes verified single-link
+  siblings by handle.
 
 ## Interface
 
@@ -73,7 +81,7 @@ The source bytes do not change when the view changes.
 | --- | --- |
 | ![Noter showing the exact Markdown source in Text Mode](docs/assets/noter-light-text.png) | ![Noter showing the same file as editable structure in Markdown Mode](docs/assets/noter-light.png) |
 
-### Light, dark, and terminal themes
+### Light, dark, and CRT window themes
 
 Each theme uses the same native text shaping, source-backed Markdown editor, and
 deterministic demo file. Green Screen and Amber Screen are complete CRT phosphor

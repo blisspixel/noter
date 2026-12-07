@@ -6,6 +6,25 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Scope the eight-copy retained `.noter-save-*.tmp` limit per destination file
+  by tagging each sibling with a short BLAKE3 hash of the destination filename
+  while still counting legacy untagged siblings conservatively, so one note's
+  retained copies no longer block saving other notes in the same folder (#107).
+- Add an actionable next step to the missing-file CLI error in both window and
+  terminal launches while preserving Noter's strict no-auto-create contract and
+  one-line file-error format (#108).
+- Implement timed console input waiting on Windows (`WaitForSingleObject` plus
+  `PeekConsoleInputW` / `ReadConsoleInputW` draining non-VT records) so split
+  terminal Escape sequences wait up to 100 ms on Windows just as on Unix (#104).
+- Show shared Unicode word counts (`N words`, and `N of M words` with a
+  selection) in both the window and terminal status bars, counting alphanumeric
+  runs and individual CJK ideographs on the source text, deferring scans above
+  64 KiB until typing pauses for 200 ms, and dropping word count first in
+  narrow terminal layouts (#111).
+- Refresh `README.md` with clear Notepad-replacement positioning for plain text
+  and Markdown, replace the stale terminal CRT-theme claim with host terminal
+  colors and `NO_COLOR`, remove unmeasured speed claims, and move open
+  data-affecting defects into a dedicated Known issues section (#110).
 - Upgrade `eframe` to 0.38.0, `skrifa` to 0.50.0, and `rfd` to 0.18.0; adapt
   screenshot capture, theme code-block visuals, Markdown focus preservation,
   headless test frame cleanup, and font-fallback expectations for egui 0.38

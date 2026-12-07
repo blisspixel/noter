@@ -217,8 +217,17 @@ struct Selection {
 }
 ```
 
-The status bar reports one-based logical line and Unicode-scalar column in v0.1.
-Pure caret policy for character, classic word token, logical line step, line
+The status bar reports one-based logical line, Unicode-scalar column, and word
+count (`N words`, or `N of M words` with a selection) in v0.1. Both the window
+and the terminal share `core::word_count`: contiguous runs of alphanumeric
+characters (`char::is_alphanumeric`) separated by non-alphanumeric characters
+each count as one word, and each Unicode CJK ideograph counts as one word on
+its own. Markdown Mode counts the exact source text. Documents and selections
+up to 64 KiB update synchronously; larger inputs defer recounting until typing
+pauses for 200 ms so keystrokes stay off the scan path. When terminal width is
+tight, the word count drops first so the 80-column status bar keeps position,
+size, encoding, and line endings visible. Pure caret policy for character,
+classic word token, logical line step, line
 home/end, and document endpoints lives in `core::navigation::move_caret` and
 returns validated UTF-8 byte offsets. Text Mode and the Markdown active-block
 editor apply word, Home/End, and document gestures through `keyboard_nav`
@@ -488,11 +497,15 @@ latest warning view; it is not a persistent artifact inventory. Closing the
 view removes no files. A second `x` asks to remove the latest verified
 single-link sibling. Removal opens that path again, requires the same identity
 and a link count of one, and deletes only through the open handle. Unix returns
-unsupported and leaves the file. A replaced name is not deleted. The destination
-directory may hold at most eight exact `.noter-save-<hex>.tmp` names. The next
-save refuses before creating another sibling, leaves the in-memory document
-unreplaced, and does not delete any existing sibling by name. Save As to
-another directory remains available. [#59](https://github.com/blisspixel/noter/issues/59) stays open
+unsupported and leaves the file. A replaced name is not deleted. Each
+destination file may accumulate at most eight retained
+`.noter-save-<tag>-<hex>.tmp` siblings tagged for its filename (plus any legacy
+untagged `.noter-save-<hex>.tmp` siblings in that folder), so one note's
+retained copies do not block saving other notes in the same folder. The next
+save for that file refuses before creating another sibling, leaves the
+in-memory document unreplaced, and does not delete any existing sibling by
+name. Save As to another directory remains available.
+[#59](https://github.com/blisspixel/noter/issues/59) stays open
 because portable Unix still cannot bind deletion to the verified object.
 Absent-file installation uses `RENAME_NOREPLACE` where
 available. Its no-overwrite hard-link fallback also retains the temporary name

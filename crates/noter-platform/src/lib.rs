@@ -765,17 +765,15 @@ pub fn enable_raw_terminal() -> io::Result<TerminalRawGuard> {
 /// Waits up to `timeout` for terminal input and reports whether any arrived.
 ///
 /// A hung-up terminal also reports ready, so the next read returns end of
-/// input. On Windows this returns `true` at once and the next read blocks:
-/// console input handles also signal for focus and buffer events that a read
-/// never returns, so waiting on them could report input that is not there.
+/// input. On Windows console handles, non-readable input records such as focus
+/// notifications and key-up events are drained so a `true` result guarantees a
+/// readable input event without blocking on stale records, and resize records
+/// wake the loop promptly.
 ///
 /// # Errors
 ///
 /// Returns an [`io::Error`] when the operating system rejects the wait. An
 /// interrupted wait reports no input instead of an error.
-// Only the Windows and unsupported implementations are constant. Unix must
-// call `poll`, so this stays one ordinary signature.
-#[allow(clippy::missing_const_for_fn)]
 pub fn wait_for_terminal_input(timeout: std::time::Duration) -> io::Result<bool> {
     platform_wait_for_terminal_input(timeout)
 }
@@ -3351,7 +3349,7 @@ mod imp {
         ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
         ERROR_NOT_SUPPORTED, ERROR_SUCCESS, GENERIC_EXECUTE, GENERIC_READ, GENERIC_WRITE, HANDLE,
         INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
-        UNICODE_STRING,
+        UNICODE_STRING, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -3384,11 +3382,14 @@ mod imp {
         ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT, ENABLE_PROCESSED_INPUT,
         ENABLE_PROCESSED_OUTPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         ENABLE_WINDOW_INPUT, GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle,
-        STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode,
-        SetStdHandle,
+        INPUT_RECORD, KEY_EVENT, MOUSE_EVENT, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED,
+        PeekConsoleInputW, ReadConsoleInputW, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetConsoleMode, SetStdHandle, WINDOW_BUFFER_SIZE_EVENT,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, WaitForSingleObject,
+    };
 
     use super::{
         CommitReceipt, FileChangeToken, FileFacts, FileIdentity, IdentityQuality,
@@ -3573,13 +3574,185 @@ mod imp {
         }
     }
 
-    /// Reports input as ready so the next console read blocks for it.
-    // The shared signature returns a result because the Unix wait can fail.
-    #[allow(clippy::unnecessary_wraps)]
-    pub const fn windows_wait_for_terminal_input(
-        _timeout: std::time::Duration,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WindowsConsoleRecord {
+        Readable,
+        Resize,
+        Ignore,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WindowsWaitStatus {
+        Signaled,
+        TimedOut,
+    }
+
+    const MAX_WINDOWS_WAIT_MS: u32 = u32::MAX - 1;
+
+    /// Converts a wait duration to a bounded Windows millisecond timeout that
+    /// never becomes `INFINITE` (`u32::MAX`).
+    fn windows_timeout_ms(timeout: std::time::Duration) -> u32 {
+        u32::try_from(timeout.as_millis())
+            .map_or(MAX_WINDOWS_WAIT_MS, |ms| ms.min(MAX_WINDOWS_WAIT_MS))
+    }
+
+    /// Classifies a `WaitForSingleObject` return value.
+    fn classify_windows_wait_result(
+        result: u32,
+        last_error: impl FnOnce() -> io::Error,
+    ) -> io::Result<WindowsWaitStatus> {
+        if result == WAIT_OBJECT_0 {
+            Ok(WindowsWaitStatus::Signaled)
+        } else if result == WAIT_TIMEOUT {
+            Ok(WindowsWaitStatus::TimedOut)
+        } else if result == WAIT_FAILED {
+            Err(last_error())
+        } else {
+            Err(io::Error::other(format!(
+                "unexpected console wait status: {result}"
+            )))
+        }
+    }
+
+    /// Reports whether a Windows virtual-key code with a zero `UnicodeChar`
+    /// still translates into a VT byte sequence under `ENABLE_VIRTUAL_TERMINAL_INPUT`.
+    const fn is_vt_translated_virtual_key(virtual_key: u16) -> bool {
+        matches!(
+            virtual_key,
+            0x08 // VK_BACK
+                | 0x09 // VK_TAB
+                | 0x0D // VK_RETURN
+                | 0x1B // VK_ESCAPE
+                | 0x21..=0x28 // VK_PRIOR..=VK_DOWN (PageUp, PageDown, End, Home, Arrows)
+                | 0x2D // VK_INSERT
+                | 0x2E // VK_DELETE
+                | 0x70..=0x87 // VK_F1..=VK_F24
+        )
+    }
+
+    /// Classifies one Windows console input record for VT-mode reading.
+    ///
+    /// Returns [`WindowsConsoleRecord::Readable`] only when `ReadFile` on a
+    /// VT-input console handle will return bytes instead of discarding the
+    /// record and blocking.
+    fn classify_windows_console_record(record: &INPUT_RECORD) -> WindowsConsoleRecord {
+        match u32::from(record.EventType) {
+            KEY_EVENT => {
+                // SAFETY: `EventType == KEY_EVENT` selects the `KeyEvent` union member.
+                #[allow(unsafe_code)]
+                let key = unsafe { record.Event.KeyEvent };
+                // SAFETY: `PeekConsoleInputW` / `ReadConsoleInputW` populates `UnicodeChar`.
+                #[allow(unsafe_code)]
+                let unicode_char = unsafe { key.uChar.UnicodeChar };
+                if key.bKeyDown != 0
+                    && (unicode_char != 0 || is_vt_translated_virtual_key(key.wVirtualKeyCode))
+                {
+                    WindowsConsoleRecord::Readable
+                } else {
+                    WindowsConsoleRecord::Ignore
+                }
+            }
+            MOUSE_EVENT => {
+                // SAFETY: `EventType == MOUSE_EVENT` selects the `MouseEvent` union member.
+                #[allow(unsafe_code)]
+                let mouse = unsafe { record.Event.MouseEvent };
+                if mouse.dwEventFlags == 0
+                    || (mouse.dwEventFlags & MOUSE_WHEELED) != 0
+                    || (mouse.dwEventFlags & MOUSE_HWHEELED) != 0
+                    || (mouse.dwEventFlags == MOUSE_MOVED && mouse.dwButtonState != 0)
+                {
+                    WindowsConsoleRecord::Readable
+                } else {
+                    WindowsConsoleRecord::Ignore
+                }
+            }
+            WINDOW_BUFFER_SIZE_EVENT => WindowsConsoleRecord::Resize,
+            _ => WindowsConsoleRecord::Ignore,
+        }
+    }
+
+    /// Drives the timed Windows console wait loop over injectable wait, peek,
+    /// and discard primitives so every branch is proved by unit tests.
+    fn windows_wait_for_vt_input(
+        timeout: std::time::Duration,
+        mut now: impl FnMut() -> std::time::Instant,
+        mut wait: impl FnMut(u32) -> io::Result<WindowsWaitStatus>,
+        mut peek: impl FnMut() -> io::Result<Option<WindowsConsoleRecord>>,
+        mut discard_one: impl FnMut() -> io::Result<()>,
     ) -> io::Result<bool> {
-        Ok(true)
+        let deadline = now().checked_add(timeout);
+        loop {
+            let remaining = deadline.map_or(timeout, |end| end.saturating_duration_since(now()));
+            match wait(windows_timeout_ms(remaining))? {
+                WindowsWaitStatus::TimedOut => return Ok(false),
+                WindowsWaitStatus::Signaled => match peek()? {
+                    Some(WindowsConsoleRecord::Readable) => return Ok(true),
+                    Some(WindowsConsoleRecord::Resize) => {
+                        discard_one()?;
+                        return Ok(false);
+                    }
+                    Some(WindowsConsoleRecord::Ignore) => {
+                        discard_one()?;
+                    }
+                    None => {}
+                },
+            }
+            if deadline.is_some_and(|end| now() >= end) {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Waits up to `timeout` for readable virtual-terminal input on Windows.
+    ///
+    /// Redirected non-console handles report ready immediately so the caller's
+    /// read observes buffered bytes or end of input. Console handles wait with
+    /// `WaitForSingleObject` and inspect queued records via `PeekConsoleInputW`,
+    /// discarding non-readable events so `stdin.read` does not block when a
+    /// bare Escape timeout is pending.
+    pub fn windows_wait_for_terminal_input(timeout: std::time::Duration) -> io::Result<bool> {
+        // SAFETY: Queries standard input handle and waits/peeks console input records.
+        #[allow(unsafe_code)]
+        unsafe {
+            let stdin = GetStdHandle(STD_INPUT_HANDLE);
+            if !windows_raw_handle_is_bound(stdin) {
+                return Ok(true);
+            }
+            let mut mode = 0u32;
+            if GetConsoleMode(stdin, &raw mut mode) == 0 {
+                // Redirected pipe or file handle: let the caller read/EOF directly.
+                return Ok(true);
+            }
+            windows_wait_for_vt_input(
+                timeout,
+                std::time::Instant::now,
+                |ms| {
+                    classify_windows_wait_result(
+                        WaitForSingleObject(stdin, ms),
+                        io::Error::last_os_error,
+                    )
+                },
+                || {
+                    let mut record: INPUT_RECORD = std::mem::zeroed();
+                    let mut count = 0u32;
+                    if PeekConsoleInputW(stdin, &raw mut record, 1, &raw mut count) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if count == 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some(classify_windows_console_record(&record)))
+                },
+                || {
+                    let mut record: INPUT_RECORD = std::mem::zeroed();
+                    let mut count = 0u32;
+                    if ReadConsoleInputW(stdin, &raw mut record, 1, &raw mut count) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                },
+            )
+        }
     }
 
     /// Enables raw terminal input and virtual terminal processing on Windows console handles.
@@ -5141,7 +5314,9 @@ mod imp {
         use std::path::Path;
 
         use tempfile::tempdir;
-        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::Foundation::{
+            ERROR_SUCCESS, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
         use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
         use windows_sys::Win32::Security::{
             DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
@@ -5151,33 +5326,41 @@ mod imp {
             BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_ID_128, FILE_ID_INFO, READ_CONTROL, WRITE_DAC,
         };
+        use windows_sys::Win32::System::Console::{
+            INPUT_RECORD, KEY_EVENT, MOUSE_EVENT, MOUSE_HWHEELED, MOUSE_MOVED, MOUSE_WHEELED,
+            WINDOW_BUFFER_SIZE_EVENT,
+        };
 
         use super::{
             ACCESS_ALLOWED_ACE_KIND, ACCESS_ALLOWED_SID_OFFSET, ACCESS_DENIED_ACE_KIND, DELETE,
             FILE_SHARE_DELETE, FILE_SHARE_READ, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
-            IdentityQuality, LocalFree, MAX_STATE_DIRECTORY_ACES, STD_ERROR_HANDLE, STD_HANDLE,
-            STD_OUTPUT_HANDLE, SYSTEM_SID, WINDOWS_MAX_SID_SUBAUTHORITIES,
-            WINDOWS_PRIVATE_FILE_ACCESS, WINDOWS_PRIVATE_FILE_SHARE,
-            WINDOWS_PRIVATE_SECURITY_INFORMATION, WINDOWS_SID_HEADER_SIZE,
-            WINDOWS_SID_SUBAUTHORITY_SIZE, WindowsConsoleStream, WindowsLocalWideString,
-            WindowsSecurityDescriptor, WindowsStateAceKind, windows_apply_directory_dacl_for_test,
-            windows_classify_state_ace, windows_combine_disjoint_flags,
-            windows_console_streams_ready, windows_create_new_file_with_security,
-            windows_create_private_directory, windows_create_private_new_file,
-            windows_delete_open_file, windows_descriptor_dacl_sddl,
-            windows_directory_security_components_are_valid, windows_extended_information,
-            windows_finalize_private_creation, windows_identity_from_information,
-            windows_open_existing_no_follow, windows_open_for_cleanup,
-            windows_open_for_reconciliation, windows_private_directory_security_matches,
-            windows_private_security_policy, windows_private_security_policy_for_sid,
-            windows_raw_handle_is_bound, windows_security_descriptor_from_sddl, windows_sid_string,
+            IdentityQuality, LocalFree, MAX_STATE_DIRECTORY_ACES, MAX_WINDOWS_WAIT_MS,
+            STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SYSTEM_SID,
+            WINDOWS_MAX_SID_SUBAUTHORITIES, WINDOWS_PRIVATE_FILE_ACCESS,
+            WINDOWS_PRIVATE_FILE_SHARE, WINDOWS_PRIVATE_SECURITY_INFORMATION,
+            WINDOWS_SID_HEADER_SIZE, WINDOWS_SID_SUBAUTHORITY_SIZE, WindowsConsoleRecord,
+            WindowsConsoleStream, WindowsLocalWideString, WindowsSecurityDescriptor,
+            WindowsStateAceKind, WindowsWaitStatus, classify_windows_console_record,
+            classify_windows_wait_result, is_vt_translated_virtual_key,
+            windows_apply_directory_dacl_for_test, windows_classify_state_ace,
+            windows_combine_disjoint_flags, windows_console_streams_ready,
+            windows_create_new_file_with_security, windows_create_private_directory,
+            windows_create_private_new_file, windows_delete_open_file,
+            windows_descriptor_dacl_sddl, windows_directory_security_components_are_valid,
+            windows_extended_information, windows_finalize_private_creation,
+            windows_identity_from_information, windows_open_existing_no_follow,
+            windows_open_for_cleanup, windows_open_for_reconciliation,
+            windows_private_directory_security_matches, windows_private_security_policy,
+            windows_private_security_policy_for_sid, windows_raw_handle_is_bound,
+            windows_security_descriptor_from_sddl, windows_sid_string,
             windows_state_access_is_read_only, windows_state_sid_length_within_ace,
             windows_std_handle_is_bound, windows_tighten_private_directory_security,
-            windows_token_user_buffer_length, windows_validate_state_acl_bounds,
-            windows_validate_token_user_returned_length,
+            windows_timeout_ms, windows_token_user_buffer_length,
+            windows_validate_state_acl_bounds, windows_validate_token_user_returned_length,
             windows_verify_non_owner_aces_are_read_only,
             windows_verify_owner_controlled_state_directory,
             windows_verify_private_directory_security, windows_verify_private_file_security,
+            windows_wait_for_vt_input,
         };
 
         /// `GetStdHandle` rejects any identifier outside the three documented
@@ -5904,6 +6087,280 @@ mod imp {
                 IdentityQuality::Preferred
             );
             Ok(())
+        }
+
+        #[test]
+        fn windows_timeout_ms_clamps_below_infinite() {
+            use std::time::Duration;
+
+            assert_eq!(windows_timeout_ms(Duration::ZERO), 0);
+            assert_eq!(windows_timeout_ms(Duration::from_millis(100)), 100);
+            assert_eq!(
+                windows_timeout_ms(Duration::from_millis(u64::from(MAX_WINDOWS_WAIT_MS))),
+                MAX_WINDOWS_WAIT_MS
+            );
+            assert_eq!(
+                windows_timeout_ms(Duration::from_millis(u64::from(u32::MAX))),
+                MAX_WINDOWS_WAIT_MS
+            );
+            assert_eq!(windows_timeout_ms(Duration::MAX), MAX_WINDOWS_WAIT_MS);
+        }
+
+        #[test]
+        fn classify_windows_wait_result_distinguishes_every_status() {
+            assert_eq!(
+                classify_windows_wait_result(WAIT_OBJECT_0, || unreachable!("not failed"))
+                    .expect("WAIT_OBJECT_0 succeeds"),
+                WindowsWaitStatus::Signaled
+            );
+            assert_eq!(
+                classify_windows_wait_result(WAIT_TIMEOUT, || unreachable!("not failed"))
+                    .expect("WAIT_TIMEOUT succeeds"),
+                WindowsWaitStatus::TimedOut
+            );
+            let failed = classify_windows_wait_result(WAIT_FAILED, || {
+                io::Error::new(io::ErrorKind::InvalidInput, "bad handle")
+            })
+            .expect_err("WAIT_FAILED returns last_error");
+            assert_eq!(failed.kind(), io::ErrorKind::InvalidInput);
+            let unexpected = classify_windows_wait_result(0x80, || unreachable!("not WAIT_FAILED"))
+                .expect_err("unexpected status is an error");
+            assert_eq!(unexpected.kind(), io::ErrorKind::Other);
+            assert!(unexpected.to_string().contains("128"));
+        }
+
+        #[test]
+        fn windows_console_record_classification_matches_vt_read_behavior() {
+            use windows_sys::Win32::System::Console::{FOCUS_EVENT, MENU_EVENT};
+
+            fn key_record(key_down: i32, virtual_key: u16, unicode_char: u16) -> INPUT_RECORD {
+                // SAFETY: Zero-initialized `INPUT_RECORD` is valid before setting fields.
+                #[allow(unsafe_code)]
+                let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+                record.EventType = u16::try_from(KEY_EVENT).expect("KEY_EVENT fits in u16");
+                record.Event.KeyEvent.bKeyDown = key_down;
+                record.Event.KeyEvent.wVirtualKeyCode = virtual_key;
+                record.Event.KeyEvent.uChar.UnicodeChar = unicode_char;
+                record
+            }
+
+            fn mouse_record(event_flags: u32, button_state: u32) -> INPUT_RECORD {
+                // SAFETY: Zero-initialized `INPUT_RECORD` is valid before setting fields.
+                #[allow(unsafe_code)]
+                let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+                record.EventType = u16::try_from(MOUSE_EVENT).expect("MOUSE_EVENT fits in u16");
+                record.Event.MouseEvent.dwEventFlags = event_flags;
+                record.Event.MouseEvent.dwButtonState = button_state;
+                record
+            }
+
+            // Key-down with a character is always readable; key-up is ignored.
+            assert_eq!(
+                classify_windows_console_record(&key_record(1, 0x41, u16::from(b'a'))),
+                WindowsConsoleRecord::Readable
+            );
+            assert_eq!(
+                classify_windows_console_record(&key_record(0, 0x41, u16::from(b'a'))),
+                WindowsConsoleRecord::Ignore
+            );
+            // Bare modifiers without UnicodeChar are ignored; VT special keys are readable.
+            for modifier_vk in [
+                0x07, 0x0A, 0x0C, 0x0E, 0x10, 0x11, 0x12, 0x1A, 0x1C, 0x20, 0x29, 0x2C, 0x2F, 0x6F,
+                0x88,
+            ] {
+                assert!(
+                    !is_vt_translated_virtual_key(modifier_vk),
+                    "vk {modifier_vk:#x} must not be treated as VT-translated"
+                );
+                assert_eq!(
+                    classify_windows_console_record(&key_record(1, modifier_vk, 0)),
+                    WindowsConsoleRecord::Ignore
+                );
+            }
+            for vt_vk in [
+                0x08, 0x09, 0x0D, 0x1B, 0x21, 0x26, 0x28, 0x2D, 0x2E, 0x70, 0x87,
+            ] {
+                assert!(is_vt_translated_virtual_key(vt_vk));
+                assert_eq!(
+                    classify_windows_console_record(&key_record(1, vt_vk, 0)),
+                    WindowsConsoleRecord::Readable
+                );
+                assert_eq!(
+                    classify_windows_console_record(&key_record(0, vt_vk, 0)),
+                    WindowsConsoleRecord::Ignore
+                );
+            }
+
+            // Mouse press/release, wheel, horizontal wheel, and drag are readable; hover is ignored.
+            assert_eq!(
+                classify_windows_console_record(&mouse_record(0, 1)),
+                WindowsConsoleRecord::Readable
+            );
+            assert_eq!(
+                classify_windows_console_record(&mouse_record(MOUSE_WHEELED, 0)),
+                WindowsConsoleRecord::Readable
+            );
+            assert_eq!(
+                classify_windows_console_record(&mouse_record(MOUSE_HWHEELED, 0)),
+                WindowsConsoleRecord::Readable
+            );
+            assert_eq!(
+                classify_windows_console_record(&mouse_record(MOUSE_MOVED, 1)),
+                WindowsConsoleRecord::Readable
+            );
+            assert_eq!(
+                classify_windows_console_record(&mouse_record(MOUSE_MOVED, 0)),
+                WindowsConsoleRecord::Ignore
+            );
+
+            // Resize wakes as Resize; focus and menu events are ignored.
+            // SAFETY: Zero-initialized `INPUT_RECORD` is valid before setting EventType.
+            #[allow(unsafe_code)]
+            let mut resize: INPUT_RECORD = unsafe { std::mem::zeroed() };
+            resize.EventType = u16::try_from(WINDOW_BUFFER_SIZE_EVENT).expect("fits in u16");
+            assert_eq!(
+                classify_windows_console_record(&resize),
+                WindowsConsoleRecord::Resize
+            );
+            for other in [FOCUS_EVENT, MENU_EVENT] {
+                // SAFETY: Zero-initialized `INPUT_RECORD` is valid before setting EventType.
+                #[allow(unsafe_code)]
+                let mut record: INPUT_RECORD = unsafe { std::mem::zeroed() };
+                record.EventType = u16::try_from(other).expect("fits in u16");
+                assert_eq!(
+                    classify_windows_console_record(&record),
+                    WindowsConsoleRecord::Ignore
+                );
+            }
+        }
+
+        #[test]
+        fn windows_wait_for_vt_input_drains_ignored_records_and_honors_deadline() {
+            use std::cell::Cell;
+            use std::collections::VecDeque;
+            use std::time::{Duration, Instant};
+
+            let start = Instant::now();
+            let clock = Cell::new(start);
+            let mut waited_ms = Vec::new();
+            let mut records = VecDeque::from([
+                Some(WindowsConsoleRecord::Ignore),
+                None,
+                Some(WindowsConsoleRecord::Readable),
+            ]);
+            let mut discards = 0usize;
+
+            let ready = windows_wait_for_vt_input(
+                Duration::from_millis(100),
+                || clock.get(),
+                |ms| {
+                    waited_ms.push(ms);
+                    clock.set(clock.get() + Duration::from_millis(20));
+                    Ok(WindowsWaitStatus::Signaled)
+                },
+                || Ok(records.pop_front().unwrap_or(None)),
+                || {
+                    discards += 1;
+                    Ok(())
+                },
+            )
+            .expect("readable record should arrive before deadline");
+            assert!(ready);
+            assert_eq!(discards, 1);
+            assert_eq!(waited_ms, vec![100, 80, 60]);
+
+            // Resize discards one record and wakes immediately as not-readable so the loop redraws.
+            let mut resize_discards = 0usize;
+            let resized = windows_wait_for_vt_input(
+                Duration::from_millis(100),
+                || start,
+                |_| Ok(WindowsWaitStatus::Signaled),
+                || Ok(Some(WindowsConsoleRecord::Resize)),
+                || {
+                    resize_discards += 1;
+                    Ok(())
+                },
+            )
+            .expect("resize wakes cleanly");
+            assert!(!resized);
+            assert_eq!(resize_discards, 1);
+
+            // Hitting the exact deadline stops without waiting again.
+            let exact_clock = Cell::new(start);
+            let mut wait_calls = 0usize;
+            let expired = windows_wait_for_vt_input(
+                Duration::from_millis(50),
+                || exact_clock.get(),
+                |ms| {
+                    wait_calls += 1;
+                    assert_eq!(ms, 50);
+                    exact_clock.set(start + Duration::from_millis(50));
+                    Ok(WindowsWaitStatus::Signaled)
+                },
+                || Ok(Some(WindowsConsoleRecord::Ignore)),
+                || Ok(()),
+            )
+            .expect("exact deadline expires cleanly");
+            assert!(!expired);
+            assert_eq!(wait_calls, 1);
+
+            // Wait timeout returns Ok(false) immediately.
+            let timed_out = windows_wait_for_vt_input(
+                Duration::from_millis(100),
+                || start,
+                |_| Ok(WindowsWaitStatus::TimedOut),
+                || unreachable!("peek must not run after timeout"),
+                || unreachable!("discard must not run after timeout"),
+            )
+            .expect("timeout returns Ok(false)");
+            assert!(!timed_out);
+        }
+
+        #[test]
+        fn windows_wait_for_vt_input_propagates_wait_peek_and_discard_errors() {
+            use std::time::{Duration, Instant};
+
+            let start = Instant::now();
+            assert!(
+                windows_wait_for_vt_input(
+                    Duration::from_millis(10),
+                    || start,
+                    |_| Err(io::Error::other("wait failed")),
+                    || Ok(None),
+                    || Ok(()),
+                )
+                .is_err()
+            );
+            assert!(
+                windows_wait_for_vt_input(
+                    Duration::from_millis(10),
+                    || start,
+                    |_| Ok(WindowsWaitStatus::Signaled),
+                    || Err(io::Error::other("peek failed")),
+                    || Ok(()),
+                )
+                .is_err()
+            );
+            assert!(
+                windows_wait_for_vt_input(
+                    Duration::from_millis(10),
+                    || start,
+                    |_| Ok(WindowsWaitStatus::Signaled),
+                    || Ok(Some(WindowsConsoleRecord::Ignore)),
+                    || Err(io::Error::other("discard failed")),
+                )
+                .is_err()
+            );
+            assert!(
+                windows_wait_for_vt_input(
+                    Duration::from_millis(10),
+                    || start,
+                    |_| Ok(WindowsWaitStatus::Signaled),
+                    || Ok(Some(WindowsConsoleRecord::Resize)),
+                    || Err(io::Error::other("resize discard failed")),
+                )
+                .is_err()
+            );
         }
 
         #[test]

@@ -97,8 +97,8 @@ fn usage_errors_are_two_lines_and_file_errors_are_one_line() {
         assert!(stderr.ends_with("Try `noter --help`.\n"));
     }
     let temporary = tempfile::tempdir().expect("temporary directory");
-    let missing = temporary.path().join("missing-界\u{202e}\n.md");
-    let output = run_noter([missing.as_os_str()]);
+    let unsafe_missing = temporary.path().join("missing-界\u{202e}\n.md");
+    let output = run_noter([unsafe_missing.as_os_str()]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout.as_slice(), b"");
     let stderr = String::from_utf8(output.stderr).expect("valid stderr");
@@ -106,6 +106,24 @@ fn usage_errors_are_two_lines_and_file_errors_are_one_line() {
     assert!(stderr.starts_with("noter: cannot open"));
     assert!(!stderr.contains("Usage:"));
     assert!(!stderr.contains('\u{202e}'));
+
+    let missing = temporary.path().join("missing-note.md");
+    for arguments in [
+        vec![missing.as_os_str()],
+        vec![OsStr::new("--tui"), missing.as_os_str()],
+    ] {
+        let output = run_noter(arguments);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.stdout.as_slice(), b"");
+        let stderr = String::from_utf8(output.stderr).expect("valid stderr");
+        assert_eq!(stderr.lines().count(), 1);
+        assert!(stderr.starts_with("noter: cannot open"));
+        assert!(stderr.contains("no such file."));
+        assert!(
+            stderr.contains("start noter without a file and use Save As, or create the file first")
+        );
+        assert!(!stderr.contains("Usage:"));
+    }
 }
 
 /// Runs Noter with no X11 or Wayland display and with standard streams that
