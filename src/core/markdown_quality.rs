@@ -21,7 +21,7 @@ use super::revision::Revision;
 /// Ratified `CommonMark` specification version targeted by the quality profile.
 pub const COMMONMARK_SPEC_VERSION: &str = "0.31.2";
 /// Maximum UTF-8 source bytes accepted by the quality engine (1 MiB).
-pub const MAX_QUALITY_SOURCE_BYTES: usize = 1024 * 1024;
+pub const MAX_QUALITY_SOURCE_BYTES: usize = 1_048_576;
 /// Maximum `pulldown-cmark` parser events processed before stopping fail-closed.
 pub const MAX_QUALITY_EVENTS: usize = 262_144;
 /// Maximum diagnostics retained per analysis pass.
@@ -172,14 +172,14 @@ impl QualityRule {
 
     const fn bit(self) -> u16 {
         match self {
-            Self::HeadingIncrement => 1 << 0,
-            Self::TrailingSpaces => 1 << 1,
-            Self::MultipleBlankLines => 1 << 2,
-            Self::HeadingSpace => 1 << 3,
-            Self::EmphasisSpacing => 1 << 4,
-            Self::FencedCodeLanguage => 1 << 5,
-            Self::EmptyLinkDestination => 1 << 6,
-            Self::FinalNewline => 1 << 7,
+            Self::HeadingIncrement => 0x0001,
+            Self::TrailingSpaces => 0x0002,
+            Self::MultipleBlankLines => 0x0004,
+            Self::HeadingSpace => 0x0008,
+            Self::EmphasisSpacing => 0x0010,
+            Self::FencedCodeLanguage => 0x0020,
+            Self::EmptyLinkDestination => 0x0040,
+            Self::FinalNewline => 0x0080,
         }
     }
 }
@@ -212,11 +212,7 @@ impl RuleSet {
     /// Enables only portable syntax rules and leaves style rules off.
     #[must_use]
     pub const fn portable_syntax_only() -> Self {
-        Self {
-            mask: QualityRule::HeadingSpace.bit()
-                | QualityRule::EmphasisSpacing.bit()
-                | QualityRule::EmptyLinkDestination.bit(),
-        }
+        Self { mask: 0x0058 }
     }
 
     /// Returns whether `rule` is enabled.
