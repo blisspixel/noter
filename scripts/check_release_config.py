@@ -38,7 +38,7 @@ PINNED_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 REVIEWED_RELEASE_WORKFLOW_SHA256 = (
     "b3deef6f91ba326a3f3098947cd3406958864013fe965cc31d5768930ef199bf"
 )
-REVIEWED_WIX_SHA256 = "e5d076bdc22fb9defddd69fda19150c50a48d6a82abba227b2d059de87d3d986"
+REVIEWED_WIX_SHA256 = "4c15b655d26452a9517137301f3733dbc2bffdf2e11de4cac2f5920b80e7ca4b"
 REVIEWED_CI_WORKFLOW_SHA256 = (
     "1f4bd1a4495e4cf30d8c66353a06e6ac021350040818a83d2f138f0379dc13ba"
 )
@@ -49,7 +49,7 @@ REVIEWED_WINDOWS_CLOUD_FILTER_SCRIPT_SHA256 = (
     "11fe78e1c8347a546c7632338249d5bd89e907c169f5224736160886721a0e80"
 )
 REVIEWED_RELEASE_ARTIFACT_VALIDATOR_SHA256 = (
-    "a0b5f1d4d81049b00e0935ed39a127efb20ba97f7ffe545d4e135a355f6312e9"
+    "833b4e77f2b8428367193270ac0f59c8f831949cf86f4f94cf8a6df5bc9d9fd5"
 )
 WIX_NAMESPACE = {"wix": "http://schemas.microsoft.com/wix/2006/wi"}
 WIX_XML_COMMENT = re.compile(rb"<!--.*?-->", flags=re.DOTALL)
@@ -158,7 +158,7 @@ def validate_manifest(text: str) -> list[str]:
     errors: list[str] = []
     requirements = {
         'cargo-dist-version = "0.32.0"': "pinned cargo-dist version",
-        'version = "0.1.0-beta.2.2"': "prerelease package version",
+        'version = "0.1.0-beta.2.3"': "prerelease package version",
         'installers = ["shell", "powershell", "homebrew", "msi"]': (
             "cross-platform installer set"
         ),
@@ -203,7 +203,7 @@ def validate_manifest(text: str) -> list[str]:
         if dist.get("cargo-cyclonedx") is not False:
             errors.append("cargo-dist generic SBOM generation must remain disabled")
         wix_metadata = manifest["package"]["metadata"].get("wix")
-        if not isinstance(wix_metadata, dict) or wix_metadata.get("version") != "0.0.6":
+        if not isinstance(wix_metadata, dict) or wix_metadata.get("version") != "0.0.7":
             errors.append(
                 "cargo-wix version override must stay the numeric MSI package sequence"
             )
@@ -862,9 +862,9 @@ def validate_wix(contents: bytes) -> list[str]:
         errors.append(
             "MSI product and package identities must rotate per release build"
         )
-    if product.get("Version") != "0.0.6":
+    if product.get("Version") != "0.0.7":
         errors.append("MSI package version differs from its monotonic release sequence")
-    if display_version.get("Value") != "0.1.0-beta.2.2":
+    if display_version.get("Value") != "0.1.0-beta.2.3":
         errors.append("MSI display version differs from the Noter package version")
     if major_upgrade.get("AllowSameVersionUpgrades") is not None:
         errors.append("MSI must not permit ambiguous same-version upgrades")
@@ -937,15 +937,15 @@ def validate_license_inventory(
                 "CI test job differs from its reviewed cross-platform program"
             )
     for text, expected, description in [
-        (manifest, 'version = "0.1.0-beta.2.2"', "root prerelease version"),
+        (manifest, 'version = "0.1.0-beta.2.3"', "root prerelease version"),
         (
             manifest,
-            'noter-platform = { version = "=0.1.0-beta.2.2"',
+            'noter-platform = { version = "=0.1.0-beta.2.3"',
             "path dependency prerelease version",
         ),
         (
             platform_manifest,
-            'version = "0.1.0-beta.2.2"',
+            'version = "0.1.0-beta.2.3"',
             "platform crate prerelease version",
         ),
         (about_config, "ignore-dev-dependencies = true", "runtime-only inventory"),

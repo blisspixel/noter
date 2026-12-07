@@ -1,6 +1,6 @@
 # Release Process
 
-**Reviewed:** 2026-10-13
+**Reviewed:** 2026-12-07
 
 **Current status:** Noter publishes explicitly scoped prerelease builds for
 careful dogfood. No supported stable binary release has been published. Running
@@ -56,8 +56,13 @@ the retained-warning, volatile-recovery, and word-deletion follow-up without
 claiming the beta.3 editor, continuous Markdown, or RC exits.
 The 2026-10-13 beta.2.2 decision is the same class: it publishes the
 retained-sibling bound and handle-checked removal. Unix still cannot delete
-the verified object, so issue #59 stays open. This checkpoint does not claim
-the beta.3 editor, continuous Markdown, or RC exits.
+the verified object, so issue #59 stays open.
+The 2026-12-07 beta.2.3 decision is the same class: it publishes the
+`eframe` 0.38 / `skrifa` 0.50 / `rfd` 0.18 upgrade, per-file retained sibling
+scoping, Windows split-ESC timing, status-bar word counts, the Dark-default
+window themes overhaul and user theme files, and explicit user-initiated GitHub
+release updates. This checkpoint does not claim the beta.3 editor, continuous
+Markdown, or RC exits.
 This exception changes feature sequencing and supported-environment claims;
 it does not waive automated gates, artifact verification, independent review,
 or a known security or data-safety defect. Deferred first-release matrix rows
@@ -72,8 +77,8 @@ remain blockers for beta.3 or RC as assigned there.
 5. Clean install, reinstall, upgrade, rollback, and uninstall checks pass as a
    standard user.
 6. The complete README capture set is regenerated from the candidate and
-   reviewed at 100 and 150 percent scale: identical-document Light Text and
-   Markdown plus Dark, Green Screen, and Amber Screen Markdown.
+   reviewed at 100 and 150 percent scale: Dark Markdown, Light Markdown,
+   Light Text, and Green Screen Markdown.
 7. Runtime inspection finds no unexpected network activity or sensitive logs.
 8. No unresolved critical or high security or data-safety defect exists.
 9. The release-candidate dogfood period and independent-user requirement in the

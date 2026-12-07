@@ -39,7 +39,8 @@ criteria and evidence land on one immutable green commit.
 | `0.1.0-beta.2` | **Focused beta hardening:** make existing surfaces safer | Terminal save, input, drawing, recovery, installer, and Linux desktop fixes; scoped evidence | **Published 2026-10-11**; [verification](evidence/beta2-publication-2026-10-11.md) |
 | `0.1.0-beta.2.1` | **Scoped follow-up:** name retained save warnings, guard invalid word deletion, refuse known volatile Linux recovery roots, and record current-adapter and RTL evidence | No M4-H1, M5, or continuous-Markdown exit | **Published 2026-10-13**; [verification](evidence/beta2.1-publication-2026-10-13.md) |
 | `0.1.0-beta.2.2` | **Scoped follow-up:** bound retained save siblings and delete only a verified handle | No M4-H1, M5, or continuous-Markdown exit. #59 stays open on Unix | **Published 2026-10-13**; [verification](evidence/beta2.2-publication-2026-10-13.md) |
-| `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.2 |
+| `0.1.0-beta.2.3` | **Scoped follow-up:** `eframe` 0.38 / Rust 1.100.1, per-file retained copies, Windows ESC wait, word count, themes overhaul + user theme files, explicit GitHub updater | No M4-H1, M5, or continuous-Markdown exit | Candidate in tree (MSI sequence `0.0.7`) |
+| `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.3 |
 | `0.1.0-rc.1` | Release candidate: install, update, full Markdown quality, matrices | M6 quality engine; M7 distribution; full platform matrices; dogfood window starts | After beta.3 |
 | `0.1.0` | First public-quality release | Every v0.1 requirement in REQUIREMENTS has evidence | After successful RC dogfood |
 | `0.2.x` and later | Post-release work only after explicit ratification | Deferred non-goals from REQUIREMENTS become in-scope only by decision | Not planned yet |
@@ -152,6 +153,20 @@ does not expand unsafe UI surface.
     file. The Windows installer package sequence is 0.0.6. Issues #44, #50,
     #51, #52, #53, #54, #59, and #60 stay open. No beta.3 exit criterion is
     marked Verified.
+
+### Toward `0.1.0-beta.2.3`
+
+8e. **Candidate in tree (MSI sequence `0.0.7`).** Upgrades the Rust toolchain
+    to 1.100.1 and the desktop/font stack to `eframe` 0.38.0, `skrifa` 0.50.0,
+    and `rfd` 0.18.0; scopes the eight-copy retained sibling limit per
+    destination filename (#107); implements Windows timed console input wait
+    for split Escape sequences (#104); adds shared Unicode word counts in GUI
+    and TUI (#111); adds actionable missing-file CLI guidance (#108); overhauls
+    window themes with Dark default, paired Dark/Light slots, user `.toml`
+    theme files, hover preview cards, and `noter theme` CLI (#78, #83); adds
+    explicit user-initiated SHA-256-verified GitHub release updates (#115); and
+    records the refreshed 2026-12-07 Windows M5 CPU baseline receipt. No
+    beta.3 exit criterion is marked Verified.
 
 ### Toward `0.1.0-beta.3`
 

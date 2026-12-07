@@ -206,6 +206,34 @@ in the M5 semantic/layout prototype. Do not disable accessibility or infer a
 specific fix from timing correlation alone. Compare update count, exact text,
 selection, and native range operations on the same frozen inputs.
 
+### Refreshed 2026-12-07 Windows baseline (`eframe` 0.38.0, Rust 1.100.1)
+
+The [2026-12-07 receipt](evidence/m5-cpu-windows-2026-12-07.json) repeats the
+exact same eight-case protocol on clean `main` commit
+`c34b7356ef023874c9cc8df474b81e7b1ffb768a`, tree
+`83ec15eeb66fde42541a6c3c333bc5fdb6cc6f91`, binary SHA-256
+`b9a7f62f3e1da81f2cf4d7f5e6d83db87938670b2d9c1102186d7a0ffea20750`, receipt
+SHA-256 `1c5e0e210b15b1c871340dce6727aef6b588fa5dd7e79e9daed399e3ba57af2c`, on
+Windows 11 build 10.0.26300 (same AMD Ryzen 9 5950X, 64 GiB RAM, local NTFS,
+Rust/Cargo 1.100.1, Python 3.15.0):
+
+| MiB | Wrap | AccessKit | First frame ms | Idle p95 ms | Edit p95 ms | Edit p99 ms | Maximum edit update nodes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | Off | 8.398 | 2.096 | 11.162 | 11.459 | 0 |
+| 1 | Off | On | 39.991 | 39.045 | 67.394 | 68.132 | 17417 |
+| 1 | On | Off | 9.848 | 2.427 | 12.721 | 14.620 | 0 |
+| 1 | On | On | 44.978 | 39.230 | 75.282 | 77.888 | 17417 |
+| 8 | Off | Off | 62.776 | 26.688 | 139.217 | 141.023 | 0 |
+| 8 | Off | On | 321.664 | 482.772 | 538.594 | 642.237 | 139273 |
+| 8 | On | Off | 58.840 | 26.205 | 142.460 | 146.422 | 0 |
+| 8 | On | On | 332.703 | 454.316 | 501.231 | 517.218 | 139273 |
+
+Upgrading to `eframe` 0.38.0 and Rust 1.100.1 lowered 8 MiB edit p95 latency by
+26% to 32% (and 8 MiB unwrapped AccessKit edit p99 from 1067.594 ms to
+642.237 ms), while maximum edit update node count remains 139,273. That confirms
+virtualized visible-window projection and bounded accessibility remain necessary
+for the M5 gate.
+
 ## Accessible text fidelity
 
 Active headless tests reconstruct the named editor's ordered child `TextRun`
