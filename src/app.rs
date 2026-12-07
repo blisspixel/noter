@@ -22,7 +22,7 @@ use noter::core::line_endings::LineEndingProfile;
 use noter::core::markdown::count_markdown_diagnostics;
 use noter::core::markdown_quality::{
     CancellationFlag, DiagnosticCategory, FormatOutcome, FormatProposal, MarkdownProfile,
-    QualityAnalysis, QualityDiagnostic, QualityError, RuleSet, analyze_quality,
+    QualityAnalysis, QualityDiagnostic, QualityError, QualityRule, RuleSet, analyze_quality,
     build_diagnostic_fix_transaction, format_markdown_document,
 };
 use noter::core::revision::Revision;
@@ -768,12 +768,36 @@ enum FormatDialogState {
     Failed(String),
 }
 
-#[derive(Default)]
+struct InFlightDiagnostics {
+    document_serial: u64,
+    revision: Revision,
+    rules: RuleSet,
+    cancel: CancellationFlag,
+    receiver: std::sync::mpsc::Receiver<Result<QualityAnalysis, QualityError>>,
+}
+
 struct MarkdownQualityUiState {
     format_dialog: FormatDialogState,
     diagnostics_open: bool,
-    diagnostics_cache: Option<Result<QualityAnalysis, QualityError>>,
+    rules: RuleSet,
+    diagnostics_cache: Option<(RuleSet, Result<QualityAnalysis, QualityError>)>,
+    in_flight: Option<InFlightDiagnostics>,
 }
+
+impl Default for MarkdownQualityUiState {
+    fn default() -> Self {
+        Self {
+            format_dialog: FormatDialogState::Closed,
+            diagnostics_open: false,
+            rules: RuleSet::all(),
+            diagnostics_cache: None,
+            in_flight: None,
+        }
+    }
+}
+
+/// Threshold above which Markdown quality analysis runs on a cancellable worker thread.
+const ASYNC_QUALITY_THRESHOLD_BYTES: usize = 64 * 1024;
 
 fn format_quality_error(error: &QualityError) -> String {
     match error {
@@ -791,6 +815,48 @@ fn format_quality_error(error: &QualityError) -> String {
         QualityError::InvalidFix(reason) => format!("Could not apply fix: {reason}."),
         QualityError::Transaction(err) => format!("Could not build edit transaction: {err}"),
     }
+}
+
+fn show_markdown_diagnostics_list(
+    ui: &mut egui::Ui,
+    analysis: &QualityAnalysis,
+) -> Option<QualityDiagnostic> {
+    let mut fix_to_apply = None;
+    ui.label(format!(
+        "Profile: {} ({} finding(s){})",
+        analysis.profile().name(),
+        analysis.diagnostics().len(),
+        if analysis.is_truncated() {
+            ", capped"
+        } else {
+            ""
+        }
+    ));
+    ui.separator();
+    if analysis.diagnostics().is_empty() {
+        ui.label("No Markdown issues found.");
+        return None;
+    }
+    egui::ScrollArea::vertical()
+        .max_height(280.0)
+        .show(ui, |ui| {
+            for diag in analysis.diagnostics() {
+                let kind = match diag.category() {
+                    DiagnosticCategory::PortableSyntax => "Syntax",
+                    DiagnosticCategory::StylePolicy => "Style",
+                };
+                ui.horizontal(|ui| {
+                    ui.monospace(format!("[{kind}] {} L{}:", diag.code(), diag.line()));
+                    ui.label(diag.message());
+                    if let Some(fix) = diag.fix()
+                        && ui.button(fix.description()).clicked()
+                    {
+                        fix_to_apply = Some(diag.clone());
+                    }
+                });
+            }
+        });
+    fix_to_apply
 }
 
 #[derive(Default)]
@@ -2990,7 +3056,7 @@ impl NoterApp {
         if ui.add(diag_button).clicked() {
             self.markdown_quality_ui.diagnostics_open = !self.markdown_quality_ui.diagnostics_open;
             if self.markdown_quality_ui.diagnostics_open {
-                self.refresh_markdown_diagnostics();
+                self.refresh_markdown_diagnostics(ui.ctx());
             }
             ui.close();
         }
@@ -3790,7 +3856,7 @@ impl NoterApp {
             self.document.revision(),
             &source,
             MarkdownProfile::PortableGfm,
-            RuleSet::all(),
+            self.markdown_quality_ui.rules,
             self.selection,
             &cancel,
         );
@@ -3801,25 +3867,95 @@ impl NoterApp {
         };
     }
 
-    fn refresh_markdown_diagnostics(&mut self) {
+    fn poll_markdown_diagnostics_worker(&mut self) {
         let current_serial = self.document_editor_serial;
         let current_rev = self.document.revision();
-        if let Some(Ok(cached)) = &self.markdown_quality_ui.diagnostics_cache
+        let active_rules = self.markdown_quality_ui.rules;
+        let Some(job) = self.markdown_quality_ui.in_flight.as_ref() else {
+            return;
+        };
+        if job.document_serial != current_serial
+            || job.revision != current_rev
+            || job.rules != active_rules
+        {
+            job.cancel.cancel();
+            self.markdown_quality_ui.in_flight = None;
+            return;
+        }
+        match job.receiver.try_recv() {
+            Ok(result) => {
+                let is_current = match &result {
+                    Ok(analysis) => analysis.is_current_for(current_serial, current_rev),
+                    Err(QualityError::Cancelled) => false,
+                    Err(_) => true,
+                };
+                self.markdown_quality_ui.in_flight = None;
+                if is_current {
+                    self.markdown_quality_ui.diagnostics_cache = Some((active_rules, result));
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.markdown_quality_ui.in_flight = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn refresh_markdown_diagnostics(&mut self, ctx: &egui::Context) {
+        self.poll_markdown_diagnostics_worker();
+        let current_serial = self.document_editor_serial;
+        let current_rev = self.document.revision();
+        let active_rules = self.markdown_quality_ui.rules;
+        if let Some((cached_rules, Ok(cached))) = &self.markdown_quality_ui.diagnostics_cache
+            && *cached_rules == active_rules
             && cached.is_current_for(current_serial, current_rev)
         {
             return;
         }
-        let cancel = CancellationFlag::new();
+        if self.markdown_quality_ui.in_flight.is_some() {
+            return;
+        }
         let source = self.document.rope().to_string();
-        let result = analyze_quality(
-            current_serial,
-            current_rev,
-            &source,
-            MarkdownProfile::PortableGfm,
-            RuleSet::all(),
-            &cancel,
-        );
-        self.markdown_quality_ui.diagnostics_cache = Some(result);
+        if source.len() <= ASYNC_QUALITY_THRESHOLD_BYTES {
+            let cancel = CancellationFlag::new();
+            let result = analyze_quality(
+                current_serial,
+                current_rev,
+                &source,
+                MarkdownProfile::PortableGfm,
+                active_rules,
+                &cancel,
+            );
+            self.markdown_quality_ui.diagnostics_cache = Some((active_rules, result));
+            return;
+        }
+        let cancel = CancellationFlag::new();
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let context = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("noter-markdown-quality".to_owned())
+            .spawn(move || {
+                let result = analyze_quality(
+                    current_serial,
+                    current_rev,
+                    &source,
+                    MarkdownProfile::PortableGfm,
+                    active_rules,
+                    &worker_cancel,
+                );
+                let _ = sender.send(result);
+                context.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.markdown_quality_ui.in_flight = Some(InFlightDiagnostics {
+                document_serial: current_serial,
+                revision: current_rev,
+                rules: active_rules,
+                cancel,
+                receiver,
+            });
+        }
     }
 
     fn show_format_markdown_dialog(&mut self, ctx: &egui::Context) {
@@ -3915,62 +4051,64 @@ impl NoterApp {
         if !self.markdown_quality_ui.diagnostics_open {
             return;
         }
-        self.refresh_markdown_diagnostics();
+        self.refresh_markdown_diagnostics(ctx);
         let mut open = true;
         let mut close = false;
+        let mut next_rules = self.markdown_quality_ui.rules;
         let mut fix_to_apply: Option<QualityDiagnostic> = None;
+        let analyzing = self.markdown_quality_ui.in_flight.is_some();
 
         egui::Window::new("Markdown Diagnostics")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
-                match &self.markdown_quality_ui.diagnostics_cache {
-                    None => {
-                        ui.label("No analysis available.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(next_rules == RuleSet::all(), "All rules")
+                        .clicked()
+                    {
+                        next_rules = RuleSet::all();
                     }
-                    Some(Err(error)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, format_quality_error(error));
+                    if ui
+                        .selectable_label(
+                            next_rules == RuleSet::portable_syntax_only(),
+                            "Syntax only",
+                        )
+                        .clicked()
+                    {
+                        next_rules = RuleSet::portable_syntax_only();
                     }
-                    Some(Ok(analysis)) => {
-                        ui.label(format!(
-                            "Profile: {} ({} finding(s){})",
-                            analysis.profile().name(),
-                            analysis.diagnostics().len(),
-                            if analysis.is_truncated() {
-                                ", capped"
-                            } else {
-                                ""
-                            }
-                        ));
-                        ui.separator();
-                        if analysis.diagnostics().is_empty() {
-                            ui.label("No Markdown issues found.");
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(280.0)
-                                .show(ui, |ui| {
-                                    for diag in analysis.diagnostics() {
-                                        let kind = match diag.category() {
-                                            DiagnosticCategory::PortableSyntax => "Syntax",
-                                            DiagnosticCategory::StylePolicy => "Style",
-                                        };
-                                        ui.horizontal(|ui| {
-                                            ui.monospace(format!(
-                                                "[{kind}] {} L{}:",
-                                                diag.code(),
-                                                diag.line()
-                                            ));
-                                            ui.label(diag.message());
-                                            if let Some(fix) = diag.fix()
-                                                && ui.button(fix.description()).clicked()
-                                            {
-                                                fix_to_apply = Some(diag.clone());
-                                            }
-                                        });
-                                    }
-                                });
+                    for rule in QualityRule::ALL {
+                        let enabled = next_rules.contains(rule);
+                        if ui.selectable_label(enabled, rule.code()).clicked() {
+                            next_rules = next_rules.with(rule, !enabled);
+                        }
+                    }
+                });
+                ui.separator();
+
+                if analyzing {
+                    ui.label("Analyzing Markdown in background...");
+                } else {
+                    match self
+                        .markdown_quality_ui
+                        .diagnostics_cache
+                        .as_ref()
+                        .map(|(_, res)| res)
+                    {
+                        None => {
+                            ui.label("No analysis available.");
+                        }
+                        Some(Err(error)) => {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format_quality_error(error),
+                            );
+                        }
+                        Some(Ok(analysis)) => {
+                            fix_to_apply = show_markdown_diagnostics_list(ui, analysis);
                         }
                     }
                 }
@@ -3980,6 +4118,11 @@ impl NoterApp {
                 }
             });
 
+        if next_rules != self.markdown_quality_ui.rules {
+            self.markdown_quality_ui.rules = next_rules;
+            self.markdown_quality_ui.diagnostics_cache = None;
+            self.refresh_markdown_diagnostics(ctx);
+        }
         if let Some(diag) = fix_to_apply {
             let source = self.document.rope().to_string();
             match build_diagnostic_fix_transaction(
@@ -14166,5 +14309,37 @@ selection = \"#2b4f7a\"
         assert!(names.iter().any(|name| name == "Insert space after `#`"));
         // Viewing diagnostics never mutates document bytes.
         assert_eq!(app.document.rope().to_string(), source);
+    }
+
+    #[test]
+    fn stale_async_markdown_diagnostics_worker_is_cancelled_and_discarded() {
+        let mut app = NoterApp::default();
+        let cancel = CancellationFlag::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.markdown_quality_ui.in_flight = Some(InFlightDiagnostics {
+            document_serial: app.document_editor_serial,
+            revision: app.document.revision(),
+            rules: RuleSet::all(),
+            cancel: cancel.clone(),
+            receiver: rx,
+        });
+
+        // Editing the document advances the revision; polling must cancel and drop the stale worker.
+        app.document.replace_text("# Newer\n").expect("advance rev");
+        let stale_analysis = analyze_quality(
+            app.document_editor_serial,
+            Revision::INITIAL,
+            "",
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &CancellationFlag::new(),
+        )
+        .expect("stale analysis");
+        tx.send(Ok(stale_analysis)).expect("send stale");
+
+        app.poll_markdown_diagnostics_worker();
+        assert!(cancel.is_cancelled());
+        assert!(app.markdown_quality_ui.in_flight.is_none());
+        assert!(app.markdown_quality_ui.diagnostics_cache.is_none());
     }
 }

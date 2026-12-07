@@ -23,7 +23,7 @@ pub const COMMONMARK_SPEC_VERSION: &str = "0.31.2";
 /// Maximum UTF-8 source bytes accepted by the quality engine (1 MiB).
 pub const MAX_QUALITY_SOURCE_BYTES: usize = 1024 * 1024;
 /// Maximum `pulldown-cmark` parser events processed before stopping fail-closed.
-pub const MAX_QUALITY_EVENTS: usize = 65_536;
+pub const MAX_QUALITY_EVENTS: usize = 262_144;
 /// Maximum diagnostics retained per analysis pass.
 pub const MAX_QUALITY_DIAGNOSTICS: usize = 1024;
 /// UTF-8 byte order mark prefix preserved verbatim by analysis and formatting.
@@ -1844,6 +1844,23 @@ mod tests {
         .expect("bounded analysis");
         assert_eq!(bounded.diagnostics().len(), MAX_QUALITY_DIAGNOSTICS);
         assert!(bounded.is_truncated());
+
+        // Adversarial dense inline syntax trips the bounded parser event budget fail-closed.
+        let event_bomb = "*a* ".repeat(70_000);
+        assert!(event_bomb.len() <= MAX_QUALITY_SOURCE_BYTES);
+        assert_eq!(
+            analyze_quality(
+                1,
+                Revision::INITIAL,
+                &event_bomb,
+                MarkdownProfile::PortableGfm,
+                RuleSet::all(),
+                &active,
+            ),
+            Err(QualityError::EventBudgetExceeded {
+                max_events: MAX_QUALITY_EVENTS,
+            })
+        );
     }
 
     #[test]
