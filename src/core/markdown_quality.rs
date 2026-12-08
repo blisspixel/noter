@@ -1288,7 +1288,7 @@ fn finalize_format_proposal(
     selection_before: Selection,
 ) -> Result<FormatOutcome, QualityError> {
     let clamped_caret = selection_before.active().min(candidate.len());
-    let selection_after = Selection::caret(floor_char_boundary(&candidate, clamped_caret));
+    let selection_after = Selection::caret(candidate.floor_char_boundary(clamped_caret));
     let diff = compute_line_diff(source, &candidate);
     let transaction = EditTransaction::between(
         revision,
@@ -1348,7 +1348,7 @@ pub fn build_diagnostic_fix_transaction(
     after.push_str(fix.replacement());
     after.push_str(&source[range.end..]);
 
-    let after_caret = floor_char_boundary(&after, range.start + fix.replacement().len());
+    let after_caret = after.floor_char_boundary(range.start + fix.replacement().len());
     EditTransaction::between(
         revision,
         source,
@@ -1373,16 +1373,6 @@ const fn advance_event_budget(
         return Err(QualityError::EventBudgetExceeded { max_events });
     }
     Ok(())
-}
-
-const fn floor_char_boundary(text: &str, mut index: usize) -> usize {
-    if index >= text.len() {
-        return text.len();
-    }
-    while !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 #[cfg(test)]
@@ -1877,12 +1867,12 @@ mod tests {
             Ok(())
         );
 
-        // floor_char_boundary clamps mid-UTF-8 and out-of-bounds indices safely.
-        assert_eq!(floor_char_boundary("a世b", 0), 0);
-        assert_eq!(floor_char_boundary("a世b", 2), 1);
-        assert_eq!(floor_char_boundary("a世b", 3), 1);
-        assert_eq!(floor_char_boundary("a世b", 4), 4);
-        assert_eq!(floor_char_boundary("a世b", 99), 5);
+        // std str::floor_char_boundary clamps mid-UTF-8 and out-of-bounds indices safely.
+        assert_eq!("a世b".floor_char_boundary(0), 0);
+        assert_eq!("a世b".floor_char_boundary(2), 1);
+        assert_eq!("a世b".floor_char_boundary(3), 1);
+        assert_eq!("a世b".floor_char_boundary(4), 4);
+        assert_eq!("a世b".floor_char_boundary(99), 5);
 
         // Malformed fix ranges fail closed without mutating source.
         let bad_diag = QualityDiagnostic {

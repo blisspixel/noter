@@ -34,13 +34,15 @@ pub const WORD_COUNT_IDLE_DELAY: Duration = Duration::from_millis(200);
 pub const fn is_cjk_ideograph(ch: char) -> bool {
     matches!(
         ch as u32,
-        0x3400..=0x4DBF
+        0x3005
+            | 0x3007
+            | 0x3400..=0x4DBF
             | 0x4E00..=0x9FFF
             | 0xF900..=0xFAFF
             | 0x2_0000..=0x2_A6DF
-            | 0x2_A700..=0x2_EBEF
+            | 0x2_A700..=0x2_EE5D
             | 0x2_F800..=0x2_FA1F
-            | 0x3_0000..=0x3_23AF
+            | 0x3_0000..=0x3_347F
     )
 }
 
@@ -378,13 +380,15 @@ mod tests {
     #[test]
     fn cjk_ideograph_boundaries_are_exact() {
         let ranges = [
-            (0x3400_u32, 0x4DBF_u32),
+            (0x3005_u32, 0x3005_u32),
+            (0x3007, 0x3007),
+            (0x3400, 0x4DBF),
             (0x4E00, 0x9FFF),
             (0xF900, 0xFAFF),
             (0x2_0000, 0x2_A6DF),
-            (0x2_A700, 0x2_EBEF),
+            (0x2_A700, 0x2_EE5D),
             (0x2_F800, 0x2_FA1F),
-            (0x3_0000, 0x3_23AF),
+            (0x3_0000, 0x3_347F),
         ];
         for (start, end) in ranges {
             let first = char::from_u32(start).expect("range start is a valid char");

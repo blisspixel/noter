@@ -958,7 +958,7 @@ pub struct RecoveryScheduleState {
     last_edit_at: Option<RecoveryClock>,
     dirty_since: Option<RecoveryClock>,
     last_persisted_revision: Option<Revision>,
-    in_flight_revision: Option<Revision>,
+    in_flight: Option<(Revision, RecoveryClock)>,
     last_failure_at: Option<RecoveryClock>,
     /// Increments on clean and discard so late disk completions cannot apply.
     epoch: u64,
@@ -972,7 +972,7 @@ impl Default for RecoveryScheduleState {
             last_edit_at: None,
             dirty_since: None,
             last_persisted_revision: None,
-            in_flight_revision: None,
+            in_flight: None,
             last_failure_at: None,
             epoch: 0,
         }
@@ -992,7 +992,10 @@ impl RecoveryScheduleState {
 
     /// Returns the revision waiting for a persist acknowledgement, if any.
     pub const fn in_flight_revision(self) -> Option<Revision> {
-        self.in_flight_revision
+        match self.in_flight {
+            Some((revision, _)) => Some(revision),
+            None => None,
+        }
     }
 
     /// Returns the newest revision known to be on durable recovery storage.
@@ -1028,7 +1031,7 @@ impl RecoveryScheduleState {
     /// lengthen the recovery-point objective, so it must schedule a wake-up from
     /// this value instead.
     pub fn next_persist_delay(self, now: RecoveryClock) -> Option<Duration> {
-        if self.in_flight_revision.is_some() {
+        if self.in_flight.is_some() {
             return Some(RECOVERY_IN_FLIGHT_POLL);
         }
         if !self.dirty {
@@ -1095,7 +1098,7 @@ impl RecoveryScheduleState {
         self.dirty = false;
         self.last_edit_at = None;
         self.dirty_since = None;
-        self.in_flight_revision = None;
+        self.in_flight = None;
         self.last_failure_at = None;
         self.last_persisted_revision = None;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1107,7 +1110,7 @@ impl RecoveryScheduleState {
         self.dirty = false;
         self.last_edit_at = None;
         self.dirty_since = None;
-        self.in_flight_revision = None;
+        self.in_flight = None;
         self.last_failure_at = None;
         self.current_revision = Revision::INITIAL;
         self.last_persisted_revision = None;
@@ -1119,7 +1122,7 @@ impl RecoveryScheduleState {
         if !self.dirty {
             return RecoveryScheduleEffect::None;
         }
-        if self.in_flight_revision.is_some() {
+        if self.in_flight.is_some() {
             return RecoveryScheduleEffect::None;
         }
         if self.last_persisted_revision == Some(self.current_revision) {
@@ -1155,7 +1158,7 @@ impl RecoveryScheduleState {
         };
 
         if due {
-            self.in_flight_revision = Some(self.current_revision);
+            self.in_flight = Some((self.current_revision, now));
             RecoveryScheduleEffect::Persist {
                 revision: self.current_revision,
                 epoch: self.epoch,
@@ -1166,15 +1169,26 @@ impl RecoveryScheduleState {
     }
 
     fn persist_acknowledged(&mut self, revision: Revision, epoch: u64) -> RecoveryScheduleEffect {
-        if epoch != self.epoch || self.in_flight_revision != Some(revision) {
+        let Some((in_flight_revision, started_at)) = self.in_flight else {
+            return RecoveryScheduleEffect::None;
+        };
+        if epoch != self.epoch || in_flight_revision != revision {
             return RecoveryScheduleEffect::None;
         }
-        self.in_flight_revision = None;
+        self.in_flight = None;
         self.last_failure_at = None;
         self.last_persisted_revision = Some(revision);
-        if self.dirty && self.current_revision == revision {
-            // This dirty interval is covered until the next edit.
-            self.dirty_since = None;
+        if self.dirty {
+            if self.current_revision == revision {
+                // This dirty interval is covered until the next edit.
+                self.dirty_since = None;
+            } else {
+                // Edits made while this snapshot was in flight are at most
+                // `now - started_at` old; restarting the interval there keeps
+                // the `RECOVERY_MAX_DIRTY_INTERVAL + write_time` RPO without
+                // re-arming an immediate back-to-back write loop.
+                self.dirty_since = Some(started_at);
+            }
         }
         RecoveryScheduleEffect::None
     }
@@ -1185,10 +1199,10 @@ impl RecoveryScheduleState {
         epoch: u64,
         now: RecoveryClock,
     ) -> RecoveryScheduleEffect {
-        if epoch != self.epoch || self.in_flight_revision != Some(revision) {
+        if epoch != self.epoch || self.in_flight_revision() != Some(revision) {
             return RecoveryScheduleEffect::None;
         }
-        self.in_flight_revision = None;
+        self.in_flight = None;
         self.last_failure_at = Some(now);
         // Keep the dirty interval open so the next eligible tick retries.
         if self.dirty_since.is_none() {
@@ -2276,6 +2290,55 @@ mod tests {
                 epoch,
             }
         );
+    }
+
+    #[test]
+    fn slow_writes_overlapping_continuous_typing_do_not_trigger_feedback_loop() {
+        let mut state = RecoveryScheduleState::default();
+        let mut rev = 0_u64;
+        let mut in_flight: Option<(Revision, u64, u64)> = None;
+        let mut persists = 0_usize;
+
+        // 120 seconds of steady typing (150 ms per keystroke) with 200 ms writes:
+        // ideal is 120 / 15 = 8 persists; without restarting `dirty_since` at
+        // snapshot start, this loops continuously (~523 persists).
+        let mut now_ms = 0_u64;
+        let mut next_key_ms = 0_u64;
+        while now_ms <= 120_000 {
+            if let Some((ack_rev, ack_epoch, done_ms)) = in_flight
+                && now_ms >= done_ms
+            {
+                let _ = state.reduce(RecoveryScheduleCommand::PersistAcknowledged {
+                    revision: ack_rev,
+                    epoch: ack_epoch,
+                });
+                in_flight = None;
+            }
+            if now_ms >= next_key_ms {
+                rev += 1;
+                if let RecoveryScheduleEffect::Persist { revision, epoch } =
+                    state.reduce(RecoveryScheduleCommand::Edited {
+                        revision: Revision::new(rev),
+                        now: RecoveryClock::new(Duration::from_millis(now_ms)),
+                    })
+                {
+                    persists += 1;
+                    in_flight = Some((revision, epoch, now_ms + 200));
+                }
+                next_key_ms += 150;
+            }
+            if let RecoveryScheduleEffect::Persist { revision, epoch } =
+                state.reduce(RecoveryScheduleCommand::Tick {
+                    now: RecoveryClock::new(Duration::from_millis(now_ms)),
+                })
+            {
+                persists += 1;
+                in_flight = Some((revision, epoch, now_ms + 200));
+            }
+            now_ms += 10;
+        }
+
+        assert_eq!(persists, 8);
     }
 
     #[test]

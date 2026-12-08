@@ -228,11 +228,16 @@ Rust/Cargo 1.100.1, Python 3.15.0):
 | 8 | On | Off | 58.840 | 26.205 | 142.460 | 146.422 | 0 |
 | 8 | On | On | 332.703 | 454.316 | 501.231 | 517.218 | 139273 |
 
-Upgrading to `eframe` 0.38.0 and Rust 1.100.1 lowered 8 MiB edit p95 latency by
-26% to 32% (and 8 MiB unwrapped AccessKit edit p99 from 1067.594 ms to
-642.237 ms), while maximum edit update node count remains 139,273. That confirms
-virtualized visible-window projection and bounded accessibility remain necessary
-for the M5 gate.
+Across the four 8 MiB cases (30 raw samples per case, where nearest-rank p99 is
+the sample maximum and p95 is the second-largest sample, spanning an OS build
+update from Windows 11 10.0.26200 to 10.0.26300 alongside `eframe` 0.38.0 and
+Rust 1.100.1), the AccessKit-enabled cases improved by roughly 26% to 28% at the
+median (unwrapped p95 797.570 to 538.594 ms; wrapped p95 673.534 to 501.231 ms)
+and wrapped non-AccessKit p95 dropped from 199.595 to 142.460 ms, while plain
+unwrapped non-AccessKit (148.691 to 139.217 ms, ratio 0.936) showed no
+statistically separable change. Maximum edit update node count remains 139,273,
+confirming that virtualized visible-window projection and bounded accessibility
+remain necessary for the M5 gate.
 
 ## Accessible text fidelity
 

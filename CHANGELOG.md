@@ -33,6 +33,24 @@ that candidate is frozen for publication.
   `github-actions` cooldown) and switch `.github/workflows/dependency-auto-merge.yml`
   from restricted public-repo `pull_request_target` to a checkout-free
   `workflow_run` trigger (#116).
+- Fix recovery scheduler stale-acknowledgement feedback loop (`src/core/recovery.rs`)
+  by restarting `dirty_since` at the acknowledged snapshot's start time instead
+  of keeping an expired deadline, preventing back-to-back recovery writes when
+  write time overlaps typing while preserving the `15s + write_time` RPO.
+- Skip rather than abort on the 128 MiB startup recovery byte budget
+  (`src/core/recovery_store.rs`) so smaller recovery records sorted behind
+  large ones are still offered at startup.
+- Batch rope chunks in 32 KiB buffers before feeding BLAKE3 in
+  `src/core/document.rs` to hit BLAKE3 SIMD multi-chunk hashing with bit-exact
+  digests, and extend `src/core/word_count.rs` CJK ideograph ranges with
+  Unicode 15.1 Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
+- Expand `ThemePalette::validate` (`src/theme.rs`) to enforce contrast on drawn
+  panel/window/selection/outline pairs (`text` on `surface`/`window`, `muted`
+  on `surface`/`window`/`raised`, `accent` on `surface`, `outline` on
+  `window`/`raised`, `text` on `selection`), fix integer modulo before `as f32`
+  in `src/idle_screen.rs` so digital-rain columns vary across 36 distinct
+  speeds instead of 3, and clarify `n = 30` order-statistic caveats and Windows
+  build confounding in `docs/M5_EDITOR_EVIDENCE.md`.
 
 ## 0.1.0-beta.2.3 - 2026-12-07
 

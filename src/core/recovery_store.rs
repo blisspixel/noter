@@ -1044,7 +1044,7 @@ impl RecoveryStore {
             let Some(next_bytes) = advance_scan_byte_budget(scanned_bytes, opened.encoded_len)
             else {
                 scan.note_omission(BYTE_LIMIT_REACHED);
-                break;
+                continue;
             };
             scanned_bytes = next_bytes;
             let Ok(bytes) = read_bound_open_file(&opened.file, opened.facts, opened.encoded_len)
@@ -6849,6 +6849,47 @@ mod tests {
             .filter(|entry| entry.path().is_file())
             .count();
         assert_eq!(remaining, MAX_STARTUP_RECOVERY_OFFERS + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn byte_budget_skips_oversized_record_and_still_offers_smaller_records() -> io::Result<()> {
+        let dir = tempdir()?;
+        let store = RecoveryStore::open(dir.path())?;
+        // Write two maximum-size (64 MiB) records sorted ahead of two small (1 KiB)
+        // records. The first 64 MiB record fits inside the 128 MiB budget; the
+        // second exceeds it and must be skipped (`continue`), allowing the two
+        // small records sorted after it to still be offered (3 offers total).
+        let specs: [([u8; 16], usize); 4] = [
+            ([0x01; 16], 64 * 1024 * 1024),
+            ([0x02; 16], 64 * 1024 * 1024),
+            ([0x03; 16], 1024),
+            ([0x04; 16], 1024),
+        ];
+        for (id, len) in specs {
+            let snapshot = RecoverySnapshot::try_new(RecoverySnapshotParts {
+                document_id: RecoveryDocumentId::new(id),
+                instance_id: RecoveryInstanceId::new(id),
+                revision: Revision::new(1),
+                created_at: RecoveryWallTime::from_unix_millis(1),
+                updated_at: RecoveryWallTime::from_unix_millis(2),
+                original_path: Vec::new(),
+                bom: Bom::Absent,
+                encoding: Encoding::Utf8,
+                selection: Selection::caret(0),
+                content: vec![b'x'; len],
+            })
+            .expect("snapshot");
+            store.persist(&snapshot)?;
+        }
+
+        let scan = store.scan_startup()?;
+        let offers = scan
+            .iter()
+            .filter(|entry| matches!(entry.disposition(), RecoveryScanDisposition::Offer(_)))
+            .count();
+        assert!(scan.byte_limit_reached());
+        assert_eq!(offers, 3);
         Ok(())
     }
 }

@@ -497,12 +497,32 @@ impl Document {
     }
 }
 
+const FINGERPRINT_BATCH_BYTES: usize = 32_768;
+
+fn feed_batched_chunks<'a>(
+    prefix: &[u8],
+    chunks: impl Iterator<Item = &'a str>,
+    mut sink: impl FnMut(&[u8]),
+) {
+    let mut batch = Vec::with_capacity(FINGERPRINT_BATCH_BYTES);
+    batch.extend_from_slice(prefix);
+    for chunk in chunks {
+        batch.extend_from_slice(chunk.as_bytes());
+        if batch.len() >= FINGERPRINT_BATCH_BYTES {
+            sink(&batch);
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        sink(&batch);
+    }
+}
+
 fn serialized_fingerprint(bom: Bom, rope: &Rope) -> ContentFingerprint {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(bom.as_bytes());
-    for chunk in rope.chunks() {
-        hasher.update(chunk.as_bytes());
-    }
+    feed_batched_chunks(bom.as_bytes(), rope.chunks(), |slice| {
+        hasher.update(slice);
+    });
     ContentFingerprint::new(*hasher.finalize().as_bytes())
 }
 
@@ -1020,5 +1040,57 @@ mod tests {
         assert_eq!(fs::read(&other_link)?, b"shared original");
         assert!(!document.is_dirty());
         Ok(())
+    }
+
+    #[test]
+    fn batched_fingerprint_matches_flat_hash_and_flushes_at_exact_batch_threshold() {
+        assert_eq!(FINGERPRINT_BATCH_BYTES, 32_768);
+        let text = "a".repeat(FINGERPRINT_BATCH_BYTES * 2 + 123);
+        let rope = Rope::from_str(&text);
+        let mut flat = Vec::with_capacity(3 + text.len());
+        flat.extend_from_slice(Bom::Utf8.as_bytes());
+        flat.extend_from_slice(text.as_bytes());
+
+        assert_eq!(
+            serialized_fingerprint(Bom::Utf8, &rope),
+            ContentFingerprint::from_bytes(&flat)
+        );
+
+        // Verify exact batching behavior: small chunks accumulate until reaching
+        // FINGERPRINT_BATCH_BYTES rather than flushing on every ~1 KiB rope chunk.
+        let mut flush_sizes = Vec::new();
+        let mut reassembled = Vec::new();
+        feed_batched_chunks(Bom::Utf8.as_bytes(), rope.chunks(), |slice| {
+            flush_sizes.push(slice.len());
+            reassembled.extend_from_slice(slice);
+        });
+        assert_eq!(reassembled, flat);
+        assert!(flush_sizes.len() <= 3);
+        assert!(flush_sizes[0] >= FINGERPRINT_BATCH_BYTES);
+
+        // Exact-threshold boundary tests with deterministic chunks kill `>=` vs `>` and `<`.
+        let half = "b".repeat(FINGERPRINT_BATCH_BYTES / 2);
+        let mut two_chunk_flushes = Vec::new();
+        feed_batched_chunks(
+            b"",
+            [half.as_str(), half.as_str(), "tail"].into_iter(),
+            |slice| {
+                two_chunk_flushes.push(slice.len());
+            },
+        );
+        assert_eq!(two_chunk_flushes, vec![FINGERPRINT_BATCH_BYTES, 4]);
+
+        let below = "c".repeat(FINGERPRINT_BATCH_BYTES - 1);
+        let mut below_flushes = Vec::new();
+        feed_batched_chunks(b"", [below.as_str(), "z"].into_iter(), |slice| {
+            below_flushes.push(slice.len());
+        });
+        assert_eq!(below_flushes, vec![FINGERPRINT_BATCH_BYTES]);
+
+        let mut single_below = Vec::new();
+        feed_batched_chunks(b"", std::iter::once(below.as_str()), |slice| {
+            single_below.push(slice.len());
+        });
+        assert_eq!(single_below, vec![FINGERPRINT_BATCH_BYTES - 1]);
     }
 }
