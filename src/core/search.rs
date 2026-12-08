@@ -3,15 +3,23 @@
 use regex::{Regex, RegexBuilder};
 use thiserror::Error;
 
-use super::edit::TextRange;
+use super::edit::{TextEdit, TextRange};
 /// Maximum UTF-8 byte length accepted for one literal query.
 pub const MAX_LITERAL_QUERY_BYTES: usize = 16_384;
 /// Maximum UTF-8 byte length accepted for one literal replacement.
 pub const MAX_LITERAL_REPLACEMENT_BYTES: usize = 16_384;
+/// Maximum number of individual changed matches emitted as per-match edits
+/// before collapsing into one minimal bounding-span replacement.
+pub const MAX_PER_MATCH_REPLACE_EDITS: usize = 65_536;
 const MAX_COMPILED_PATTERN_BYTES: usize = 4_194_304;
 const MAX_DFA_CACHE_BYTES: usize = 2_097_152;
 
 /// Whether literal matching distinguishes Unicode letter case.
+///
+/// Matching operates on raw UTF-8 source bytes without Unicode normalization
+/// (NFC and NFD spellings do not match each other). Case-insensitive matching
+/// uses Unicode simple (one-to-one) case folding, so multi-character folds
+/// such as `ß` vs `SS` are not treated as equal.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
 pub enum MatchCase {
     /// Match Unicode case exactly.
@@ -80,6 +88,39 @@ impl LiteralReplacement {
     }
 
     /// Returns the number of replaced non-overlapping matches.
+    pub const fn replacement_count(&self) -> usize {
+        self.replacement_count
+    }
+}
+
+/// A validated replacement scope together with minimal [`TextEdit`] deltas for
+/// constructing a compact [`super::edit::EditTransaction`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct LiteralReplacementPlan {
+    scoped_text: String,
+    edits: Vec<TextEdit>,
+    replacement_count: usize,
+}
+
+impl LiteralReplacementPlan {
+    /// Returns the full replacement text for the validated scope.
+    pub fn scoped_text(&self) -> &str {
+        &self.scoped_text
+    }
+
+    /// Returns the ordered non-overlapping edits in full-document byte offsets.
+    ///
+    /// Empty when every match inside the scope already equals the replacement.
+    pub fn edits(&self) -> &[TextEdit] {
+        &self.edits
+    }
+
+    /// Consumes the plan and returns its ordered edits.
+    pub fn into_edits(self) -> Vec<TextEdit> {
+        self.edits
+    }
+
+    /// Returns the total number of non-overlapping matches found in scope.
     pub const fn replacement_count(&self) -> usize {
         self.replacement_count
     }
@@ -233,12 +274,50 @@ impl LiteralSearch {
         replacement: &str,
         maximum_result_bytes: usize,
     ) -> Result<Option<LiteralReplacement>, SearchError> {
-        if replacement.len() > MAX_LITERAL_REPLACEMENT_BYTES {
-            return Err(SearchError::ReplacementTooLong {
-                actual: replacement.len(),
-                maximum: MAX_LITERAL_REPLACEMENT_BYTES,
-            });
-        }
+        let Some(plan) = self.replace_all_plan(source, scope, replacement, maximum_result_bytes)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(LiteralReplacement {
+            text: plan.scoped_text,
+            replacement_count: plan.replacement_count,
+        }))
+    }
+
+    /// Plans per-match [`TextEdit`]s and scoped replacement text inside one
+    /// validated source scope.
+    ///
+    /// Up to [`MAX_PER_MATCH_REPLACE_EDITS`] changed matches are emitted as
+    /// individual edits so undo retains only the matched and replacement bytes
+    /// rather than the entire span between the first and last match. Beyond
+    /// that ceiling the edits collapse into one minimal bounding-span edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation and resource errors as [`Self::replace_all`].
+    pub fn replace_all_plan(
+        &self,
+        source: &str,
+        scope: TextRange,
+        replacement: &str,
+        maximum_result_bytes: usize,
+    ) -> Result<Option<LiteralReplacementPlan>, SearchError> {
+        self.replace_all_plan_with_limit(
+            source,
+            scope,
+            replacement,
+            maximum_result_bytes,
+            MAX_PER_MATCH_REPLACE_EDITS,
+        )
+    }
+
+    fn measure_replace_all<'a>(
+        matcher: &Regex,
+        source: &'a str,
+        scope: TextRange,
+        replacement: &str,
+        maximum_result_bytes: usize,
+    ) -> Result<Option<(&'a str, usize, usize)>, SearchError> {
         let Some(segment) = source.get(scope.start()..scope.end()) else {
             return Err(SearchError::InvalidScope {
                 start: scope.start(),
@@ -246,10 +325,6 @@ impl LiteralSearch {
                 source_len: source.len(),
             });
         };
-        let Some(matcher) = self.matcher.as_ref() else {
-            return Ok(None);
-        };
-
         let mut replacement_count = 0_usize;
         let mut removed_bytes = 0_usize;
         for found in matcher.find_iter(segment) {
@@ -292,23 +367,92 @@ impl LiteralSearch {
                 maximum: maximum_result_bytes,
             });
         }
+        Ok(Some((segment, replacement_count, scoped_result_bytes)))
+    }
 
-        let mut text = String::new();
-        text.try_reserve_exact(scoped_result_bytes).map_err(|_| {
-            SearchError::AllocationUnavailable {
-                requested: scoped_result_bytes,
+    fn replace_all_plan_with_limit(
+        &self,
+        source: &str,
+        scope: TextRange,
+        replacement: &str,
+        maximum_result_bytes: usize,
+        per_match_limit: usize,
+    ) -> Result<Option<LiteralReplacementPlan>, SearchError> {
+        if replacement.len() > MAX_LITERAL_REPLACEMENT_BYTES {
+            return Err(SearchError::ReplacementTooLong {
+                actual: replacement.len(),
+                maximum: MAX_LITERAL_REPLACEMENT_BYTES,
+            });
+        }
+        let Some(matcher) = self.matcher.as_ref() else {
+            if source.get(scope.start()..scope.end()).is_none() {
+                return Err(SearchError::InvalidScope {
+                    start: scope.start(),
+                    end: scope.end(),
+                    source_len: source.len(),
+                });
             }
-        })?;
+            return Ok(None);
+        };
+        let Some((segment, replacement_count, scoped_result_bytes)) =
+            Self::measure_replace_all(matcher, source, scope, replacement, maximum_result_bytes)?
+        else {
+            return Ok(None);
+        };
+
+        let mut scoped_text = String::new();
+        scoped_text
+            .try_reserve_exact(scoped_result_bytes)
+            .map_err(|_| SearchError::AllocationUnavailable {
+                requested: scoped_result_bytes,
+            })?;
+        let mut edits = Vec::new();
+        let mut collapsed = false;
+        let mut first_changed: Option<(usize, usize)> = None;
+        let mut last_changed: Option<(usize, usize)> = None;
         let mut consumed = 0;
         for found in matcher.find_iter(segment) {
-            text.push_str(&segment[consumed..found.start()]);
-            text.push_str(replacement);
+            scoped_text.push_str(&segment[consumed..found.start()]);
+            let out_start = scoped_text.len();
+            scoped_text.push_str(replacement);
+            let out_end = scoped_text.len();
+            let found_slice = &segment[found.start()..found.end()];
+            if found_slice != replacement {
+                first_changed.get_or_insert_with(|| (found.start(), out_start));
+                last_changed = Some((found.end(), out_end));
+                if !collapsed {
+                    if edits.len() < per_match_limit {
+                        edits.push(TextEdit::replace(
+                            TextRange::new(
+                                scope.start() + found.start(),
+                                scope.start() + found.end(),
+                            ),
+                            replacement,
+                            found_slice,
+                        ));
+                    } else {
+                        edits.clear();
+                        collapsed = true;
+                    }
+                }
+            }
             consumed = found.end();
         }
-        text.push_str(&segment[consumed..]);
-        debug_assert_eq!(text.len(), scoped_result_bytes);
-        Ok(Some(LiteralReplacement {
-            text,
+        scoped_text.push_str(&segment[consumed..]);
+        debug_assert_eq!(scoped_text.len(), scoped_result_bytes);
+        if collapsed
+            && let (Some((src_start, out_start)), Some((src_end, out_end))) =
+                (first_changed, last_changed)
+        {
+            edits.push(TextEdit::replace(
+                TextRange::new(scope.start() + src_start, scope.start() + src_end),
+                &scoped_text[out_start..out_end],
+                &segment[src_start..src_end],
+            ));
+        }
+        Ok(Some(LiteralReplacementPlan {
+            scoped_text,
+            edits,
             replacement_count,
         }))
     }
@@ -589,5 +733,86 @@ mod tests {
                 maximum: MAX_LITERAL_REPLACEMENT_BYTES,
             }) if actual == MAX_LITERAL_REPLACEMENT_BYTES + 1
         ));
+    }
+
+    #[test]
+    fn replace_all_plan_emits_compact_per_match_edits_for_sparse_matches() {
+        use crate::core::document::Document;
+        use crate::core::edit::{EditOrigin, EditTimestamp, EditTransaction, Selection};
+
+        let middle = ".".repeat(100_000);
+        let source = format!("prefix alpha{middle}ALPHA suffix");
+        let scope = TextRange::new(7, source.len() - 7);
+        let search = LiteralSearch::new("alpha", MatchCase::Insensitive).expect("compile");
+        let plan = search
+            .replace_all_plan(&source, scope, "omega", MAX_DOCUMENT_BYTES)
+            .expect("valid plan")
+            .expect("two matches");
+
+        assert_eq!(plan.replacement_count(), 2);
+        assert_eq!(plan.edits().len(), 2);
+        assert_eq!(plan.edits()[0].range(), TextRange::new(7, 12));
+        assert_eq!(plan.edits()[0].removed(), "alpha");
+        assert_eq!(plan.edits()[0].inserted(), "omega");
+        assert_eq!(
+            plan.edits()[1].range(),
+            TextRange::new(12 + middle.len(), 17 + middle.len())
+        );
+        assert_eq!(plan.edits()[1].removed(), "ALPHA");
+        assert_eq!(plan.edits()[1].inserted(), "omega");
+
+        let mut doc = Document::from_bytes(source.as_bytes()).expect("load");
+        let tx = EditTransaction::new(
+            doc.revision(),
+            plan.into_edits(),
+            Selection::caret(0),
+            Selection::caret(0),
+            EditOrigin::Replace,
+            EditTimestamp::default(),
+        );
+        // Retaining only the two 5-byte matches + 5-byte replacements uses 20 bytes
+        // instead of ~200 KiB for the bounding span.
+        assert_eq!(tx.retained_bytes(), 20);
+        let applied = doc.apply_transaction(&tx).expect("apply per-match edits");
+        assert_eq!(
+            doc.rope().to_string(),
+            format!("prefix omega{middle}omega suffix")
+        );
+        doc.apply_transaction(applied.inverse())
+            .expect("undo per-match edits");
+        assert_eq!(doc.rope().to_string(), source);
+    }
+
+    #[test]
+    fn replace_all_plan_skips_unchanged_matches_and_collapses_beyond_limit() {
+        let search = LiteralSearch::new("aa", MatchCase::Insensitive).expect("compile");
+        let unchanged = search
+            .replace_all_plan("aa bb aa", TextRange::new(0, 8), "aa", MAX_DOCUMENT_BYTES)
+            .expect("valid")
+            .expect("matches exist");
+        assert_eq!(unchanged.replacement_count(), 2);
+        assert_eq!(unchanged.edits(), []);
+
+        // Exact limit stays per-match; one above limit collapses to one bounding span.
+        // Leading unchanged bytes inside `scope` ensure `src_start > 0`.
+        let source = "prefix ..AA--aa--AA--AA.. suffix";
+        let scope = TextRange::new(7, source.len() - 7);
+        let at_limit = search
+            .replace_all_plan_with_limit(source, scope, "aa", MAX_DOCUMENT_BYTES, 3)
+            .expect("valid")
+            .expect("matches");
+        assert_eq!(at_limit.replacement_count(), 4);
+        assert_eq!(at_limit.edits().len(), 3);
+        assert_eq!(at_limit.scoped_text(), "..aa--aa--aa--aa..");
+
+        let above_limit = search
+            .replace_all_plan_with_limit(source, scope, "aa", MAX_DOCUMENT_BYTES, 2)
+            .expect("valid")
+            .expect("matches");
+        assert_eq!(above_limit.replacement_count(), 4);
+        assert_eq!(above_limit.edits().len(), 1);
+        assert_eq!(above_limit.edits()[0].range(), TextRange::new(9, 23));
+        assert_eq!(above_limit.edits()[0].removed(), "AA--aa--AA--AA");
+        assert_eq!(above_limit.edits()[0].inserted(), "aa--aa--aa--aa");
     }
 }

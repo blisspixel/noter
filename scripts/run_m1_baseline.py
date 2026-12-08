@@ -202,6 +202,119 @@ def summarize_nanoseconds(samples: list[int]) -> dict[str, int]:
     }
 
 
+def _binomial_cdf(k: int, n: int, p: float) -> float:
+    """Return P(Bin(n, p) <= k) using log-gamma terms to avoid overflow."""
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    log_n_fact = math.lgamma(n + 1)
+    total = 0.0
+    for i in range(k + 1):
+        log_term = (
+            log_n_fact
+            - math.lgamma(i + 1)
+            - math.lgamma(n - i + 1)
+            + i * log_p
+            + (n - i) * log_q
+        )
+        total += math.exp(log_term)
+    return total
+
+
+def clopper_pearson_upper(
+    exceedances: int, sample_count: int, alpha: float = 0.05
+) -> float:
+    """Return the exact one-sided (1 - alpha) Clopper-Pearson upper tail bound."""
+    if (
+        isinstance(exceedances, bool)
+        or isinstance(sample_count, bool)
+        or not isinstance(exceedances, int)
+        or not isinstance(sample_count, int)
+        or sample_count <= 0
+        or not 0 <= exceedances <= sample_count
+    ):
+        raise ValueError("exceedances must satisfy 0 <= k <= n with integer n >= 1")
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be finite and strictly inside (0, 1)")
+    if exceedances == sample_count:
+        return 1.0
+    if exceedances == 0:
+        return 1.0 - (alpha ** (1.0 / sample_count))
+    low = 0.0
+    high = 1.0
+    for _ in range(64):
+        mid = 0.5 * (low + high)
+        if _binomial_cdf(exceedances, sample_count, mid) > alpha:
+            low = mid
+        else:
+            high = mid
+    return high
+
+
+def binomial_gate_sample_size(
+    percentile: float, max_exceedances: int = 0, alpha: float = 0.05
+) -> int:
+    """Return the smallest n certifying true quantile <= budget at confidence 1 - alpha."""
+    if (
+        isinstance(percentile, bool)
+        or not math.isfinite(percentile)
+        or not 0.0 < percentile < 1.0
+    ):
+        raise ValueError("percentile must be finite and strictly inside (0, 1)")
+    if (
+        isinstance(max_exceedances, bool)
+        or not isinstance(max_exceedances, int)
+        or max_exceedances < 0
+    ):
+        raise ValueError("max_exceedances must be a non-negative integer")
+    if isinstance(alpha, bool) or not math.isfinite(alpha) or not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be finite and strictly inside (0, 1)")
+    target_tail = 1.0 - percentile
+    if max_exceedances == 0:
+        return math.ceil(math.log(alpha) / math.log(percentile))
+    low = max_exceedances + 1
+    high = max(low * 2, math.ceil(math.log(alpha) / math.log(percentile)) * 2)
+    while clopper_pearson_upper(max_exceedances, high, alpha) > target_tail:
+        low = high + 1
+        high *= 2
+    while low < high:
+        mid = (low + high) // 2
+        if clopper_pearson_upper(max_exceedances, mid, alpha) <= target_tail:
+            high = mid
+        else:
+            low = mid + 1
+    return low
+
+
+def evaluate_latency_gate(
+    samples: list[int],
+    budget_ns: int,
+    percentile: float,
+    alpha: float = 0.05,
+) -> dict[str, object]:
+    """Evaluate a latency budget using exact Clopper-Pearson tail certification."""
+    if isinstance(budget_ns, bool) or not isinstance(budget_ns, int) or budget_ns <= 0:
+        raise ValueError("budget_ns must be a positive integer")
+    observed_ns = nearest_rank(samples, percentile)
+    n = len(samples)
+    exceedances = sum(1 for sample in samples if sample > budget_ns)
+    upper_tail_bound = clopper_pearson_upper(exceedances, n, alpha)
+    target_tail = 1.0 - percentile
+    return {
+        "sample_count": n,
+        "budget_ns": budget_ns,
+        "percentile": percentile,
+        "alpha": alpha,
+        "nearest_rank_index": math.ceil(percentile * n),
+        "nearest_rank_ns": observed_ns,
+        "exceedances": exceedances,
+        "upper_tail_bound": upper_tail_bound,
+        "certified": upper_tail_bound <= target_tail,
+        "required_zero_exceedance_samples": binomial_gate_sample_size(
+            percentile, 0, alpha
+        ),
+    }
+
+
 def corpus_sizes(scale: str) -> tuple[int, int]:
     """Return the ordinary and large corpus sizes for one evidence class."""
     if scale == "full":

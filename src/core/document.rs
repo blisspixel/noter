@@ -12,10 +12,56 @@ use super::limits::MAX_DOCUMENT_BYTES;
 use super::line_endings::LineEndingProfile;
 use super::revision::Revision;
 use super::save::{
-    ContentFingerprint, FileObservation, SaveOutcome, SaveSnapshot, SaveStage, TargetExpectation,
-    TargetState, save_snapshot,
+    FileObservation, SaveOutcome, SaveSnapshot, SaveStage, TargetExpectation, TargetState,
+    save_snapshot,
 };
 use super::text_format::{Bom, Encoding};
+
+/// Copy-on-write snapshot of the last committed rope paired with exact
+/// untouched prefix/suffix byte counts so dirty checks compare only the
+/// touched span `[untouched_prefix, len - untouched_suffix)`.
+struct SavedBaseline {
+    rope: Rope,
+    untouched_prefix: usize,
+    untouched_suffix: usize,
+}
+
+impl SavedBaseline {
+    fn exact(rope: &Rope) -> Self {
+        let len = rope.len_bytes();
+        Self {
+            rope: rope.clone(),
+            untouched_prefix: len,
+            untouched_suffix: len,
+        }
+    }
+
+    fn note_edit(&mut self, edit_start: usize, edit_end: usize, len_before: usize) {
+        self.untouched_prefix = self.untouched_prefix.min(edit_start);
+        self.untouched_suffix = self.untouched_suffix.min(len_before - edit_end);
+    }
+
+    const fn reset_untouched(&mut self, len: usize) {
+        self.untouched_prefix = len;
+        self.untouched_suffix = len;
+    }
+
+    fn matches(&self, current: &Rope) -> bool {
+        let len = current.len_bytes();
+        if self.rope.len_bytes() != len {
+            return false;
+        }
+        let start = self.untouched_prefix;
+        let end = len.saturating_sub(self.untouched_suffix);
+        start >= end || self.rope.byte_slice(start..end) == current.byte_slice(start..end)
+    }
+
+    #[cfg(test)]
+    const fn touched_span_bytes(&self, current_len: usize) -> usize {
+        let end = current_len.saturating_sub(self.untouched_suffix);
+        end.saturating_sub(self.untouched_prefix)
+    }
+}
 
 /// The authoritative text and file metadata for one open document.
 pub struct Document {
@@ -30,15 +76,10 @@ pub struct Document {
     /// Optional on-disk UTF-8 byte-order mark.
     bom: Bom,
     revision: Revision,
-    /// Fingerprint of the serialized content, or `None` when its length
-    /// differs from the saved baseline. Content of another length is dirty
-    /// by definition, and hashing the whole document on every keystroke
-    /// would dominate edit latency.
-    content_fingerprint: Option<ContentFingerprint>,
-    saved_content_fingerprint: ContentFingerprint,
-    /// Serialized length of the saved baseline, or `None` when no content
-    /// can match it.
-    saved_serialized_len: Option<usize>,
+    /// Exact saved rope baseline for O(touched span) dirty detection, or `None`
+    /// when recovered content must remain dirty until explicitly saved.
+    saved_baseline: Option<SavedBaseline>,
+    dirty: bool,
     saved_target: Option<TargetExpectation>,
 }
 
@@ -84,17 +125,17 @@ impl PreparedSaveAs {
 impl Document {
     /// Creates an empty, clean, untitled document using the platform convention.
     pub fn new() -> Self {
-        let fingerprint = ContentFingerprint::from_bytes(b"");
+        let rope = Rope::new();
+        let saved_baseline = Some(SavedBaseline::exact(&rope));
         Self {
-            rope: Rope::new(),
+            rope,
             path: None,
             line_endings: LineEndingProfile::detect(""),
             encoding: Encoding::Utf8,
             bom: Bom::Absent,
             revision: Revision::INITIAL,
-            content_fingerprint: Some(fingerprint),
-            saved_content_fingerprint: fingerprint,
-            saved_serialized_len: Some(0),
+            saved_baseline,
+            dirty: false,
             saved_target: None,
         }
     }
@@ -133,18 +174,18 @@ impl Document {
         }
         let (bom, content) = Bom::split_utf8(bytes);
         let text = std::str::from_utf8(content)?;
-        let fingerprint = ContentFingerprint::from_bytes(bytes);
+        let rope = Rope::from_str(text);
+        let saved_baseline = Some(SavedBaseline::exact(&rope));
 
         Ok(Self {
-            rope: Rope::from_str(text),
+            rope,
             path: None,
             line_endings: LineEndingProfile::detect(text),
             encoding: Encoding::Utf8,
             bom,
             revision: Revision::INITIAL,
-            content_fingerprint: Some(fingerprint),
-            saved_content_fingerprint: fingerprint,
-            saved_serialized_len: Some(bytes.len()),
+            saved_baseline,
+            dirty: false,
             saved_target: None,
         })
     }
@@ -212,21 +253,18 @@ impl Document {
     ///
     /// Revisions remain monotonic through Undo and Redo, so dirty identity is
     /// tracked independently from revision identity.
-    pub fn is_dirty(&self) -> bool {
-        self.content_fingerprint != Some(self.saved_content_fingerprint)
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
     }
 
     /// Marks recovered crash-recovery content as dirty without changing bytes.
     ///
     /// Restored work must never appear clean until the user saves (FR-066). A
-    /// load from recovery bytes would otherwise match the saved fingerprint and
+    /// load from recovery bytes would otherwise match the saved baseline and
     /// suppress the dirty prompt and recovery scheduling.
     pub fn mark_recovered_dirty(&mut self) {
-        // Sentinel baseline cannot match a real document fingerprint in practice
-        // and is not a committed path; Save establishes a true saved baseline.
-        self.saved_content_fingerprint =
-            ContentFingerprint::from_bytes(b"\0noter-recovery-unsaved-baseline");
-        self.saved_serialized_len = None;
+        self.saved_baseline = None;
+        self.dirty = true;
         self.saved_target = None;
     }
 
@@ -311,21 +349,31 @@ impl Document {
     ) -> Result<AppliedTransaction, EditError> {
         let (replacement, applied) =
             transaction.apply_to(&self.rope, self.revision, self.maximum_text_bytes())?;
+        let len_before = self.rope.len_bytes();
         if let (Some(first), Some(last)) = (transaction.edits().first(), transaction.edits().last())
         {
+            let before_start = first.range().start();
             let before_end = last.range().end();
-            let after_end = before_end + replacement.len_bytes() - self.rope.len_bytes();
+            let after_end = before_end + replacement.len_bytes() - len_before;
             self.line_endings = self.line_endings.after_edit(
                 &self.rope,
                 &replacement,
-                first.range().start(),
+                before_start,
                 before_end,
                 after_end,
             );
+            if let Some(baseline) = self.saved_baseline.as_mut() {
+                baseline.note_edit(before_start, before_end, len_before);
+                self.dirty = !baseline.matches(&replacement);
+                if !self.dirty {
+                    baseline.reset_untouched(replacement.len_bytes());
+                }
+            } else {
+                self.dirty = true;
+            }
         }
         self.rope = replacement;
         self.revision = applied.revision();
-        self.content_fingerprint = self.fingerprint_if_saved_length();
         Ok(applied)
     }
 
@@ -471,12 +519,8 @@ impl Document {
         } = &outcome
             && *revision == self.revision
         {
-            let fingerprint = self
-                .content_fingerprint
-                .unwrap_or_else(|| serialized_fingerprint(self.bom, &self.rope));
-            self.content_fingerprint = Some(fingerprint);
-            self.saved_content_fingerprint = fingerprint;
-            self.saved_serialized_len = Some(self.serialized_len());
+            self.saved_baseline = Some(SavedBaseline::exact(&self.rope));
+            self.dirty = false;
             self.saved_target = Some(TargetExpectation::Existing(*observation));
             if adopt_path {
                 self.path = Some(path);
@@ -484,46 +528,6 @@ impl Document {
         }
         outcome
     }
-}
-
-impl Document {
-    fn serialized_len(&self) -> usize {
-        self.bom.as_bytes().len() + self.rope.len_bytes()
-    }
-
-    fn fingerprint_if_saved_length(&self) -> Option<ContentFingerprint> {
-        (self.saved_serialized_len == Some(self.serialized_len()))
-            .then(|| serialized_fingerprint(self.bom, &self.rope))
-    }
-}
-
-const FINGERPRINT_BATCH_BYTES: usize = 32_768;
-
-fn feed_batched_chunks<'a>(
-    prefix: &[u8],
-    chunks: impl Iterator<Item = &'a str>,
-    mut sink: impl FnMut(&[u8]),
-) {
-    let mut batch = Vec::with_capacity(FINGERPRINT_BATCH_BYTES);
-    batch.extend_from_slice(prefix);
-    for chunk in chunks {
-        batch.extend_from_slice(chunk.as_bytes());
-        if batch.len() >= FINGERPRINT_BATCH_BYTES {
-            sink(&batch);
-            batch.clear();
-        }
-    }
-    if !batch.is_empty() {
-        sink(&batch);
-    }
-}
-
-fn serialized_fingerprint(bom: Bom, rope: &Rope) -> ContentFingerprint {
-    let mut hasher = blake3::Hasher::new();
-    feed_batched_chunks(bom.as_bytes(), rope.chunks(), |slice| {
-        hasher.update(slice);
-    });
-    ContentFingerprint::new(*hasher.finalize().as_bytes())
 }
 
 const fn require_hard_link_confirmation(
@@ -665,14 +669,35 @@ mod tests {
         edit(&mut document, "abcd");
         assert!(document.is_dirty());
         assert_eq!(
-            document.content_fingerprint, None,
-            "another length is not hashed"
+            document
+                .saved_baseline
+                .as_ref()
+                .expect("baseline exists")
+                .touched_span_bytes(document.rope().len_bytes()),
+            1,
+            "only the appended byte is in the touched span"
         );
         edit(&mut document, "abd");
         assert!(document.is_dirty(), "same length, different bytes");
-        assert!(document.content_fingerprint.is_some());
+        assert_eq!(
+            document
+                .saved_baseline
+                .as_ref()
+                .expect("baseline exists")
+                .touched_span_bytes(document.rope().len_bytes()),
+            1
+        );
         edit(&mut document, "abc");
         assert!(!document.is_dirty());
+        assert_eq!(
+            document
+                .saved_baseline
+                .as_ref()
+                .expect("baseline exists")
+                .touched_span_bytes(document.rope().len_bytes()),
+            0,
+            "returning to exact saved bytes resets the touched span"
+        );
 
         document.mark_recovered_dirty();
         assert!(document.is_dirty());
@@ -1043,54 +1068,55 @@ mod tests {
     }
 
     #[test]
-    fn batched_fingerprint_matches_flat_hash_and_flushes_at_exact_batch_threshold() {
-        assert_eq!(FINGERPRINT_BATCH_BYTES, 32_768);
-        let text = "a".repeat(FINGERPRINT_BATCH_BYTES * 2 + 123);
-        let rope = Rope::from_str(&text);
-        let mut flat = Vec::with_capacity(3 + text.len());
-        flat.extend_from_slice(Bom::Utf8.as_bytes());
-        flat.extend_from_slice(text.as_bytes());
+    fn touched_span_dirty_detection_matches_full_comparison_across_random_edits() {
+        let initial = "alpha beta café 世 gamma delta\n";
+        let mut document = Document::from_bytes(initial.as_bytes()).expect("valid utf8");
+        let saved = initial.to_owned();
+        let alphabet = ["a", "b", "é", "世", "\n", "\r\n", ""];
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
+        let next_rand = |state: &mut u64| -> usize {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            usize::try_from(*state).unwrap_or(0)
+        };
 
-        assert_eq!(
-            serialized_fingerprint(Bom::Utf8, &rope),
-            ContentFingerprint::from_bytes(&flat)
-        );
-
-        // Verify exact batching behavior: small chunks accumulate until reaching
-        // FINGERPRINT_BATCH_BYTES rather than flushing on every ~1 KiB rope chunk.
-        let mut flush_sizes = Vec::new();
-        let mut reassembled = Vec::new();
-        feed_batched_chunks(Bom::Utf8.as_bytes(), rope.chunks(), |slice| {
-            flush_sizes.push(slice.len());
-            reassembled.extend_from_slice(slice);
-        });
-        assert_eq!(reassembled, flat);
-        assert!(flush_sizes.len() <= 3);
-        assert!(flush_sizes[0] >= FINGERPRINT_BATCH_BYTES);
-
-        // Exact-threshold boundary tests with deterministic chunks kill `>=` vs `>` and `<`.
-        let half = "b".repeat(FINGERPRINT_BATCH_BYTES / 2);
-        let mut two_chunk_flushes = Vec::new();
-        feed_batched_chunks(
-            b"",
-            [half.as_str(), half.as_str(), "tail"].into_iter(),
-            |slice| {
-                two_chunk_flushes.push(slice.len());
-            },
-        );
-        assert_eq!(two_chunk_flushes, vec![FINGERPRINT_BATCH_BYTES, 4]);
-
-        let below = "c".repeat(FINGERPRINT_BATCH_BYTES - 1);
-        let mut below_flushes = Vec::new();
-        feed_batched_chunks(b"", [below.as_str(), "z"].into_iter(), |slice| {
-            below_flushes.push(slice.len());
-        });
-        assert_eq!(below_flushes, vec![FINGERPRINT_BATCH_BYTES]);
-
-        let mut single_below = Vec::new();
-        feed_batched_chunks(b"", std::iter::once(below.as_str()), |slice| {
-            single_below.push(slice.len());
-        });
-        assert_eq!(single_below, vec![FINGERPRINT_BATCH_BYTES - 1]);
+        for step in 0..5_000 {
+            let current = document.rope().to_string();
+            let boundaries: Vec<usize> = current
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(current.len()))
+                .collect();
+            let i = next_rand(&mut rng) % boundaries.len();
+            let j = next_rand(&mut rng) % boundaries.len();
+            let (start, end) = if i <= j {
+                (boundaries[i], boundaries[j])
+            } else {
+                (boundaries[j], boundaries[i])
+            };
+            let insertion = if step % 25 == 0 {
+                saved.as_str()
+            } else {
+                alphabet[next_rand(&mut rng) % alphabet.len()]
+            };
+            let mut next_text = String::with_capacity(current.len() + insertion.len());
+            if step % 25 == 0 {
+                next_text.push_str(&saved);
+            } else {
+                next_text.push_str(&current[..start]);
+                next_text.push_str(insertion);
+                next_text.push_str(&current[end..]);
+            }
+            if next_text.len() > 256 {
+                next_text.truncate(next_text.floor_char_boundary(64));
+            }
+            let _ = document.replace_text(&next_text).expect("replace succeeds");
+            assert_eq!(
+                document.is_dirty(),
+                *document.rope() != saved.as_str(),
+                "dirty mismatch at step {step}"
+            );
+        }
     }
 }

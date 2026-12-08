@@ -40,7 +40,9 @@ use noter::core::fs_storage::{
     remove_verified_retained_siblings, retained_sibling_removal_message,
 };
 use noter::core::limits::MAX_DOCUMENT_BYTES;
-use noter::core::line_endings::{logical_lines, normalize_inserted_text};
+#[cfg(test)]
+use noter::core::line_endings::logical_lines;
+use noter::core::line_endings::normalize_inserted_text;
 use noter::core::navigation::{
     LineNavigationError, MoveDirection, MoveUnit, line_start_offset, move_caret,
 };
@@ -271,6 +273,7 @@ pub struct TuiSession {
     document_serial: u64,
     word_count: WordCountTracker,
     word_count_label: Option<String>,
+    line_table_cache: std::cell::RefCell<Option<(u64, Revision, std::rc::Rc<LineTable>)>>,
 }
 
 impl TuiSession {
@@ -341,6 +344,7 @@ impl TuiSession {
             document_serial: 0,
             word_count: WordCountTracker::default(),
             word_count_label: None,
+            line_table_cache: std::cell::RefCell::new(None),
         };
         session.sync_word_count(Instant::now());
         if options.initial_path.is_some() {
@@ -353,6 +357,20 @@ impl TuiSession {
             session.recovery_unavailable_hint = Some(session.recovery.unavailable_message());
         }
         Ok(session)
+    }
+
+    /// Returns a revision-cached line table built directly from rope chunks
+    /// without materializing a contiguous full-document `String`.
+    fn line_table(&self) -> std::rc::Rc<LineTable> {
+        let key = (self.document_serial, self.document.revision());
+        if let Some((serial, rev, table)) = self.line_table_cache.borrow().as_ref()
+            && (*serial, *rev) == key
+        {
+            return std::rc::Rc::clone(table);
+        }
+        let built = std::rc::Rc::new(LineTable::from_rope(self.document.rope()));
+        *self.line_table_cache.borrow_mut() = Some((key.0, key.1, std::rc::Rc::clone(&built)));
+        built
     }
 
     /// Updates the cached status-bar word count and reports whether the label changed.
@@ -585,6 +603,12 @@ impl TuiSession {
         match self.document.apply_transaction(&transaction) {
             Ok(applied) => {
                 self.caret_byte = caret_after;
+                self.word_count.apply_transaction(
+                    self.document_serial,
+                    self.document.revision(),
+                    self.document.rope(),
+                    &transaction,
+                );
                 if self.history.record(applied)
                     == HistoryRecordOutcome::ClearedForOversizedTransaction
                 {
@@ -657,16 +681,21 @@ impl TuiSession {
 
     /// Cuts the current line to the internal clipboard (^K).
     pub fn cut_line(&mut self) {
-        let text = self.text();
-        if text.is_empty() {
+        let len = self.document.rope().len_bytes();
+        if len == 0 {
             return;
         }
-        let table = LineTable::new(&text);
-        let span = table.line(table.line_of(self.caret_byte.min(text.len())));
+        let table = self.line_table();
+        let span = table.line(table.line_of(self.caret_byte.min(len)));
         let (start, next_start) = (span.start, span.next);
+        let cut = self
+            .document
+            .rope()
+            .byte_slice(start..next_start)
+            .to_string();
 
         if self.replace_range(start..next_start, "", start, EditOrigin::Programmatic) {
-            text[start..next_start].clone_into(&mut self.clipboard);
+            self.clipboard = cut;
             self.set_status("Cut 1 line to clipboard");
         }
     }
@@ -1435,9 +1464,9 @@ impl TuiSession {
         if !self.follow_caret {
             return;
         }
-        let text = self.text();
-        let table = LineTable::new(&text);
-        let (line, column) = table.caret(&text, self.caret_byte.min(text.len()));
+        let rope = self.document.rope();
+        let table = self.line_table();
+        let (line, column) = table.caret_in_rope(rope, self.caret_byte.min(rope.len_bytes()));
         let height = viewport_height(rows);
         let width = (cols as usize)
             .saturating_sub(text_offset(table.len()))
@@ -1500,6 +1529,7 @@ struct LineTable {
 }
 
 impl LineTable {
+    #[cfg(test)]
     fn new(text: &str) -> Self {
         let mut spans = Vec::new();
         let mut start = 0;
@@ -1522,6 +1552,49 @@ impl LineTable {
         Self { spans }
     }
 
+    /// Builds a line table directly over `rope` bytes (splitting strictly on
+    /// LF, CRLF, and CR) without allocating a contiguous full-document `String`.
+    fn from_rope(rope: &ropey::Rope) -> Self {
+        let total = rope.len_bytes();
+        let mut spans = Vec::new();
+        let mut start = 0_usize;
+        let mut open_final_line = true;
+        let mut bytes = rope.bytes().enumerate().peekable();
+        while let Some((index, byte)) = bytes.next() {
+            let next = match byte {
+                b'\r' if matches!(bytes.peek(), Some((_, b'\n'))) => {
+                    let _ = bytes.next();
+                    index + 2
+                }
+                b'\r' | b'\n' => index + 1,
+                _ => continue,
+            };
+            spans.push(LineSpan {
+                start,
+                end: index,
+                next,
+            });
+            start = next;
+            open_final_line = true;
+        }
+        if start < total {
+            spans.push(LineSpan {
+                start,
+                end: total,
+                next: total,
+            });
+            open_final_line = false;
+        }
+        if open_final_line {
+            spans.push(LineSpan {
+                start: total,
+                end: total,
+                next: total,
+            });
+        }
+        Self { spans }
+    }
+
     const fn len(&self) -> usize {
         self.spans.len()
     }
@@ -1538,14 +1611,12 @@ impl LineTable {
             .saturating_sub(1)
     }
 
-    /// Returns the caret's line index and display column.
-    fn caret(&self, text: &str, offset: usize) -> (usize, usize) {
+    /// Returns the caret's line index and display column without copying the whole rope.
+    fn caret_in_rope(&self, rope: &ropey::Rope, offset: usize) -> (usize, usize) {
         let index = self.line_of(offset);
         let span = self.spans[index];
-        let column = column_of(
-            &text[span.start..span.end],
-            offset.min(span.end) - span.start,
-        );
+        let line_text = rope.byte_slice(span.start..span.end).to_string();
+        let column = column_of(&line_text, offset.min(span.end) - span.start);
         (index, column)
     }
 }
@@ -1759,19 +1830,19 @@ fn prompt_parts(session: &TuiSession) -> Option<(String, &str, &'static str)> {
 /// The text one frame draws, its lines, and where the caret is.
 struct Frame<'a> {
     session: &'a TuiSession,
-    text: &'a str,
-    table: LineTable,
+    table: std::rc::Rc<LineTable>,
     caret_line: usize,
     caret_column: usize,
 }
 
 impl<'a> Frame<'a> {
-    fn new(session: &'a TuiSession, text: &'a str) -> Self {
-        let table = LineTable::new(text);
-        let (caret_line, caret_column) = table.caret(text, session.caret_byte.min(text.len()));
+    fn new(session: &'a TuiSession) -> Self {
+        let rope = session.document.rope();
+        let table = session.line_table();
+        let (caret_line, caret_column) =
+            table.caret_in_rope(rope, session.caret_byte.min(rope.len_bytes()));
         Self {
             session,
-            text,
             table,
             caret_line,
             caret_column,
@@ -1783,11 +1854,9 @@ impl<'a> Frame<'a> {
 /// search highlights, from the session's scroll position.
 fn push_viewport(out: &mut String, frame: &Frame<'_>, columns: usize, height: usize, paint: Paint) {
     let &Frame {
-        session,
-        text,
-        ref table,
-        ..
+        session, ref table, ..
     } = frame;
+    let rope = session.document.rope();
     let offset = text_offset(table.len());
     let digits = offset - 4;
     let text_width = columns.saturating_sub(offset);
@@ -1799,22 +1868,22 @@ fn push_viewport(out: &mut String, frame: &Frame<'_>, columns: usize, height: us
         let index = session.scroll_row + row;
         if index < table.len() {
             let span = table.line(index);
-            let line = &text[span.start..span.end];
+            let line = rope.byte_slice(span.start..span.end).to_string();
             paint.open(out, Role::Muted);
             let _ = write!(out, " {:>digits$} │ ", index + 1);
             let mut spans = if session.view == DocumentView::Markdown {
-                markdown_spans(line)
+                markdown_spans(&line)
             } else {
                 Vec::new()
             };
             if let Some(search) = &search {
                 spans.extend(
                     search
-                        .ranges(line)
+                        .ranges(&line)
                         .map(|range| (range.start()..range.end(), Style::Match)),
                 );
             }
-            push_line_window(out, line, session.scroll_col, text_width, &spans, paint);
+            push_line_window(out, &line, session.scroll_col, text_width, &spans, paint);
         } else {
             paint.open(out, Role::Muted);
             out.push_str(&fit_line(&format!(" {:>digits$} ", "~"), columns));
@@ -1836,11 +1905,11 @@ const fn tone_role(tone: StatusTone) -> Role {
 fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
     let &Frame {
         session,
-        text,
         ref table,
         caret_line,
         caret_column,
     } = frame;
+    let byte_len = session.document.rope().len_bytes();
     if let Some((label, input, hint)) = prompt_parts(session) {
         return (format!("{label}{input}{hint}"), Role::BarStrong);
     }
@@ -1861,7 +1930,7 @@ fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
             caret_line + 1,
             caret_column + 1,
             words,
-            text.len(),
+            byte_len,
             table.len(),
             session.document.encoding().status_label(),
             session.document.line_endings().status_label()
@@ -1875,7 +1944,7 @@ fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
             " Ln {}, Col {}  │  {} B  │  {} L  │  {}  │  {} ",
             caret_line + 1,
             caret_column + 1,
-            text.len(),
+            byte_len,
             table.len(),
             session.document.encoding().status_label(),
             session.document.line_endings().status_label()
@@ -1908,8 +1977,7 @@ pub fn render_frame(session: &TuiSession, cols: u16, rows: u16) -> String {
         return save_warnings::render(session, cols, rows, paint);
     }
 
-    let text = session.text();
-    let frame = Frame::new(session, &text);
+    let frame = Frame::new(session);
     let (caret_line, caret_column) = (frame.caret_line, frame.caret_column);
     let offset = text_offset(frame.table.len());
     let text_width = columns.saturating_sub(offset);
@@ -2826,7 +2894,7 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
             }
             TuiMouseEvent::ScrollDown { .. } => {
                 session.follow_caret = false;
-                let last_line = LineTable::new(&session.text()).len() - 1;
+                let last_line = session.line_table().len() - 1;
                 session.scroll_row = (session.scroll_row + 3).min(last_line);
             }
             TuiMouseEvent::Press { col, row } => {
@@ -2834,13 +2902,16 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                 if (first_text_row..first_text_row + viewport_height(rows))
                     .contains(&usize::from(row))
                 {
-                    let text = session.text();
-                    let table = LineTable::new(&text);
+                    let table = session.line_table();
                     let span = table.line(session.scroll_row + usize::from(row) - first_text_row);
+                    let line_text = session
+                        .document
+                        .rope()
+                        .byte_slice(span.start..span.end)
+                        .to_string();
                     let column = session.scroll_col
                         + usize::from(col).saturating_sub(text_offset(table.len()) + 1);
-                    session.caret_byte =
-                        span.start + offset_at_column(&text[span.start..span.end], column);
+                    session.caret_byte = span.start + offset_at_column(&line_text, column);
                     session.follow_caret = true;
                 } else if let Some(command) = legend_command(row, col, rows, usize::from(cols)) {
                     apply_legend_command(session, command);
@@ -6076,5 +6147,50 @@ mod tests {
         assert!(narrow.contains("Ln 3, Col 17"));
         assert!(narrow.contains("UTF-8"));
         assert!(narrow.contains("LF"));
+    }
+
+    #[test]
+    fn rope_line_table_matches_string_table_and_caches_per_revision() {
+        for sample in [
+            "",
+            "single",
+            "a\nb\n",
+            "a\r\nb\r\nc",
+            "mixed\r\nline\rthree\nfour\r",
+            "café\n世界\r\nemoji\r",
+            "\n\r\n\r",
+        ] {
+            let from_str = LineTable::new(sample);
+            let rope = ropey::Rope::from_str(sample);
+            let from_rope = LineTable::from_rope(&rope);
+            assert_eq!(
+                from_rope.len(),
+                from_str.len(),
+                "len mismatch for {sample:?}"
+            );
+            for idx in 0..from_str.len() {
+                assert_eq!(
+                    from_rope.line(idx),
+                    from_str.line(idx),
+                    "span {idx} mismatch for {sample:?}"
+                );
+            }
+        }
+
+        let mut session = untitled();
+        session.insert_str("first\nsecond\n");
+        let first_rc = session.line_table();
+        let second_rc = session.line_table();
+        assert!(
+            std::rc::Rc::ptr_eq(&first_rc, &second_rc),
+            "repeated queries on the same revision must reuse the cached LineTable"
+        );
+        session.insert_str("third");
+        let after_edit = session.line_table();
+        assert!(
+            !std::rc::Rc::ptr_eq(&first_rc, &after_edit),
+            "editing the document must refresh the cached LineTable"
+        );
+        assert_eq!(after_edit.len(), 3);
     }
 }

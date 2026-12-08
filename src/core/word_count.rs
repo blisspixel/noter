@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use ropey::Rope;
 
-use super::edit::Selection;
+use super::edit::{EditTransaction, Selection};
 use super::revision::Revision;
 
 /// Maximum byte length counted synchronously on the edit path.
@@ -73,6 +73,53 @@ impl WordCounter {
     const fn finish(self) -> usize {
         self.words
     }
+}
+
+/// Returns `true` when `ch` joins an adjacent non-CJK alphanumeric scalar into
+/// one word run.
+fn is_joining_word_scalar(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cjk_ideograph(ch)
+}
+
+fn boundary_join(left: Option<char>, right: Option<char>) -> usize {
+    usize::from(
+        left.is_some_and(is_joining_word_scalar) && right.is_some_and(is_joining_word_scalar),
+    )
+}
+
+fn segment_word_delta(left: Option<char>, segment: &str, right: Option<char>) -> (usize, usize) {
+    if segment.is_empty() {
+        (0, boundary_join(left, right))
+    } else {
+        (
+            count_words_str(segment),
+            boundary_join(left, segment.chars().next())
+                + boundary_join(segment.chars().next_back(), right),
+        )
+    }
+}
+
+/// Updates an existing word count in `O(|removed| + |inserted|)` time when a
+/// single edit replaces `removed` with `inserted` between `left_neighbor` and
+/// `right_neighbor`.
+///
+/// Exact identity: `c(X M' Z) = c(X M Z) - phi(M) + phi(M')`, where
+/// `phi(M) = c(M) - j(X, M) - j(M, Z)` for nonempty `M` and `phi("") = -j(X, Z)`.
+#[must_use]
+pub fn count_words_after_edit(
+    previous_count: usize,
+    left_neighbor: Option<char>,
+    removed: &str,
+    inserted: &str,
+    right_neighbor: Option<char>,
+) -> usize {
+    let (add_rem, sub_rem) = segment_word_delta(left_neighbor, removed, right_neighbor);
+    let (add_ins, sub_ins) = segment_word_delta(left_neighbor, inserted, right_neighbor);
+    previous_count
+        .saturating_add(sub_rem)
+        .saturating_add(add_ins)
+        .saturating_sub(add_rem)
+        .saturating_sub(sub_ins)
 }
 
 /// Counts words in a string slice using Noter's shared word rules.
@@ -194,6 +241,68 @@ impl WordCountTracker {
             WORD_COUNT_IDLE_DELAY.saturating_sub(now.saturating_duration_since(pending.since))
         });
         total_delay.or(selection_delay)
+    }
+
+    /// Advances a cached total word count in `O(|edit|)` time after a single-edit
+    /// [`EditTransaction`] has been applied to `rope`.
+    ///
+    /// When the tracker already holds the exact total for `(document_serial,
+    /// transaction.base_revision())` and the edit payload is within
+    /// [`WORD_COUNT_IMMEDIATE_MAX_BYTES`], this updates the cached count
+    /// immediately so large documents avoid a 200 ms deferred full-rope scan.
+    /// Multi-edit transactions, oversized edits, or uncached revisions leave
+    /// the cache untouched so [`Self::observe`] falls back cleanly.
+    pub fn apply_transaction(
+        &mut self,
+        document_serial: u64,
+        new_revision: Revision,
+        rope: &Rope,
+        transaction: &EditTransaction,
+    ) {
+        let Some(cached) = self.total.as_mut() else {
+            return;
+        };
+        if cached.document_serial != document_serial
+            || cached.revision != transaction.base_revision()
+        {
+            return;
+        }
+        let [edit] = transaction.edits() else {
+            return;
+        };
+        if edit.removed().len().saturating_add(edit.inserted().len())
+            > WORD_COUNT_IMMEDIATE_MAX_BYTES
+        {
+            return;
+        }
+        let start_byte = edit.range().start();
+        let Some(end_byte_after) = start_byte.checked_add(edit.inserted().len()) else {
+            return;
+        };
+        if end_byte_after > rope.len_bytes() {
+            return;
+        }
+        let left_neighbor = if start_byte == 0 {
+            None
+        } else {
+            let start_char = rope.byte_to_char(start_byte);
+            Some(rope.char(start_char - 1))
+        };
+        let right_neighbor = if end_byte_after == rope.len_bytes() {
+            None
+        } else {
+            let end_char = rope.byte_to_char(end_byte_after);
+            Some(rope.char(end_char))
+        };
+        cached.words = count_words_after_edit(
+            cached.words,
+            left_neighbor,
+            edit.removed(),
+            edit.inserted(),
+            right_neighbor,
+        );
+        cached.revision = new_revision;
+        self.pending_total = None;
     }
 
     /// Observes the active document and selection, recounting synchronously for
@@ -767,5 +876,250 @@ mod tests {
         );
         assert_eq!(different_rev.label.as_deref(), Some("32771 words"));
         assert_eq!(different_rev.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+    }
+
+    #[test]
+    fn incremental_word_count_matches_full_scan_across_ten_thousand_random_edits() {
+        let mut text = String::from("hello world café 世 𮯰 々 〇 123_456");
+        let mut count = count_words_str(&text);
+        let alphabet = [
+            "a",
+            "b",
+            "7",
+            " ",
+            "\n",
+            "_",
+            ".",
+            "é",
+            "世",
+            "\u{2EBF0}",
+            "\u{323B0}",
+            "\u{3005}",
+            "\u{3007}",
+            "ab cd",
+            "",
+        ];
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let next_rand = |state: &mut u64| -> usize {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            usize::try_from(*state).unwrap_or(0)
+        };
+
+        for step in 0..10_000 {
+            let boundaries: Vec<usize> = text
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let i = next_rand(&mut rng) % boundaries.len();
+            let j = next_rand(&mut rng) % boundaries.len();
+            let (start, end) = if i <= j {
+                (boundaries[i], boundaries[j])
+            } else {
+                (boundaries[j], boundaries[i])
+            };
+            let inserted = if text.len() > 200 {
+                ""
+            } else {
+                alphabet[next_rand(&mut rng) % alphabet.len()]
+            };
+            let left = text[..start].chars().next_back();
+            let right = text[end..].chars().next();
+            let removed = text[start..end].to_owned();
+
+            count = count_words_after_edit(count, left, &removed, inserted, right);
+            text.replace_range(start..end, inserted);
+
+            assert_eq!(
+                count,
+                count_words_str(&text),
+                "incremental word count mismatch at step {step} for text={text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tracker_apply_transaction_updates_large_document_immediately() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        let large_text = format!(
+            "{}alpha beta",
+            "a ".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES / 2)
+        );
+        let mut doc = Document::from_bytes(large_text.as_bytes()).expect("load");
+        let initial_words = count_words_rope(doc.rope());
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+        let ready_at = start + WORD_COUNT_IDLE_DELAY;
+
+        let first = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        assert_eq!(first.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+        let ready = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready_at);
+        assert_eq!(
+            ready.label.as_deref(),
+            Some(format!("{initial_words} words").as_str())
+        );
+
+        let apply_single = |doc: &mut Document, start_byte, end_byte, ins: &str, rem: &str| {
+            let tx = EditTransaction::new(
+                doc.revision(),
+                vec![TextEdit::replace(
+                    TextRange::new(start_byte, end_byte),
+                    ins,
+                    rem,
+                )],
+                Selection::caret(end_byte),
+                Selection::caret(start_byte + ins.len()),
+                EditOrigin::TextInput,
+                EditTimestamp::default(),
+            );
+            doc.apply_transaction(&tx).expect("apply edit");
+            tx
+        };
+
+        // Start of file (left = None, right = Some('a')).
+        let tx_start = apply_single(&mut doc, 0, 0, "pre", "");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_start);
+        let after_start =
+            tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(3), ready_at);
+        assert_eq!(after_start.retry_after, None);
+        assert_eq!(
+            after_start.label.as_deref(),
+            Some(format!("{initial_words} words").as_str())
+        );
+
+        // Insert "zz" after a space before another space (left = ' ', right = ' ',
+        // while char(start_char) and char(start_char + 1) are both 'z').
+        let space_pos = doc.rope().len_bytes() - 5;
+        let tx_extra_space = apply_single(&mut doc, space_pos, space_pos, " ", "");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_extra_space);
+        let tx_between_spaces = apply_single(&mut doc, space_pos + 1, space_pos + 1, "zz", "");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_between_spaces);
+        let after_between = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(space_pos + 3),
+            ready_at,
+        );
+        assert_eq!(after_between.retry_after, None);
+        assert_eq!(
+            after_between.label.as_deref(),
+            Some(format!("{} words", initial_words + 1).as_str())
+        );
+
+        // Middle of file: removing space between 'alpha' and 'zz' joins them.
+        let tx_mid = apply_single(&mut doc, space_pos, space_pos + 1, "", " ");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_mid);
+        let after_mid = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(space_pos),
+            ready_at,
+        );
+        assert_eq!(after_mid.retry_after, None);
+        assert_eq!(
+            after_mid.label.as_deref(),
+            Some(format!("{initial_words} words").as_str())
+        );
+
+        // End of file (right = None); wrong serial is ignored before valid serial applies.
+        let end_pos = doc.rope().len_bytes();
+        let tx_end = apply_single(&mut doc, end_pos, end_pos, " gamma", "");
+        tracker.apply_transaction(2, doc.revision(), doc.rope(), &tx_end);
+        assert_eq!(tracker.total.as_ref().map(|c| c.words), Some(initial_words));
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_end);
+        let after_end = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(end_pos + 6),
+            ready_at,
+        );
+        assert_eq!(after_end.retry_after, None);
+        assert_eq!(
+            after_end.label.as_deref(),
+            Some(format!("{} words", initial_words + 1).as_str())
+        );
+    }
+
+    #[test]
+    fn tracker_apply_transaction_respects_immediate_size_threshold() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        let large_text = format!("{}alpha", "a ".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES / 2));
+        let mut doc = Document::from_bytes(large_text.as_bytes()).expect("load");
+        let initial_words = count_words_rope(doc.rope());
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        let _ = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(0),
+            start + WORD_COUNT_IDLE_DELAY,
+        );
+
+        let exact_payload = "x".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES);
+        let pos = doc.rope().len_bytes();
+        let tx_exact = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(pos, pos),
+                &exact_payload,
+                "",
+            )],
+            Selection::caret(pos),
+            Selection::caret(pos + exact_payload.len()),
+            EditOrigin::Paste,
+            EditTimestamp::default(),
+        );
+        doc.apply_transaction(&tx_exact)
+            .expect("exact threshold paste");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_exact);
+        let after_exact = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(pos + exact_payload.len()),
+            start + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(after_exact.retry_after, None);
+        assert_eq!(
+            after_exact.label.as_deref(),
+            Some(format!("{initial_words} words").as_str())
+        );
+
+        let oversized_payload = "y".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES + 1);
+        let pos = doc.rope().len_bytes();
+        let tx_over = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(pos, pos),
+                &oversized_payload,
+                "",
+            )],
+            Selection::caret(pos),
+            Selection::caret(pos + oversized_payload.len()),
+            EditOrigin::Paste,
+            EditTimestamp::default(),
+        );
+        doc.apply_transaction(&tx_over).expect("oversized paste");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_over);
+        let after_over = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(pos + oversized_payload.len()),
+            start + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(after_over.retry_after, Some(WORD_COUNT_IDLE_DELAY));
     }
 }

@@ -40,10 +40,31 @@ that candidate is frozen for publication.
 - Skip rather than abort on the 128 MiB startup recovery byte budget
   (`src/core/recovery_store.rs`) so smaller recovery records sorted behind
   large ones are still offered at startup.
-- Batch rope chunks in 32 KiB buffers before feeding BLAKE3 in
-  `src/core/document.rs` to hit BLAKE3 SIMD multi-chunk hashing with bit-exact
-  digests, and extend `src/core/word_count.rs` CJK ideograph ranges with
-  Unicode 15.1 Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
+- Replace whole-document length-gated dirty hashing with exact `O(touched span)`
+  copy-on-write baseline comparison (`SavedBaseline` in `src/core/document.rs`),
+  reducing same-length edit dirty checks on 50 MiB documents from ~56 ms to
+  microseconds (#124).
+- Short-circuit tied line-ending tie-breaking (`src/core/line_endings.rs`) at
+  the first leading convention instead of rescanning the entire document on
+  tied mixed-EOL edits (#124).
+- Add exact `O(|removed| + |inserted|)` incremental word counting
+  (`count_words_after_edit` and `WordCountTracker::apply_transaction` in
+  `src/core/word_count.rs`) wired into GUI and TUI edits so large-document
+  edits update status-bar word counts instantaneously without a 200 ms rescan
+  (#125).
+- Plan sparse `Replace All` operations as per-match edits in a single
+  `EditTransaction` (`LiteralSearch::replace_all_plan` in `src/core/search.rs`,
+  wired into `src/app.rs`) so undo retains only matched and replacement bytes
+  instead of a bounding span across unchanged text, and clarify simple
+  case-folding and raw-UTF-8 matching semantics in `MatchCase` docs (#124, #125).
+- Add exact one-sided Clopper-Pearson tail certification and binomial gate
+  sample-size helpers (`clopper_pearson_upper`, `binomial_gate_sample_size`,
+  `evaluate_latency_gate`) to `scripts/run_m1_baseline.py` (#124).
+- Eliminate per-frame `rope.to_string()` copies in the TUI (`src/tui/mod.rs`)
+  with a rope-native `LineTable::from_rope` cached per `(document_serial, revision)`
+  and slice-only rendering of visible rows (#123).
+- Extend `src/core/word_count.rs` CJK ideograph ranges with Unicode 15.1
+  Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
 - Expand `ThemePalette::validate` (`src/theme.rs`) to enforce contrast on drawn
   panel/window/selection/outline pairs (`text` on `surface`/`window`, `muted`
   on `surface`/`window`/`raised`, `accent` on `surface`, `outline` on
