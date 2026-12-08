@@ -57,6 +57,16 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// Longest incomplete control sequence retained before treating it as noise.
 const MAX_SEQUENCE_BYTES: usize = 64;
 
+/// Longest incomplete control string (OSC/DCS/APC/PM) retained before dropping.
+const MAX_CONTROL_STRING_BYTES: usize = 256;
+
+/// Returns whether `bytes` is a bare 2-byte ECMA-48 control-string introducer
+/// (`ESC ]`, `ESC P`, `ESC _`, or `ESC ^`) that may either start a terminal
+/// reply or be an unbound Alt chord.
+const fn is_bare_control_string_opener(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x1b, b']' | b'P' | b'_' | b'^'])
+}
+
 /// Time to distinguish a bare Escape key from a split control sequence.
 const ESCAPE_TIMEOUT: Duration = Duration::from_millis(100);
 
@@ -118,7 +128,9 @@ impl InputDecoder {
             }
         }
         self.pending.drain(..index);
-        if self.paste.is_none() && self.pending == b"\x1b" {
+        if self.paste.is_none()
+            && (self.pending == b"\x1b" || is_bare_control_string_opener(&self.pending))
+        {
             if !bytes.is_empty() {
                 self.escape_since = Some(now);
             }
@@ -128,13 +140,15 @@ impl InputDecoder {
         events
     }
 
-    /// Remaining wait for a lone ESC; other incomplete input has no deadline.
+    /// Remaining wait for a lone ESC or bare control-string opener; other
+    /// incomplete input has no deadline.
     pub fn escape_delay(&self, now: Instant) -> Option<Duration> {
         self.escape_since
             .map(|since| ESCAPE_TIMEOUT.saturating_sub(now.saturating_duration_since(since)))
     }
 
-    /// Emits a bare Escape only after its ambiguity interval has elapsed.
+    /// Resolves a bare Escape or timed-out 2-byte control-string opener once
+    /// its ambiguity interval has elapsed.
     pub fn expire_escape(&mut self, now: Instant) -> Option<TuiEvent> {
         if self.escape_delay(now) != Some(Duration::ZERO) {
             return None;
@@ -143,10 +157,13 @@ impl InputDecoder {
     }
 
     /// Resolves a pending bare Escape for adapters without timed reads.
+    /// A bare 2-byte control-string opener (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`)
+    /// is discarded silently so an unbound Alt chord never swallows later keys.
     pub fn finish_escape(&mut self) -> Option<TuiEvent> {
         self.escape_since.take()?;
+        let is_lone_escape = self.pending == b"\x1b";
         self.pending.clear();
-        Some(TuiEvent::Key(TuiKey::Escape))
+        is_lone_escape.then_some(TuiEvent::Key(TuiKey::Escape))
     }
 }
 
@@ -229,6 +246,10 @@ fn decode_escape(bytes: &[u8]) -> Decoded {
             Decoded::Event(TuiEvent::Key(key), 3)
         }
         Some(b'[') => decode_csi(bytes),
+        // ECMA-48 control strings (OSC `]`, DCS `P`, APC `_`, PM `^`) such as
+        // terminal color replies must be consumed until BEL or ST so their
+        // payload is never typed into the document.
+        Some(b']' | b'P' | b'_' | b'^') => decode_control_string(bytes),
         // Alt with a printable key has no binding; the chord types nothing.
         Some(0x20..=0x7e) => Decoded::Ignored(2),
         // A read boundary does not distinguish Escape from a sequence prefix.
@@ -236,6 +257,33 @@ fn decode_escape(bytes: &[u8]) -> Decoded {
         // ESC before a control or non-ASCII byte is Escape; decode that byte
         // on its own, preserving the existing non-ASCII Alt behavior.
         Some(_) => Decoded::Event(TuiEvent::Key(TuiKey::Escape), 1),
+    }
+}
+
+/// Decodes ECMA-48 control strings (`ESC ]` OSC, `ESC P` DCS, `ESC _` APC,
+/// `ESC ^` PM) terminated by BEL (`0x07`), CAN/SUB (`0x18`/`0x1a`), or ST
+/// (`ESC \`).
+fn decode_control_string(bytes: &[u8]) -> Decoded {
+    let limit = bytes.len().min(MAX_CONTROL_STRING_BYTES);
+    let mut index = 2;
+    while index < limit {
+        match bytes[index] {
+            0x07 | 0x18 | 0x1a => return Decoded::Ignored(index + 1),
+            0x1b => match bytes.get(index + 1) {
+                Some(b'\\') => return Decoded::Ignored(index + 2),
+                // Interrupted by a new escape sequence: drop the partial string
+                // and decode the new ESC on its own.
+                Some(_) => return Decoded::Ignored(index),
+                None if bytes.len() < MAX_CONTROL_STRING_BYTES => return Decoded::Incomplete,
+                None => return Decoded::Ignored(bytes.len()),
+            },
+            _ => index += 1,
+        }
+    }
+    if bytes.len() < MAX_CONTROL_STRING_BYTES {
+        Decoded::Incomplete
+    } else {
+        Decoded::Ignored(MAX_CONTROL_STRING_BYTES)
     }
 }
 
@@ -278,8 +326,8 @@ fn decode_sgr_mouse(parameters: &str, final_byte: u8) -> Option<TuiMouseEvent> {
         return None;
     };
     match (code, final_byte) {
-        (64, _) => Some(TuiMouseEvent::ScrollUp { col, row }),
-        (65, _) => Some(TuiMouseEvent::ScrollDown { col, row }),
+        (64, b'M') => Some(TuiMouseEvent::ScrollUp { col, row }),
+        (65, b'M') => Some(TuiMouseEvent::ScrollDown { col, row }),
         (0, b'M') => Some(TuiMouseEvent::Press { col, row }),
         _ => None,
     }
@@ -698,6 +746,46 @@ mod tests {
     fn interrupted_csi_sequence_drops_parameter_bytes() {
         assert_eq!(decode_all(b"\x1b[1;5\x1b[A"), vec![key(TuiKey::Up)]);
         assert_eq!(decode_all(b"\x1b[\x1b[A"), vec![key(TuiKey::Up)]);
+    }
+
+    #[test]
+    fn osc_dcs_apc_pm_replies_do_not_leak_into_document_and_bare_alt_times_out() {
+        // BEL-terminated OSC 11 reply leaves following text intact.
+        assert_eq!(
+            decode_all(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07a"),
+            vec![key(TuiKey::Char('a'))]
+        );
+        // ST-terminated OSC, DCS, APC, PM replies split across reads leak nothing.
+        let mut decoder = InputDecoder::default();
+        assert_eq!(decoder.feed(b"\x1b]11;rgb:1e1e/1e1e\x1b"), Vec::new());
+        assert_eq!(decoder.feed(b"\\b"), vec![key(TuiKey::Char('b'))]);
+        assert_eq!(
+            decode_all(b"\x1bP>|kitty(0.35)\x1b\\\x1b_Gi=1;OK\x1b\\\x1b^pm\x1b\\c"),
+            vec![key(TuiKey::Char('c'))]
+        );
+        // Interrupted OSC hands control cleanly to the next escape sequence.
+        assert_eq!(decode_all(b"\x1b]11;partial\x1b[A"), vec![key(TuiKey::Up)]);
+        // Bare Alt+] times out silently without swallowing the next typed key.
+        let now = Instant::now();
+        let mut alt_decoder = InputDecoder::default();
+        assert_eq!(alt_decoder.feed_at(b"\x1b]", now), Vec::new());
+        assert_eq!(alt_decoder.escape_delay(now), Some(ESCAPE_TIMEOUT));
+        assert_eq!(alt_decoder.expire_escape(now + ESCAPE_TIMEOUT), None);
+        assert_eq!(
+            alt_decoder.feed_at(b"z", now + ESCAPE_TIMEOUT),
+            vec![key(TuiKey::Char('z'))]
+        );
+    }
+
+    #[test]
+    fn sgr_mouse_wheel_only_triggers_on_press_final_byte_m() {
+        assert_eq!(
+            decode_all(b"\x1b[<64;3;4M\x1b[<64;3;4m\x1b[<65;3;4M\x1b[<65;3;4m\x1b[<64;1;1A"),
+            vec![
+                TuiEvent::Mouse(TuiMouseEvent::ScrollUp { col: 3, row: 4 }),
+                TuiEvent::Mouse(TuiMouseEvent::ScrollDown { col: 3, row: 4 }),
+            ]
+        );
     }
 
     proptest::proptest! {

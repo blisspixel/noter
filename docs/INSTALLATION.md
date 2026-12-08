@@ -2,10 +2,10 @@
 
 **Reviewed:** 2026-10-13
 
-**Guide version:** `0.1.0-beta.2.3`
+**Guide version:** `0.1.0-beta.2.4`
 
 This guide describes beta.2.2 source and its
-[prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3).
+[prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4).
 Beta.2.2 is a scoped follow-up to the published
 [beta.2.1](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.1)
 prerelease. It bounds retained save siblings and removes one only after a
@@ -32,7 +32,7 @@ separates source observations from publication and native verification.
 ## Prerelease artifacts
 
 The artifacts are on the
-[beta.2.3 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3).
+[beta.2.4 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4).
 Download an asset before executing it and verify its GitHub attestation.
 Published SHA-256 sidecars and
 the unified checksum list cover the source archive, platform archives, and
@@ -54,8 +54,8 @@ do not pipe a remote script into a shell.
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.3/scripts/install.ps1 -OutFile install-noter.ps1
-powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.3
+Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.ps1 -OutFile install-noter.ps1
+powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.4
 ```
 
 macOS or Linux:
@@ -64,8 +64,8 @@ The binary installer needs `curl`, `tar`, and `xz` (`xz-utils` on Debian and
 Ubuntu), plus `sha256sum` or `shasum` for checksum verification.
 
 ```sh
-curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.3/scripts/install.sh
-sh install-noter.sh --version 0.1.0-beta.2.3
+curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.sh
+sh install-noter.sh --version 0.1.0-beta.2.4
 ```
 
 The binary installer:
@@ -321,12 +321,12 @@ Examples:
 
 ```powershell
 .\scripts\install.ps1 -Check
-.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.3
+.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.4
 ```
 
 ```sh
 sh scripts/install.sh --check
-sh scripts/install.sh --binary --version 0.1.0-beta.2.3
+sh scripts/install.sh --binary --version 0.1.0-beta.2.4
 ```
 
 An explicit install root takes precedence, then `CARGO_INSTALL_ROOT` when set.

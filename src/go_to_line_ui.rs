@@ -1,5 +1,4 @@
 use eframe::egui;
-use noter::core::line_endings::logical_lines;
 use noter::core::navigation::line_start_offset;
 
 use crate::bounded_text_input::{
@@ -66,7 +65,12 @@ impl GoToLineDialog {
         &self.input
     }
 
-    pub fn show(&mut self, context: &egui::Context, source: &str) -> Option<GoToLineAction> {
+    pub fn show(
+        &mut self,
+        context: &egui::Context,
+        source: &str,
+        total_lines: usize,
+    ) -> Option<GoToLineAction> {
         if !self.open {
             return None;
         }
@@ -81,7 +85,7 @@ impl GoToLineDialog {
         let mut window_open = self.open;
         let mut close_clicked = false;
         let mut submit = false;
-        let total_lines = logical_lines(source).count().max(1);
+        let total_lines = total_lines.max(1);
         egui::Window::new("Go To Line")
             .open(&mut window_open)
             .collapsible(false)
@@ -268,10 +272,10 @@ mod tests {
         context.enable_accesskit();
 
         let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
-            let _ = dialog.show(ui.ctx(), "one");
+            let _ = dialog.show(ui.ctx(), "one", 1);
         });
         let output = context.run_headless_ui(egui::RawInput::default(), |ui| {
-            let _ = dialog.show(ui.ctx(), "one");
+            let _ = dialog.show(ui.ctx(), "one", 1);
         });
         let update = output
             .platform_output
@@ -381,7 +385,7 @@ mod tests {
         let mut dialog = GoToLineDialog::default();
         dialog.open(1);
         let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
-            let _ = dialog.show(ui.ctx(), "one");
+            let _ = dialog.show(ui.ctx(), "one", 1);
         });
         let mut input = egui::RawInput::default();
         input
@@ -389,7 +393,7 @@ mod tests {
             .push(egui::Event::Paste("9".repeat(1024 * 1024)));
 
         let _ = context.run_headless_ui(input, |ui| {
-            let _ = dialog.show(ui.ctx(), "one");
+            let _ = dialog.show(ui.ctx(), "one", 1);
         });
 
         assert_eq!(dialog.input.len(), MAX_LINE_NUMBER_BYTES);

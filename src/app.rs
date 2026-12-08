@@ -4941,7 +4941,8 @@ impl NoterApp {
     }
 
     fn show_go_to_line(&mut self, context: &egui::Context) {
-        let Some(action) = self.go_to_line.show(context, &self.text) else {
+        let total_lines = self.document.line_endings().counts().total() + 1;
+        let Some(action) = self.go_to_line.show(context, &self.text, total_lines) else {
             return;
         };
         let deferred = self

@@ -2,7 +2,7 @@
 
 **Updated:** 2026-12-07
 
-**Build under test:** candidate `0.1.0-beta.2.3`, printing `noter 0.1.0-beta.2.3`.
+**Build under test:** candidate `0.1.0-beta.2.4`, printing `noter 0.1.0-beta.2.4`.
 Prior published baseline: [beta.2.2](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.2),
 tag `v0.1.0-beta.2.2` at `e835efb9a7efd2f3d417d6e8558d90c59bed8259`, recorded in
 [beta2.2-publication-2026-10-13.md](evidence/beta2.2-publication-2026-10-13.md).

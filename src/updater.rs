@@ -198,9 +198,7 @@ impl PackageManager {
     }
 }
 
-/// Detects whether `exe_path` belongs to a managed package installation.
-#[must_use]
-pub fn detect_package_manager(exe_path: &Path) -> Option<PackageManager> {
+fn detect_package_manager_from_path(exe_path: &Path) -> Option<PackageManager> {
     let normalized = exe_path.to_string_lossy().replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
     if lower.contains("/cellar/noter/")
@@ -216,6 +214,17 @@ pub fn detect_package_manager(exe_path: &Path) -> Option<PackageManager> {
         return Some(PackageManager::WindowsMsi);
     }
     None
+}
+
+/// Detects whether `exe_path` (or its canonical target if it is a symlink)
+/// belongs to a managed package installation.
+#[must_use]
+pub fn detect_package_manager(exe_path: &Path) -> Option<PackageManager> {
+    if let Some(manager) = detect_package_manager_from_path(exe_path) {
+        return Some(manager);
+    }
+    let canonical = fs::canonicalize(exe_path).ok()?;
+    detect_package_manager_from_path(&canonical)
 }
 
 /// Release information parsed from one GitHub Releases API object.
@@ -861,8 +870,14 @@ pub fn install_verified_update_with(
 /// Returns a concise error if verification or replacement fails; the existing
 /// installation remains unchanged.
 pub fn install_verified_update(report: &UpdateCheckReport) -> Result<String, String> {
-    let target_exe = std::env::current_exe()
+    let raw_exe = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running Noter executable: {error}"))?;
+    let target_exe = fs::canonicalize(&raw_exe).unwrap_or_else(|_| raw_exe.clone());
+    if let Some(manager) =
+        detect_package_manager(&raw_exe).or_else(|| detect_package_manager(&target_exe))
+    {
+        return Err(manager.guidance().to_owned());
+    }
     install_verified_update_with(
         report,
         &target_exe,
@@ -1478,6 +1493,28 @@ mod tests {
                 .expect("valid surrogate pair in body")
                 .tag,
             "v0.2.1"
+        );
+
+        // Windows verbatim canonical paths still detect MSI installations.
+        assert_eq!(
+            detect_package_manager(Path::new(r"\\?\C:\Program Files\Noter\bin\noter.exe")),
+            Some(PackageManager::WindowsMsi)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_package_manager_follows_symlinks_into_homebrew_cellar() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cellar_bin = dir.path().join("Cellar/noter/0.1.0/bin");
+        fs::create_dir_all(&cellar_bin).expect("create cellar dir");
+        let real_bin = cellar_bin.join("noter");
+        fs::write(&real_bin, b"bin").expect("write real bin");
+        let link_bin = dir.path().join("noter-link");
+        std::os::unix::fs::symlink(&real_bin, &link_bin).expect("create symlink");
+        assert_eq!(
+            detect_package_manager(&link_bin),
+            Some(PackageManager::Homebrew)
         );
     }
 }

@@ -270,13 +270,15 @@ fn confirm_update_prompt(
     version: &str,
     archive_name: &str,
 ) -> std::io::Result<bool> {
+    use std::io::{BufRead as _, Read as _};
+
     write!(
         writer,
         "Download, verify SHA-256, and install Noter {version} ({archive_name})? [y/N]: "
     )?;
     writer.flush()?;
     let mut answer = String::new();
-    let read = reader.read_line(&mut answer)?;
+    let read = reader.by_ref().take(256).read_line(&mut answer)?;
     if read == 0 {
         return Ok(false);
     }
@@ -1060,6 +1062,17 @@ mod tests {
                 "noter.zip"
             )
             .expect("prompt succeeds")
+        );
+        let mut bounded_out = Vec::new();
+        let oversized = "y".repeat(4096);
+        assert!(
+            !confirm_update_prompt(
+                &mut std::io::Cursor::new(oversized),
+                &mut bounded_out,
+                "0.1.0-beta.2.4",
+                "noter.zip"
+            )
+            .expect("oversized line is bounded without error")
         );
     }
 

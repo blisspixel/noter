@@ -37,6 +37,23 @@ absolute() {
     esac
 }
 
+# Validates that a release tag is a safe SemVer tag (`vX.Y.Z` or
+# `vX.Y.Z-prerelease`) with no path traversal, query, fragment, or control bytes.
+validate_release_tag() {
+    candidate=$1
+    if [ "${#candidate}" -gt 64 ]; then
+        fail "invalid release version '$candidate'."
+    fi
+    case "$candidate" in
+        '' | *..* | *[![:alnum:].-]*)
+            fail "invalid release version '$candidate'."
+            ;;
+    esac
+    if ! printf '%s\n' "$candidate" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'; then
+        fail "invalid release version '$candidate'."
+    fi
+}
+
 # Prints the newest release tag, prereleases included. GitHub's
 # releases/latest skips prereleases, so it cannot find one here.
 newest_release_tag() {
@@ -445,6 +462,7 @@ install_from_release() {
             *) tag=v$version ;;
         esac
     fi
+    validate_release_tag "$tag"
     archive=noter-$target.tar.xz
     archive_url=https://github.com/$repo/releases/download/$tag/$archive
 
@@ -469,9 +487,13 @@ install_from_release() {
     # The sidecar comes from the same release, so this proves the archive
     # arrived intact, not who built it. INSTALLATION.md shows how to verify
     # the GitHub build attestation as well.
-    expected_hash=$(awk '{print $1}' "$cli_temp_dir/$archive.sha256")
-    actual_hash=$(sha256_of "$cli_temp_dir/$archive")
-    [ -n "$expected_hash" ] && [ "$expected_hash" = "$actual_hash" ] ||
+    expected_hash=$(awk 'NR == 1 {print tolower($1)}' "$cli_temp_dir/$archive.sha256")
+    case "$expected_hash" in
+        *[![:xdigit:]]*) fail "invalid checksum sidecar for $archive." ;;
+    esac
+    [ "${#expected_hash}" -eq 64 ] || fail "invalid checksum sidecar for $archive."
+    actual_hash=$(sha256_of "$cli_temp_dir/$archive" | tr '[:upper:]' '[:lower:]')
+    [ "$expected_hash" = "$actual_hash" ] ||
         fail "checksum mismatch for $archive: expected $expected_hash, got $actual_hash."
 
     tar -xJf "$cli_temp_dir/$archive" -C "$cli_temp_dir"

@@ -109,6 +109,22 @@ try {
     if (-not (Test-Path -LiteralPath $previous -PathType Container)) {
         throw 'The invalid backup was removed.'
     }
+
+    foreach ($badVersion in @(
+        'v1/../../../../../attacker/repo/releases/download/v1.0.0',
+        '0.1.0-beta..1',
+        '0.1.0?foo=bar',
+        'vv0.1.0'
+    )) {
+        try {
+            Get-ReleaseTag -Requested $badVersion | Out-Null
+            throw "Malformed version '$badVersion' was unexpectedly accepted."
+        } catch {
+            if (-not $_.Exception.Message.Contains('Invalid Noter release version')) {
+                throw
+            }
+        }
+    }
 } finally {
     if ($fixture.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         Remove-Item -LiteralPath $fixture -Recurse -Force

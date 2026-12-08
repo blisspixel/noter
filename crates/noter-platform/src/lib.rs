@@ -3474,10 +3474,11 @@ mod imp {
     /// Points one unbound standard stream at the freshly attached console.
     ///
     /// `AttachConsole` does not rebind standard handles the process already
-    /// owns, so each unbound stream is opened against `CONOUT$` explicitly.
+    /// owns, so each unbound stream is opened against `CONIN$` or `CONOUT$`
+    /// explicitly.
     #[allow(unsafe_code)]
-    fn windows_bind_console_stream(stream: STD_HANDLE) -> bool {
-        let Ok(console) = OpenOptions::new().read(true).write(true).open("CONOUT$") else {
+    fn windows_bind_console_stream(stream: STD_HANDLE, device: &str) -> bool {
+        let Ok(console) = OpenOptions::new().read(true).write(true).open(device) else {
             return false;
         };
         // SAFETY: `SetStdHandle` stores the handle value in a process-global
@@ -3492,12 +3493,15 @@ mod imp {
         stored
     }
 
-    /// Binds the launching shell's console to this process's output streams.
+    /// Binds the launching shell's console to this process's standard streams.
     ///
     /// This is the unsafe call sequence for the policy above and decides
-    /// nothing itself. Both observations and both bindings are handed to
-    /// [`windows_console_streams_ready`], which owns the outcome.
+    /// nothing itself. Output observations and bindings are handed to
+    /// [`windows_console_streams_ready`], which owns the outcome; an unbound
+    /// `STD_INPUT_HANDLE` is bound to `CONIN$` so interactive CLI prompts
+    /// (such as `noter update --install`) work in GUI-subsystem release builds.
     pub fn windows_attach_parent_console() -> bool {
+        let stdin_bound = windows_std_handle_is_bound(STD_INPUT_HANDLE);
         let mut stdout = WindowsConsoleStream {
             bound: windows_std_handle_is_bound(STD_OUTPUT_HANDLE),
             stored: false,
@@ -3506,9 +3510,9 @@ mod imp {
             bound: windows_std_handle_is_bound(STD_ERROR_HANDLE),
             stored: false,
         };
-        if windows_console_streams_ready(stdout, stderr) {
-            // The shell redirected both streams, so attaching a console would
-            // add a window this process never writes to.
+        if windows_console_streams_ready(stdout, stderr) && stdin_bound {
+            // The shell redirected every standard stream, so attaching a
+            // console is unnecessary.
             return true;
         }
 
@@ -3522,8 +3526,13 @@ mod imp {
         // A graphical launch has no parent console, so nothing is stored and
         // the policy reports the streams as unusable. That lets the caller
         // stay silent instead of pretending the message was delivered.
-        stdout.stored = attached && !stdout.bound && windows_bind_console_stream(STD_OUTPUT_HANDLE);
-        stderr.stored = attached && !stderr.bound && windows_bind_console_stream(STD_ERROR_HANDLE);
+        if attached && !stdin_bound {
+            let _ = windows_bind_console_stream(STD_INPUT_HANDLE, "CONIN$");
+        }
+        stdout.stored =
+            attached && !stdout.bound && windows_bind_console_stream(STD_OUTPUT_HANDLE, "CONOUT$");
+        stderr.stored =
+            attached && !stderr.bound && windows_bind_console_stream(STD_ERROR_HANDLE, "CONOUT$");
         windows_console_streams_ready(stdout, stderr)
     }
 
@@ -5150,7 +5159,7 @@ mod imp {
             return Err(extended_error);
         }
 
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let disposition_size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

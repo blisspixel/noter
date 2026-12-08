@@ -357,7 +357,7 @@ impl WindowsRecoveryDirectory {
         // The kernel does not retain pointers.
         #[allow(unsafe_code)]
         let status = unsafe {
-            (*info).Anonymous.ReplaceIfExists = false;
+            (*info).Anonymous.ReplaceIfExists = 0;
             (*info).RootDirectory = self.handle.as_raw_handle();
             (*info).FileNameLength = file_name_length;
             std::ptr::copy_nonoverlapping(

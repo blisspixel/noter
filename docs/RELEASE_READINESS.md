@@ -1,6 +1,6 @@
 # Beta.2 Hardening Readiness
 
-**Updated:** 2026-12-07
+**Updated:** 2026-12-08
 
 **Published checkpoint:** focused beta.2 prerelease, approved and published on
 2026-10-11 from `9cdaa3b8cef9a85259236302654cbf40c34e7339`.
@@ -8,15 +8,17 @@ The [publication record](evidence/beta2-publication-2026-10-11.md) binds the
 [release](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2), passing
 CI, public assets, provenance, and installed version to that source. This record
 retains preparation history and deferred checks. The later scoped publications are
-[0.1.0-beta.2.1](evidence/beta2.1-publication-2026-10-13.md) and
-[0.1.0-beta.2.2](evidence/beta2.2-publication-2026-10-13.md).
-Source version `0.1.0-beta.2.3` is the candidate follow-up carrying the
-`eframe` 0.38 / `skrifa` 0.50 / `rfd` 0.18 upgrade, per-file retained sibling
-scoping (#107), Windows split-ESC timing (#104), word count (#111), window
-themes overhaul with Dark default and user theme files (#78, #83), explicit
-user-initiated GitHub release updates (#115), and refreshed Windows M5 CPU
-baseline evidence. It does not close issues #44, #50, #51, #52, #53, #54, #59,
-#60, #69, or #112. First-release requirements remain in
+[0.1.0-beta.2.1](evidence/beta2.1-publication-2026-10-13.md),
+[0.1.0-beta.2.2](evidence/beta2.2-publication-2026-10-13.md), and
+[0.1.0-beta.2.3](evidence/beta2.3-publication-2026-12-08.md).
+Source version `0.1.0-beta.2.4` is the candidate follow-up carrying the M6
+Markdown quality engine and Format Markdown (#54), M5 rope-backed viewport
+slice (#51), FR-117 sticky formatting (#52), quantitative core algorithmic
+upgrades (#123, #124, #125), extended grapheme cluster terminal widths (#123),
+two rounds of independent security/correctness/UI/UX hardening, refreshed
+native screenshots, and `blake3` 1.8.9 / `windows-sys` 0.101 dependency updates
+(MSI sequence `0.0.8`). It does not close issues #44, #50, #51, #52, #53, #54,
+#59, #60, #69, or #112. First-release requirements remain in
 [REQUIREMENTS.md](REQUIREMENTS.md) and sequence in [ROADMAP.md](ROADMAP.md).
 
 ## Scope and issue audit
