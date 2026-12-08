@@ -1,8 +1,9 @@
 name: Dependency auto-merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [requested, completed]
 
 permissions:
   contents: write
@@ -12,50 +13,114 @@ permissions:
 jobs:
   dependabot:
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]'
     timeout-minutes: 10
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Enable auto-merge for patch, minor, and security updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          steps.metadata.outputs.alert-state != ''
+      - name: Process Dependabot pull request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          DEP_NAME: ${{ steps.metadata.outputs.dependency-names }}
-          NEW_VER: ${{ steps.metadata.outputs.new-version }}
-          DEP_GROUP: ${{ steps.metadata.outputs.dependency-group }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          if [ -n "$DEP_GROUP" ] || [ -z "$NEW_VER" ]; then
-            subject="$PR_TITLE"
-          else
-            subject="Update ${DEP_NAME} to ${NEW_VER}"
-          fi
-          gh pr merge --auto --squash --subject "$subject" --body "" "$PR_URL"
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
 
-      - name: Open tracking issue for major dependency updates
-        if: >-
-          steps.metadata.outputs.update-type == 'version-update:semver-major' &&
-          steps.metadata.outputs.alert-state == ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          DEP_NAME: ${{ steps.metadata.outputs.dependency-names }}
-          NEW_VER: ${{ steps.metadata.outputs.new-version }}
-        run: |
-          title="Major dependency update: ${DEP_NAME} ${NEW_VER}"
-          existing="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq 'length')"
-          if [ "$existing" -eq 0 ]; then
-            body="Dependabot opened #${PR_NUMBER} (${PR_URL}) for a major update (${PR_TITLE}). Review breaking changes and merge manually once CI passes."
-            gh issue create --title "$title" --body "$body"
-          fi
+          repo = os.environ["REPO"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          def gh(*args: str) -> str:
+              return subprocess.check_output(["gh", *args], text=True)
+
+          prs = json.loads(
+              gh(
+                  "api",
+                  f"repos/{repo}/pulls?state=open&per_page=50",
+              )
+          )
+          matching = [
+              pr
+              for pr in prs
+              if pr.get("user", {}).get("login") == "dependabot[bot]"
+              and pr.get("head", {}).get("sha") == head_sha
+              and pr.get("head", {}).get("repo", {}).get("full_name") == repo
+          ]
+          if not matching:
+              sys.exit(0)
+
+          pr = matching[0]
+          pr_number = pr["number"]
+          pr_url = pr["html_url"]
+          pr_title = pr["title"]
+          pr_body = pr.get("body") or ""
+
+          commits = json.loads(gh("api", f"repos/{repo}/pulls/{pr_number}/commits"))
+          commit_msg = commits[-1]["commit"]["message"] if commits else ""
+
+          update_types = re.findall(r"update-type:\s*(\S+)", commit_msg)
+          dep_names = re.findall(r"dependency-name:\s*(\S+)", commit_msg)
+          is_security = bool(
+              re.search(r"(CVE-\d{4}-\d+|GHSA-[0-9a-z-]+|RUSTSEC-\d{4}-\d+)", pr_body, re.IGNORECASE)
+          )
+          is_major = any(u == "version-update:semver-major" for u in update_types)
+          is_minor_or_patch = bool(update_types) and all(
+              u in ("version-update:semver-patch", "version-update:semver-minor")
+              for u in update_types
+          )
+
+          if is_security or is_minor_or_patch:
+              subprocess.check_call(
+                  [
+                      "gh",
+                      "pr",
+                      "merge",
+                      "--auto",
+                      "--squash",
+                      "--subject",
+                      pr_title,
+                      "--body",
+                      "",
+                      pr_url,
+                  ]
+              )
+          elif is_major:
+              label = ", ".join(dep_names) if dep_names else pr_title
+              title = f"Major dependency update: {label}"
+              existing = json.loads(
+                  gh(
+                      "issue",
+                      "list",
+                      "--repo",
+                      repo,
+                      "--state",
+                      "open",
+                      "--search",
+                      f'in:title "{title}"',
+                      "--json",
+                      "number",
+                  )
+              )
+              if not existing:
+                  body = (
+                      f"Dependabot opened #{pr_number} ({pr_url}) for a major update ({pr_title}). "
+                      "Review breaking changes and merge manually once CI passes."
+                  )
+                  subprocess.check_call(
+                      [
+                          "gh",
+                          "issue",
+                          "create",
+                          "--repo",
+                          repo,
+                          "--title",
+                          title,
+                          "--body",
+                          body,
+                      ]
+                  )
+          PY

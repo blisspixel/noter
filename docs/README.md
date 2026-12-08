@@ -57,6 +57,12 @@ each topic.
 - [Beta.2 publication verification](evidence/beta2-publication-2026-10-11.md)
   records the immutable release source, passing CI, public package inventory,
   checksums, provenance, installed version, and remaining native limits.
+- [M5 virtualized viewport vertical slice](evidence/m5-viewport-slice-2026-12-07.md)
+  records the 50 MiB rope-backed viewport projection and bounded accessibility
+  measurements for #51.
+- [M6 Markdown conformance profile](evidence/m6-conformance-profile.md)
+  records the ratified CommonMark 0.31.2 + GFM subset, opaque preservation
+  contract, and latency measurements for #54.
 - [Playtest brief](PLAYTEST.md) records what changed for the current round, what
   is deliberately still open, and which surfaces remain unexercised.
 - [Research](RESEARCH.md) records dated primary-source findings behind product
