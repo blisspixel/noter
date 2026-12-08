@@ -1543,7 +1543,7 @@ impl NoterApp {
         self.last_external_inspect_at = None;
     }
 
-    fn has_unsaved_state(&self) -> bool {
+    const fn has_unsaved_state(&self) -> bool {
         self.document.is_dirty()
             || self.external_memory_at_risk
             || self.save_durability.is_at_risk()

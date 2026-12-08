@@ -40,10 +40,21 @@ that candidate is frozen for publication.
 - Skip rather than abort on the 128 MiB startup recovery byte budget
   (`src/core/recovery_store.rs`) so smaller recovery records sorted behind
   large ones are still offered at startup.
-- Batch rope chunks in 32 KiB buffers before feeding BLAKE3 in
-  `src/core/document.rs` to hit BLAKE3 SIMD multi-chunk hashing with bit-exact
-  digests, and extend `src/core/word_count.rs` CJK ideograph ranges with
-  Unicode 15.1 Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
+- Replace whole-document length-gated dirty hashing with exact `O(touched span)`
+  copy-on-write baseline comparison (`SavedBaseline` in `src/core/document.rs`),
+  reducing same-length edit dirty checks on 50 MiB documents from ~56 ms to
+  microseconds (#124).
+- Short-circuit tied line-ending tie-breaking (`src/core/line_endings.rs`) at
+  the first leading convention instead of rescanning the entire document on
+  tied mixed-EOL edits (#124).
+- Add exact `O(|removed| + |inserted|)` incremental word counting
+  (`count_words_after_edit` in `src/core/word_count.rs`) verified across
+  10,000 randomized UTF-8 and CJK edits (#125).
+- Eliminate per-frame `rope.to_string()` copies in the TUI (`src/tui/mod.rs`)
+  with a rope-native `LineTable::from_rope` cached per `(document_serial, revision)`
+  and slice-only rendering of visible rows (#123).
+- Extend `src/core/word_count.rs` CJK ideograph ranges with Unicode 15.1
+  Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
 - Expand `ThemePalette::validate` (`src/theme.rs`) to enforce contrast on drawn
   panel/window/selection/outline pairs (`text` on `surface`/`window`, `muted`
   on `surface`/`window`/`raised`, `accent` on `surface`, `outline` on

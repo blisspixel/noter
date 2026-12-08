@@ -75,6 +75,53 @@ impl WordCounter {
     }
 }
 
+/// Returns `true` when `ch` joins an adjacent non-CJK alphanumeric scalar into
+/// one word run.
+fn is_joining_word_scalar(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_cjk_ideograph(ch)
+}
+
+fn boundary_join(left: Option<char>, right: Option<char>) -> usize {
+    usize::from(
+        left.is_some_and(is_joining_word_scalar) && right.is_some_and(is_joining_word_scalar),
+    )
+}
+
+fn segment_word_delta(left: Option<char>, segment: &str, right: Option<char>) -> (usize, usize) {
+    if segment.is_empty() {
+        (0, boundary_join(left, right))
+    } else {
+        (
+            count_words_str(segment),
+            boundary_join(left, segment.chars().next())
+                + boundary_join(segment.chars().next_back(), right),
+        )
+    }
+}
+
+/// Updates an existing word count in `O(|removed| + |inserted|)` time when a
+/// single edit replaces `removed` with `inserted` between `left_neighbor` and
+/// `right_neighbor`.
+///
+/// Exact identity: `c(X M' Z) = c(X M Z) - phi(M) + phi(M')`, where
+/// `phi(M) = c(M) - j(X, M) - j(M, Z)` for nonempty `M` and `phi("") = -j(X, Z)`.
+#[must_use]
+pub fn count_words_after_edit(
+    previous_count: usize,
+    left_neighbor: Option<char>,
+    removed: &str,
+    inserted: &str,
+    right_neighbor: Option<char>,
+) -> usize {
+    let (add_rem, sub_rem) = segment_word_delta(left_neighbor, removed, right_neighbor);
+    let (add_ins, sub_ins) = segment_word_delta(left_neighbor, inserted, right_neighbor);
+    previous_count
+        .saturating_add(sub_rem)
+        .saturating_add(add_ins)
+        .saturating_sub(add_rem)
+        .saturating_sub(sub_ins)
+}
+
 /// Counts words in a string slice using Noter's shared word rules.
 #[must_use]
 pub fn count_words_str(text: &str) -> usize {
@@ -767,5 +814,67 @@ mod tests {
         );
         assert_eq!(different_rev.label.as_deref(), Some("32771 words"));
         assert_eq!(different_rev.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+    }
+
+    #[test]
+    fn incremental_word_count_matches_full_scan_across_ten_thousand_random_edits() {
+        let mut text = String::from("hello world café 世 𮯰 々 〇 123_456");
+        let mut count = count_words_str(&text);
+        let alphabet = [
+            "a",
+            "b",
+            "7",
+            " ",
+            "\n",
+            "_",
+            ".",
+            "é",
+            "世",
+            "\u{2EBF0}",
+            "\u{323B0}",
+            "\u{3005}",
+            "\u{3007}",
+            "ab cd",
+            "",
+        ];
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let next_rand = |state: &mut u64| -> usize {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            usize::try_from(*state).unwrap_or(0)
+        };
+
+        for step in 0..10_000 {
+            let boundaries: Vec<usize> = text
+                .char_indices()
+                .map(|(idx, _)| idx)
+                .chain(std::iter::once(text.len()))
+                .collect();
+            let i = next_rand(&mut rng) % boundaries.len();
+            let j = next_rand(&mut rng) % boundaries.len();
+            let (start, end) = if i <= j {
+                (boundaries[i], boundaries[j])
+            } else {
+                (boundaries[j], boundaries[i])
+            };
+            let inserted = if text.len() > 200 {
+                ""
+            } else {
+                alphabet[next_rand(&mut rng) % alphabet.len()]
+            };
+            let left = text[..start].chars().next_back();
+            let right = text[end..].chars().next();
+            let removed = text[start..end].to_owned();
+
+            count = count_words_after_edit(count, left, &removed, inserted, right);
+            text.replace_range(start..end, inserted);
+
+            assert_eq!(
+                count,
+                count_words_str(&text),
+                "incremental word count mismatch at step {step} for text={text:?}"
+            );
+        }
     }
 }

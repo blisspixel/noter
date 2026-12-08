@@ -282,7 +282,15 @@ impl LineEndingProfile {
     /// Classifies every line-ending sequence in strict UTF-8 text.
     pub fn detect(text: &str) -> Self {
         let (counts, first_positions) = scan_line_endings(text.bytes());
-        Self::from_counts(counts, || first_positions)
+        Self::from_counts(counts, |leaders| {
+            let kinds = [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr];
+            kinds
+                .into_iter()
+                .zip(leaders)
+                .filter(|&(_, leads)| leads)
+                .min_by_key(|&(kind, _)| first_positions[kind.slot()])
+                .map(|(kind, _)| kind)
+        })
     }
 
     /// Returns the profile of `after`, which differs from `before`, whose
@@ -312,13 +320,18 @@ impl LineEndingProfile {
             crlf: previous.crlf + added.crlf - removed.crlf,
             cr: previous.cr + added.cr - removed.cr,
         };
-        Self::from_counts(counts, || scan_line_endings(after.bytes()).1)
+        Self::from_counts(counts, |leaders| {
+            first_leading_line_ending(after.bytes(), leaders)
+        })
     }
 
-    /// Builds the profile for exact counts. The first position of each
-    /// convention is needed only when two conventions tie for the most
-    /// endings, so it is computed only then.
-    fn from_counts(counts: LineEndingCounts, first_positions: impl FnOnce() -> [usize; 3]) -> Self {
+    /// Builds the profile for exact counts. Tie-breaking between equal leaders
+    /// resolves lazily via `first_leader`, which scans only until the first
+    /// occurrence of any tied leader instead of rescanning the entire document.
+    fn from_counts(
+        counts: LineEndingCounts,
+        first_leader: impl FnOnce([bool; 3]) -> Option<LineEnding>,
+    ) -> Self {
         let most = counts.lf.max(counts.crlf).max(counts.cr);
         if most == 0 {
             return Self::None {
@@ -340,13 +353,10 @@ impl LineEndingProfile {
                 count: counts.total(),
             };
         }
-        if leaders.iter().filter(|&&leads| leads).count() > 1 {
-            let positions = first_positions();
-            for (kind, leads) in kinds.into_iter().zip(leaders) {
-                if leads && positions[kind.slot()] < positions[insertion.slot()] {
-                    insertion = kind;
-                }
-            }
+        if leaders.iter().filter(|&&leads| leads).count() > 1
+            && let Some(first) = first_leader(leaders)
+        {
+            insertion = first;
         }
         Self::Mixed { counts, insertion }
     }
@@ -539,6 +549,28 @@ fn counts_between(rope: &Rope, start: usize, end: usize) -> LineEndingCounts {
 }
 
 /// Counts line endings and records the first byte offset of each convention.
+fn first_leading_line_ending(
+    bytes: impl Iterator<Item = u8>,
+    leaders: [bool; 3],
+) -> Option<LineEnding> {
+    let mut bytes = bytes.peekable();
+    while let Some(byte) = bytes.next() {
+        let ending = match byte {
+            b'\r' if matches!(bytes.peek(), Some(b'\n')) => {
+                bytes.next();
+                LineEnding::CrLf
+            }
+            b'\r' => LineEnding::Cr,
+            b'\n' => LineEnding::Lf,
+            _ => continue,
+        };
+        if leaders[ending.slot()] {
+            return Some(ending);
+        }
+    }
+    None
+}
+
 fn scan_line_endings(bytes: impl Iterator<Item = u8>) -> (LineEndingCounts, [usize; 3]) {
     let mut counts = LineEndingCounts::default();
     let mut first_positions = [usize::MAX; 3];
@@ -589,15 +621,16 @@ mod tests {
     #[test]
     fn first_positions_are_read_only_to_break_a_tie() {
         let counts = |lf, crlf, cr| LineEndingCounts { lf, crlf, cr };
-        let untied = LineEndingProfile::from_counts(counts(2, 1, 0), || {
+        let untied = LineEndingProfile::from_counts(counts(2, 1, 0), |_| {
             panic!("an untied profile must not scan for first positions")
         });
         assert_eq!(untied.fallback_insertion(), LineEnding::Lf);
 
         let mut scans = 0;
-        let tied = LineEndingProfile::from_counts(counts(1, 1, 0), || {
+        let tied = LineEndingProfile::from_counts(counts(1, 1, 0), |leaders| {
             scans += 1;
-            [4, 2, usize::MAX]
+            assert_eq!(leaders, [true, true, false]);
+            Some(LineEnding::CrLf)
         });
         assert_eq!(scans, 1);
         assert_eq!(tied.fallback_insertion(), LineEnding::CrLf);
@@ -610,7 +643,7 @@ mod tests {
             crlf: 1,
             cr: 1,
         };
-        let profile = LineEndingProfile::from_counts(counts, || [3, 3, 3]);
+        let profile = LineEndingProfile::from_counts(counts, |_| None);
         assert_eq!(profile.fallback_insertion(), LineEnding::Lf);
     }
 
@@ -939,5 +972,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tied_leader_tie_breaker_stops_at_first_leading_ending_without_full_scan() {
+        // Non-leading CR appears first, then leading CRLF at byte 9, followed by
+        // 100 KiB of trailing data and an LF. Tie-breaking between LF and CRLF
+        // must pick CRLF and stop immediately after reading it (~10 bytes).
+        let mut payload = String::from("a\rbcd\r\n");
+        payload.push_str(&"x".repeat(100_000));
+        payload.push('\n');
+
+        let mut bytes_read = 0_usize;
+        let chosen = first_leading_line_ending(
+            payload.bytes().inspect(|_| bytes_read += 1),
+            [true, true, false],
+        );
+        assert_eq!(chosen, Some(LineEnding::CrLf));
+        assert!(
+            bytes_read <= 10,
+            "tie-breaker must stop at first leading ending, read {bytes_read} bytes"
+        );
+
+        // Also verify LF-before-CRLF, CR-before-LF, and None when no leader exists.
+        assert_eq!(
+            first_leading_line_ending("a\nb\r\n".bytes(), [true, true, false]),
+            Some(LineEnding::Lf)
+        );
+        assert_eq!(
+            first_leading_line_ending("a\rb\n".bytes(), [true, false, true]),
+            Some(LineEnding::Cr)
+        );
+        assert_eq!(
+            first_leading_line_ending("plain text".bytes(), [true, true, true]),
+            None
+        );
     }
 }
