@@ -74,7 +74,8 @@ regex = { version = "1.13", default-features = false, features = ["perf", "std",
 rfd = "0.18"
 skrifa = { version = "0.50", default-features = false, features = ["std"] }
 thiserror = "2.0"
-ropey = "1.6"
+ropey = { version = "1.6", default-features = false, features = ["cr_lines", "simd"] }
+unicode-segmentation = { version = "1.13", default-features = false }
 unicode-width = { version = "0.2", default-features = false }
 
 [dev-dependencies]

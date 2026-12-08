@@ -624,7 +624,10 @@ fn show_update_action_body(
             }
         }
         UpdateActionState::Checking(_) => {
-            ui.label("Checking GitHub releases...");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Checking GitHub releases...");
+            });
         }
         UpdateActionState::Ready(report) => {
             ui.label(format!(
@@ -667,8 +670,17 @@ fn show_update_action_body(
                 ui.label(format!("Archive: {}", asset.archive_name));
             }
             ui.hyperlink_to("Open release notes", &report.latest.release_notes_url);
+            if document_dirty {
+                ui.label("Save or discard unsaved changes before installing an update.");
+            }
             ui.horizontal(|ui| {
-                if ui.button("Confirm install").clicked() {
+                if ui
+                    .add_enabled(!document_dirty, egui::Button::new("Confirm install"))
+                    .on_disabled_hover_text(
+                        "Save or discard unsaved changes before installing an update.",
+                    )
+                    .clicked()
+                {
                     intent = Some(UpdateUiIntent::ConfirmInstall(report.clone()));
                 }
                 if ui.button("Cancel").clicked() {
@@ -677,7 +689,10 @@ fn show_update_action_body(
             });
         }
         UpdateActionState::Installing(_) => {
-            ui.label("Downloading and verifying SHA-256 checksum...");
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Downloading and verifying SHA-256 checksum...");
+            });
         }
         UpdateActionState::Installed(summary) => {
             ui.label(summary);
@@ -780,8 +795,27 @@ struct MarkdownQualityUiState {
     format_dialog: FormatDialogState,
     diagnostics_open: bool,
     rules: RuleSet,
-    diagnostics_cache: Option<(RuleSet, Result<QualityAnalysis, QualityError>)>,
+    diagnostics_cache: Option<(
+        u64,
+        Revision,
+        RuleSet,
+        Result<QualityAnalysis, QualityError>,
+    )>,
     in_flight: Option<InFlightDiagnostics>,
+}
+
+impl MarkdownQualityUiState {
+    fn cancel_in_flight(&mut self) {
+        if let Some(job) = self.in_flight.take() {
+            job.cancel.cancel();
+        }
+    }
+
+    fn reset_for_document(&mut self) {
+        self.cancel_in_flight();
+        self.diagnostics_cache = None;
+        self.format_dialog = FormatDialogState::Closed;
+    }
 }
 
 impl Default for MarkdownQualityUiState {
@@ -822,6 +856,37 @@ enum DiagnosticRowAction {
     ApplyFix(QualityDiagnostic),
 }
 
+fn show_format_diff_preview(
+    ui: &mut egui::Ui,
+    proposal: &FormatProposal,
+    added_color: egui::Color32,
+) {
+    egui::ScrollArea::both().max_height(260.0).show(ui, |ui| {
+        for hunk in proposal.diff().hunks().iter().take(100) {
+            ui.label(
+                egui::RichText::new(format!("Line {}:", hunk.original_line))
+                    .monospace()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            if let Some(before) = &hunk.before {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    egui::RichText::new(format!("  - {before}")).monospace(),
+                );
+            }
+            if let Some(after) = &hunk.after {
+                ui.colored_label(
+                    added_color,
+                    egui::RichText::new(format!("  + {after}")).monospace(),
+                );
+            }
+        }
+        if proposal.diff().changed_count() > 100 {
+            ui.label("... additional changed lines omitted from preview.");
+        }
+    });
+}
+
 fn show_markdown_diagnostics_list(
     ui: &mut egui::Ui,
     analysis: &QualityAnalysis,
@@ -833,12 +898,11 @@ fn show_markdown_diagnostics_list(
         .filter(|d| d.category() == DiagnosticCategory::PortableSyntax)
         .count();
     let style_count = analysis.diagnostics().len().saturating_sub(syntax_count);
+    let total = analysis.diagnostics().len();
+    let noun = if total == 1 { "finding" } else { "findings" };
     ui.label(format!(
-        "Profile: {} ({} finding(s): {} syntax, {} style{})",
+        "Profile: {} ({total} {noun}: {syntax_count} syntax, {style_count} style{})",
         analysis.profile().name(),
-        analysis.diagnostics().len(),
-        syntax_count,
-        style_count,
         if analysis.is_truncated() {
             ", capped"
         } else {
@@ -858,7 +922,7 @@ fn show_markdown_diagnostics_list(
                     DiagnosticCategory::PortableSyntax => ("Syntax", ui.visuals().warn_fg_color),
                     DiagnosticCategory::StylePolicy => ("Style", ui.visuals().weak_text_color()),
                 };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let badge =
                         egui::RichText::new(format!("[{kind}] {} L{}", diag.code(), diag.line()))
                             .monospace()
@@ -870,12 +934,12 @@ fn show_markdown_diagnostics_list(
                     {
                         action = Some(DiagnosticRowAction::JumpTo(diag.byte_range().clone()));
                     }
-                    ui.label(diag.message());
                     if let Some(fix) = diag.fix()
                         && ui.button(fix.description()).clicked()
                     {
                         action = Some(DiagnosticRowAction::ApplyFix(diag.clone()));
                     }
+                    ui.label(diag.message());
                 });
             }
         });
@@ -1172,6 +1236,7 @@ impl NoterApp {
         self.go_to_line.reset();
         self.markdown_editor.reset();
         self.markdown_issue_cache = None;
+        self.markdown_quality_ui.reset_for_document();
         self.error_msg = None;
         self.reset_external_conflict_state();
         self.view = DocumentView::Text;
@@ -1631,6 +1696,7 @@ impl NoterApp {
         self.go_to_line.reset();
         self.markdown_editor.reset();
         self.markdown_issue_cache = None;
+        self.markdown_quality_ui.reset_for_document();
         self.error_msg = None;
         self.reset_external_conflict_state();
         // Clean New skips the discard prompt, so rotate recovery identity here
@@ -1985,17 +2051,20 @@ impl NoterApp {
                     ui.label(SAVE_RECOVERY_BLOCK_MESSAGE);
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     reload = ui.button("Reload Disk Version").clicked();
                     keep = ui.button("Keep Editing").clicked();
                     save_as = ui
-                        .add_enabled(!recovery_blocked, egui::Button::new("Save As…"))
+                        .add_enabled(!recovery_blocked, egui::Button::new("Save As..."))
                         .on_disabled_hover_text(
                             "Save As is blocked until the uncertain save state is reconciled",
                         )
                         .clicked();
                     overwrite = ui
-                        .add_enabled(allow_overwrite, egui::Button::new("Overwrite Disk Version…"))
+                        .add_enabled(
+                            allow_overwrite,
+                            egui::Button::new("Overwrite Disk Version..."),
+                        )
                         .on_disabled_hover_text(
                             "Overwrite is available only when the path still points at a regular file and no uncertain save is open",
                         )
@@ -3723,7 +3792,8 @@ impl NoterApp {
         }
 
         let mut open = self.about_open;
-        let mut close = false;
+        let mut close =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         egui::Window::new("About Noter")
             .open(&mut open)
             .collapsible(false)
@@ -3743,6 +3813,10 @@ impl NoterApp {
                 }
             });
         self.about_open = dialog_remains_open(open, close);
+        if !self.about_open {
+            self.pending_selection_restore = Some(self.selection);
+            self.preserve_focus_on_selection_restore = false;
+        }
     }
 
     fn poll_update_action(&mut self) {
@@ -3795,6 +3869,12 @@ impl NoterApp {
     }
 
     fn start_confirmed_update_install(&mut self, report: UpdateCheckReport, ctx: &egui::Context) {
+        if self.has_unsaved_state() {
+            self.update_action = UpdateActionState::Failed(
+                "Save or discard unsaved changes before installing an update.".to_owned(),
+            );
+            return;
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         let context = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -3822,7 +3902,16 @@ impl NoterApp {
         let mut open = true;
         let mut close = false;
         let mut next_intent: Option<UpdateUiIntent> = None;
-        let document_dirty = self.document.is_dirty();
+        let document_dirty = self.has_unsaved_state();
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            match &self.update_action {
+                UpdateActionState::ConfirmInstall(report) => {
+                    next_intent = Some(UpdateUiIntent::CancelConfirm(report.clone()));
+                }
+                UpdateActionState::Installing(_) => {}
+                _ => close = true,
+            }
+        }
 
         egui::Window::new("Noter Updates")
             .open(&mut open)
@@ -3861,16 +3950,29 @@ impl NoterApp {
 
         if !dialog_remains_open(open, close) {
             self.updates = UpdateStatusState::Closed;
+            self.pending_selection_restore = Some(self.selection);
+            self.preserve_focus_on_selection_restore = false;
         }
     }
 
     fn apply_quality_transaction(&mut self, transaction: &EditTransaction) {
+        self.text_ime_composition = None;
+        let revision_before = self.document.revision();
         self.record_editor_change_with(transaction, Document::apply_transaction);
+        if self.document.revision() == revision_before {
+            return;
+        }
         self.text = self.document.rope().to_string();
         self.markdown_editor.reset();
         self.text_projection_cache = None;
         self.pending_selection_restore = Some(self.selection);
         self.preserve_focus_on_selection_restore = false;
+        if self.view == DocumentView::Markdown
+            && let Some(limit) = markdown_projection_limit(&self.text)
+        {
+            self.view = DocumentView::Text;
+            self.error_msg = Some(markdown_limit_message(self.text.len(), limit));
+        }
     }
 
     fn open_format_markdown_preview(&mut self) {
@@ -3916,7 +4018,8 @@ impl NoterApp {
                 };
                 self.markdown_quality_ui.in_flight = None;
                 if is_current {
-                    self.markdown_quality_ui.diagnostics_cache = Some((active_rules, result));
+                    self.markdown_quality_ui.diagnostics_cache =
+                        Some((current_serial, current_rev, active_rules, result));
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -3931,9 +4034,12 @@ impl NoterApp {
         let current_serial = self.document_editor_serial;
         let current_rev = self.document.revision();
         let active_rules = self.markdown_quality_ui.rules;
-        if let Some((cached_rules, Ok(cached))) = &self.markdown_quality_ui.diagnostics_cache
+        if let Some((cached_serial, cached_rev, cached_rules, cached_result)) =
+            &self.markdown_quality_ui.diagnostics_cache
+            && *cached_serial == current_serial
+            && *cached_rev == current_rev
             && *cached_rules == active_rules
-            && cached.is_current_for(current_serial, current_rev)
+            && !matches!(cached_result, Err(QualityError::Cancelled))
         {
             return;
         }
@@ -3951,7 +4057,8 @@ impl NoterApp {
                 active_rules,
                 &cancel,
             );
-            self.markdown_quality_ui.diagnostics_cache = Some((active_rules, result));
+            self.markdown_quality_ui.diagnostics_cache =
+                Some((current_serial, current_rev, active_rules, result));
             return;
         }
         let cancel = CancellationFlag::new();
@@ -3991,10 +4098,13 @@ impl NoterApp {
             return;
         }
         let mut open = true;
-        let mut close = false;
+        let mut close =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut apply_proposal = false;
+        let mut refresh_preview = false;
         let current_serial = self.document_editor_serial;
         let current_rev = self.document.revision();
+        let added_color = theme::save_receipt_color_for_palette(&self.active_palette(ctx.theme()));
 
         egui::Window::new("Format Markdown")
             .open(&mut open)
@@ -4017,42 +4127,20 @@ impl NoterApp {
                 }
                 FormatDialogState::Proposed(proposal) => {
                     let is_current = proposal.is_current_for(current_serial, current_rev);
+                    let changed_count = proposal.diff().changed_count();
+                    let line_word = if changed_count == 1 { "line" } else { "lines" };
                     ui.label(format!(
-                        "Profile: {} ({} changed line(s), semantic equivalence verified)",
+                        "Profile: {} ({changed_count} changed {line_word}, semantic equivalence verified)",
                         proposal.profile().name(),
-                        proposal.diff().changed_count()
                     ));
                     if !is_current {
                         ui.colored_label(
                             ui.visuals().warn_fg_color,
-                            "Document changed since preview was generated. Close and reopen Format Markdown.",
+                            "Document changed since preview was generated. Refresh preview before applying.",
                         );
                     }
                     ui.separator();
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for hunk in proposal.diff().hunks().iter().take(100) {
-                            ui.label(
-                                egui::RichText::new(format!("Line {}:", hunk.original_line))
-                                    .monospace()
-                                    .color(ui.visuals().weak_text_color()),
-                            );
-                            if let Some(before) = &hunk.before {
-                                ui.colored_label(
-                                    ui.visuals().error_fg_color,
-                                    egui::RichText::new(format!("  - {before}")).monospace(),
-                                );
-                            }
-                            if let Some(after) = &hunk.after {
-                                ui.colored_label(
-                                    ui.visuals().hyperlink_color,
-                                    egui::RichText::new(format!("  + {after}")).monospace(),
-                                );
-                            }
-                        }
-                        if proposal.diff().changed_count() > 100 {
-                            ui.label("... additional changed lines omitted from preview.");
-                        }
-                    });
+                    show_format_diff_preview(ui, proposal, added_color);
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui
@@ -4061,6 +4149,9 @@ impl NoterApp {
                         {
                             apply_proposal = true;
                         }
+                        if !is_current && ui.button("Refresh preview").clicked() {
+                            refresh_preview = true;
+                        }
                         if ui.button("Cancel").clicked() {
                             close = true;
                         }
@@ -4068,6 +4159,10 @@ impl NoterApp {
                 }
             });
 
+        if refresh_preview {
+            self.open_format_markdown_preview();
+            return;
+        }
         if apply_proposal {
             if let FormatDialogState::Proposed(proposal) =
                 std::mem::take(&mut self.markdown_quality_ui.format_dialog)
@@ -4079,6 +4174,8 @@ impl NoterApp {
         }
         if !dialog_remains_open(open, close) {
             self.markdown_quality_ui.format_dialog = FormatDialogState::Closed;
+            self.pending_selection_restore = Some(self.selection);
+            self.preserve_focus_on_selection_restore = false;
         }
     }
 
@@ -4088,7 +4185,8 @@ impl NoterApp {
         }
         self.refresh_markdown_diagnostics(ctx);
         let mut open = true;
-        let mut close = false;
+        let mut close =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut open_format = false;
         let mut next_rules = self.markdown_quality_ui.rules;
         let mut row_action: Option<DiagnosticRowAction> = None;
@@ -4118,7 +4216,11 @@ impl NoterApp {
                     }
                     for rule in QualityRule::ALL {
                         let enabled = next_rules.contains(rule);
-                        if ui.selectable_label(enabled, rule.code()).clicked() {
+                        if ui
+                            .selectable_label(enabled, rule.code())
+                            .on_hover_text(rule.description())
+                            .clicked()
+                        {
                             next_rules = next_rules.with(rule, !enabled);
                         }
                     }
@@ -4132,7 +4234,7 @@ impl NoterApp {
                         .markdown_quality_ui
                         .diagnostics_cache
                         .as_ref()
-                        .map(|(_, res)| res)
+                        .map(|(_, _, _, res)| res)
                     {
                         None => {
                             ui.label("No analysis available.");
@@ -4172,6 +4274,9 @@ impl NoterApp {
         }
         if !dialog_remains_open(open, close) {
             self.markdown_quality_ui.diagnostics_open = false;
+            self.markdown_quality_ui.cancel_in_flight();
+            self.pending_selection_restore = Some(self.selection);
+            self.preserve_focus_on_selection_restore = false;
         }
     }
 
@@ -4211,6 +4316,7 @@ impl NoterApp {
         let target = Selection::new(range.start, range.end);
         self.selection = target;
         self.pending_selection_restore = Some(target);
+        self.preserve_focus_on_selection_restore = false;
     }
 
     fn show_unsaved_changes_confirmation(
@@ -4259,14 +4365,17 @@ impl NoterApp {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
+                    let disabled_save_hint = if self.save_is_blocked() {
+                        "Ordinary Save is blocked until the uncertain save state is reconciled"
+                    } else {
+                        "Ordinary Save is blocked until the external file change is resolved"
+                    };
                     save = ui
                         .add_enabled(
                             !save_is_blocked,
                             egui::Button::new(egui::RichText::new("Save").strong()),
                         )
-                        .on_disabled_hover_text(
-                            "Ordinary Save is blocked until the uncertain save state is reconciled",
-                        )
+                        .on_disabled_hover_text(disabled_save_hint)
                         .clicked();
                     discard = ui.button("Discard Changes").clicked();
                     cancel = ui.button("Cancel").clicked();
@@ -4390,15 +4499,17 @@ impl NoterApp {
 
     fn show_error(&mut self, ui: &mut egui::Ui) {
         let dismiss = self.error_msg.as_deref().is_some_and(|error| {
-            Self::show_wrapping_bar(
-                ui,
-                "error_bar",
-                &format!("Error: {error}"),
-                ui.visuals().error_fg_color,
-            )
+            let banner = if error.starts_with("Not saved") || error.starts_with("Error:") {
+                error.to_owned()
+            } else {
+                format!("Error: {error}")
+            };
+            Self::show_wrapping_bar(ui, "error_bar", &banner, ui.visuals().error_fg_color)
         });
         if dismiss {
             self.error_msg = None;
+            self.pending_selection_restore = Some(self.selection);
+            self.preserve_focus_on_selection_restore = false;
         }
     }
 
@@ -4610,7 +4721,17 @@ impl NoterApp {
                             } else {
                                 format!("Markdown checks: {issue_count}")
                             };
-                            ui.label(label);
+                            if ui
+                                .add(egui::Button::new(label).frame(false))
+                                .on_hover_text("Open Markdown Diagnostics")
+                                .clicked()
+                            {
+                                self.markdown_quality_ui.diagnostics_open =
+                                    !self.markdown_quality_ui.diagnostics_open;
+                                if self.markdown_quality_ui.diagnostics_open {
+                                    self.refresh_markdown_diagnostics(ui.ctx());
+                                }
+                            }
                             ui.separator();
                         }
                         if show_extended {
@@ -4709,7 +4830,7 @@ impl NoterApp {
                     let editor_is_active = self.markdown_editor.is_editing();
                     let zoom = self.editor_zoom;
                     if !editor_is_active && ui.available_width() >= INLINE_ZOOM_MIN_WIDTH + 300.0 {
-                        ui.weak("Click or drag in formatted text to edit or format");
+                        ui.weak("Click, drag, or press Enter in text to edit");
                     }
                     if ui.available_width() >= INLINE_ZOOM_MIN_WIDTH {
                         ui.add_space(ui.available_width() - INLINE_ZOOM_MIN_WIDTH);
@@ -5793,6 +5914,7 @@ impl NoterApp {
         self.go_to_line.reset();
         self.markdown_editor.reset();
         self.markdown_issue_cache = None;
+        self.markdown_quality_ui.reset_for_document();
         self.error_msg = None;
         self.reset_external_conflict_state();
         self.view = DocumentView::Text;

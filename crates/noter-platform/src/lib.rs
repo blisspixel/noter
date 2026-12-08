@@ -849,7 +849,7 @@ mod imp {
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
     use rustix::fs::{
         AtFlags, Gid, Mode, OFlags, RawMode, RenameFlags, Uid, fchmod, fchown, linkat, openat,
@@ -1713,47 +1713,70 @@ mod imp {
     /// arming thread, then `ready` is stored with release. The handler reads
     /// `termios` only after an acquire load sees that store. `leave_ptr`
     /// addresses a `'static` slice.
+    const TERMINATE_UNINIT: u8 = 0;
+    const TERMINATE_WRITING: u8 = 1;
+    const TERMINATE_READY: u8 = 2;
+
     struct TerminateRestore {
-        ready: AtomicBool,
+        state: AtomicU8,
         leave_ptr: AtomicPtr<u8>,
         leave_len: AtomicUsize,
         termios: UnsafeCell<MaybeUninit<libc::termios>>,
     }
 
-    // SAFETY: the arming thread writes `termios` before the release store of
-    // `ready`, and the handler reads it only after the matching acquire load.
-    // The leave pointer stays valid for the process lifetime.
+    // SAFETY: the first arming thread transitions `state` from UNINIT to
+    // WRITING via `compare_exchange`, writes `termios` and the leave slice
+    // exclusively, then publishes `READY` with Release ordering. Subsequent
+    // calls return early without writing, and the signal handler reads only
+    // after observing `READY` with Acquire ordering.
     #[allow(unsafe_code)]
     unsafe impl Sync for TerminateRestore {}
 
     static TERMINATE_RESTORE: TerminateRestore = TerminateRestore {
-        ready: AtomicBool::new(false),
+        state: AtomicU8::new(TERMINATE_UNINIT),
         leave_ptr: AtomicPtr::new(std::ptr::null_mut()),
         leave_len: AtomicUsize::new(0),
         termios: UnsafeCell::new(MaybeUninit::uninit()),
     };
 
     /// Arms the `SIGTERM` handler with the settings captured before raw mode.
+    ///
+    /// One-shot per process: once armed, subsequent calls are ignored so an
+    /// active signal handler can never race with a re-write of `termios` or
+    /// the leave-screen slice.
     pub fn unix_restore_terminal_on_terminate(
         restorer: UnixTerminalRestorer,
         leave_screen: &'static [u8],
     ) {
-        // SAFETY: `termios` is exclusively written here, before `ready` is
-        // published. `sigaction` installs one handler for a valid signal
-        // number. The mask and flags stay zero, so this handler is not
-        // re-entered while it restores the terminal. `sighandler_t` is a
-        // `size_t` in this binding, so the function pointer crosses that
-        // boundary; the handler itself has the C signature POSIX requires.
+        if TERMINATE_RESTORE
+            .state
+            .compare_exchange(
+                TERMINATE_UNINIT,
+                TERMINATE_WRITING,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+        // SAFETY: the CAS above guarantees exclusive write access to
+        // `termios` before `TERMINATE_READY` is published. `sigaction`
+        // installs one handler for a valid signal number with zero flags/mask
+        // so it is not re-entered while restoring. `sighandler_t` is a `size_t`
+        // in this binding; the handler has the POSIX C signature.
         #[allow(unsafe_code, clippy::fn_to_numeric_cast)]
         unsafe {
             (*TERMINATE_RESTORE.termios.get()).write(restorer.orig_termios);
             TERMINATE_RESTORE
                 .leave_ptr
-                .store(leave_screen.as_ptr().cast_mut(), Ordering::Release);
+                .store(leave_screen.as_ptr().cast_mut(), Ordering::Relaxed);
             TERMINATE_RESTORE
                 .leave_len
-                .store(leave_screen.len(), Ordering::Release);
-            TERMINATE_RESTORE.ready.store(true, Ordering::Release);
+                .store(leave_screen.len(), Ordering::Relaxed);
+            TERMINATE_RESTORE
+                .state
+                .store(TERMINATE_READY, Ordering::Release);
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = unix_terminate_restore_handler as *const () as libc::sighandler_t;
             libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut());
@@ -1766,20 +1789,20 @@ mod imp {
     }
 
     fn unix_apply_terminal_terminate() {
-        if !TERMINATE_RESTORE.ready.load(Ordering::Acquire) {
+        if TERMINATE_RESTORE.state.load(Ordering::Acquire) != TERMINATE_READY {
             unix_end_terminated_process();
             return;
         }
-        // SAFETY: `ready` was stored with release after `termios` was written
-        // and the leave pointer was published. `tcsetattr` and `write` are
-        // async-signal-safe and use only those published values. The leave
-        // sequence is shorter than a terminal write, so one `write` delivers it.
+        // SAFETY: `TERMINATE_READY` was stored with Release after `termios`
+        // and the leave slice were written once and frozen forever.
+        // `tcsetattr` and `write` are async-signal-safe and read only those
+        // published immutable values.
         #[allow(unsafe_code)]
         unsafe {
             let settings = (*TERMINATE_RESTORE.termios.get()).assume_init_ref();
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, settings);
-            let bytes = TERMINATE_RESTORE.leave_ptr.load(Ordering::Acquire);
-            let length = TERMINATE_RESTORE.leave_len.load(Ordering::Acquire);
+            let bytes = TERMINATE_RESTORE.leave_ptr.load(Ordering::Relaxed);
+            let length = TERMINATE_RESTORE.leave_len.load(Ordering::Relaxed);
             if !bytes.is_null() {
                 libc::write(
                     libc::STDOUT_FILENO,
@@ -3368,14 +3391,14 @@ mod imp {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, DELETE, FILE_ADD_FILE,
         FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-        FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH,
-        MoveFileExW, READ_CONTROL, ReplaceFileW, SYNCHRONIZE, SetFileInformationByHandle,
-        WRITE_DAC,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_EXECUTE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
+        FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, MOVEFILE_WRITE_THROUGH, MoveFileExW, READ_CONTROL,
+        ReplaceFileW, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC,
     };
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT,
@@ -4115,8 +4138,18 @@ mod imp {
     /// attribute update is rejected.
     #[allow(unsafe_code)]
     pub fn windows_mark_not_content_indexed(path: &Path) -> io::Result<()> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
         let current = windows_timestamp_information(&file)?;
+        if (current.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot modify attributes on a Windows reparse point",
+            ));
+        }
         let info = FILE_BASIC_INFO {
             CreationTime: 0,
             LastAccessTime: 0,
@@ -4944,6 +4977,12 @@ mod imp {
             raw,
             deallocate: LocalFree,
         };
+        if guard.raw.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows returned a null security identifier string",
+            ));
+        }
         let Some(length) = (0..MAX_SID_STRING_UNITS).find(|index| {
             // SAFETY: Windows SID strings are NUL-terminated and bounded well
             // below MAX_SID_STRING_UNITS; the guard keeps the allocation live.
@@ -4988,6 +5027,12 @@ mod imp {
             raw,
             deallocate: LocalFree,
         };
+        if guard.raw.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Windows returned a null security descriptor string",
+            ));
+        }
         let length = usize::try_from(length).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,

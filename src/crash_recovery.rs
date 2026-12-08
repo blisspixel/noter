@@ -701,7 +701,7 @@ impl CrashRecoverySession {
         };
         let selection = record.selection();
 
-        let mut document = match Document::from_bytes(record.content()) {
+        let mut document = match Document::from_bytes_with_bom(record.content(), record.bom()) {
             Ok(document) => document,
             Err(error) => {
                 self.cleanup_failure |= source_store.release_claim(claim).is_err();

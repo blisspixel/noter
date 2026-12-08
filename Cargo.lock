@@ -1711,6 +1711,7 @@ dependencies = [
  "skrifa 0.50.0",
  "tempfile",
  "thiserror 2.0.19",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

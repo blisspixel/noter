@@ -468,7 +468,7 @@ impl MarkdownCommand {
         )
     }
 
-    fn paint_icon(self, ui: &egui::Ui, response: &egui::Response, enabled: bool) {
+    fn paint_icon(self, ui: &egui::Ui, response: &egui::Response, enabled: bool, selected: bool) {
         if !matches!(
             self,
             Self::Italic | Self::Link | Self::BulletedList | Self::Quote
@@ -477,7 +477,10 @@ impl MarkdownCommand {
             return;
         }
         let color = if enabled {
-            ui.style().interact(response).fg_stroke.color
+            ui.style()
+                .interact_selectable(response, selected)
+                .fg_stroke
+                .color
         } else {
             ui.visuals().widgets.noninteractive.fg_stroke.color
         };
@@ -590,6 +593,42 @@ enum NativeClipboardAction {
     Cut,
 }
 
+fn closing_delimiter_step_chars(
+    draft: &str,
+    caret_byte: usize,
+    style: InlineFormatStyle,
+) -> Option<usize> {
+    let rest = draft.get(caret_byte..)?;
+    let (delimiter_char, expected_run) = match style {
+        InlineFormatStyle::Bold => {
+            if rest.starts_with("__") {
+                ('_', 2)
+            } else {
+                ('*', 2)
+            }
+        }
+        InlineFormatStyle::Italic => {
+            if rest.starts_with('_') {
+                ('_', 1)
+            } else {
+                ('*', 1)
+            }
+        }
+        InlineFormatStyle::Strikethrough => ('~', 2),
+        InlineFormatStyle::InlineCode => ('`', 1),
+    };
+    let run = rest.chars().take_while(|&ch| ch == delimiter_char).count();
+    if run == expected_run
+        || (run == 3
+            && matches!(style, InlineFormatStyle::Bold | InlineFormatStyle::Italic)
+            && matches!(delimiter_char, '*' | '_'))
+    {
+        Some(run)
+    } else {
+        None
+    }
+}
+
 impl ActiveBlock {
     fn new(source_range: Range<usize>, draft: String, editor_serial: u64) -> Self {
         let end = draft.chars().count();
@@ -618,31 +657,24 @@ impl ActiveBlock {
             && let Some(style) = command.sticky_inline_style()
         {
             let caret_byte = self.selection.to_byte_selection(&self.draft).active();
-            if markdown_command_is_active(&self.draft, range.clone(), command) {
-                if self
-                    .draft
-                    .get(caret_byte..)
-                    .is_some_and(|rest| rest.starts_with(style.marker()))
+            if markdown_command_is_active(&self.draft, range, command) {
+                if let Some(step_chars) =
+                    closing_delimiter_step_chars(&self.draft, caret_byte, style)
                 {
-                    let next_char = self.selection.active + style.marker().chars().count();
-                    self.selection = CharSelection::caret(next_char);
-                    self.sticky_format.clear();
-                    self.request_focus = true;
-                    return;
+                    self.selection = CharSelection::caret(self.selection.active + step_chars);
                 }
-            } else {
-                if self.sticky_format.contains(style)
-                    || !inline_marker_insertion_is_ambiguous(
-                        &self.draft,
-                        &(caret_byte..caret_byte),
-                        style.marker(),
-                    )
-                {
-                    self.sticky_format.toggle(style, caret_byte);
-                }
-                self.request_focus = true;
-                return;
+                self.sticky_format.clear();
+            } else if self.sticky_format.contains(style)
+                || !inline_marker_insertion_is_ambiguous(
+                    &self.draft,
+                    &(caret_byte..caret_byte),
+                    style.marker(),
+                )
+            {
+                self.sticky_format.toggle(style, caret_byte);
             }
+            self.request_focus = true;
+            return;
         }
         self.sticky_format.clear();
         let result = apply_markdown_command(&self.draft, range, command);
@@ -718,6 +750,10 @@ impl ActiveBlock {
         let Some(before) = before else {
             return;
         };
+        if self.selection.anchor != self.selection.active {
+            self.sticky_format.clear();
+            return;
+        }
         if changed {
             if let Some(synthesis) =
                 self.sticky_format
@@ -1468,12 +1504,10 @@ impl MarkdownEditor {
                 .selected(selected);
             let response = ui
                 .add_enabled(enabled, button.min_size(command.button_size()))
-                .on_hover_text(if enabled {
-                    command.hover_text(ui.ctx())
-                } else {
-                    "Click, press Enter or Space, or drag in formatted text to activate formatting"
-                        .to_owned()
-                });
+                .on_hover_text(command.hover_text(ui.ctx()))
+                .on_disabled_hover_text(
+                    "Click, press Enter or Space, or drag in formatted text to activate formatting",
+                );
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::Role::Button,
@@ -1482,7 +1516,7 @@ impl MarkdownEditor {
                     command.menu_label(),
                 )
             });
-            command.paint_icon(ui, &response, enabled);
+            command.paint_icon(ui, &response, enabled, selected);
             if response.clicked() {
                 requested_action.get_or_insert(ToolbarAction::Command(command));
             }
@@ -2062,8 +2096,7 @@ impl MarkdownEditor {
         label
             .response
             .clone()
-            .on_hover_cursor(egui::CursorIcon::Text)
-            .on_hover_text("Drag to select, click to edit, or focus and press Enter or Space");
+            .on_hover_cursor(egui::CursorIcon::Text);
 
         if label.response.drag_started_by(egui::PointerButton::Primary)
             && let Some(position) = ui.input(|input| input.pointer.press_origin())
@@ -2148,8 +2181,7 @@ impl MarkdownEditor {
             return (false, false, None);
         };
         let editor_id = active.editor_id();
-        let sticky_before = (!active.sticky_format.is_empty() && active.ime_composition.is_none())
-            .then(|| active.draft.clone());
+        let sticky_before = (!active.sticky_format.is_empty()).then(|| active.draft.clone());
         let (
             native_cut_changed,
             restore_selection,

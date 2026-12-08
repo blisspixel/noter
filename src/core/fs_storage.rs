@@ -522,7 +522,11 @@ impl TemporaryFile {
             return Ok(false);
         }
 
-        let reopened = File::open(&self.path)?;
+        let reopened = noter_platform::open_existing_no_follow(&self.path)?;
+        let reopened_meta = reopened.metadata()?;
+        if !is_supported_regular_entry(reopened_meta.is_file(), is_final_link(&reopened_meta)) {
+            return Ok(false);
+        }
         Ok(noter_platform::file_facts(&reopened)?.identity() == self.identity)
     }
 
@@ -861,9 +865,23 @@ impl Storage for FilesystemStorage {
             ));
         }
 
-        let source_file = File::open(destination).map_err(|error| {
-            redacted_io_error(SaveStage::ApplyMetadata, "open metadata source", &error)
+        let source_file =
+            noter_platform::open_existing_no_follow(destination).map_err(|error| {
+                redacted_io_error(SaveStage::ApplyMetadata, "open metadata source", &error)
+            })?;
+        let source_meta = source_file.metadata().map_err(|error| {
+            redacted_io_error(
+                SaveStage::ApplyMetadata,
+                "read metadata-source permissions",
+                &error,
+            )
         })?;
+        if !is_supported_regular_entry(source_meta.is_file(), is_final_link(&source_meta)) {
+            return Err(StorageError::new(
+                SaveStage::ApplyMetadata,
+                "destination changed to a non-regular entry while opening metadata source",
+            ));
+        }
         let source_facts = noter_platform::file_facts(&source_file).map_err(|error| {
             redacted_io_error(
                 SaveStage::ApplyMetadata,
@@ -877,18 +895,7 @@ impl Storage for FilesystemStorage {
                 "destination changed while opening metadata source",
             ));
         }
-        if source_file
-            .metadata()
-            .map_err(|error| {
-                redacted_io_error(
-                    SaveStage::ApplyMetadata,
-                    "read metadata-source permissions",
-                    &error,
-                )
-            })?
-            .permissions()
-            .readonly()
-        {
+        if source_meta.permissions().readonly() {
             return Err(StorageError::new(
                 SaveStage::ApplyMetadata,
                 "destination is read-only and requires an explicit permission change or Save As",

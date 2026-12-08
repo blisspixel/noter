@@ -507,6 +507,13 @@ impl ActiveFormattingState {
         if !inserted
             .chars()
             .any(|ch| !ch.is_control() && !ch.is_whitespace())
+            || inserted.contains(['\n', '\r'])
+            || inserted.chars().next().is_some_and(char::is_whitespace)
+            || inserted
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+            || self.conflicts_with_inserted(inserted)
         {
             self.clear();
             return None;
@@ -527,6 +534,14 @@ impl ActiveFormattingState {
         let caret_byte = anchor + opening.len() + inserted.len();
         self.clear();
         Some(StickySynthesis { text, caret_byte })
+    }
+
+    fn conflicts_with_inserted(&self, inserted: &str) -> bool {
+        (self.contains(InlineFormatStyle::InlineCode) && inserted.contains('`'))
+            || ((self.contains(InlineFormatStyle::Bold)
+                || self.contains(InlineFormatStyle::Italic))
+                && inserted.contains('*'))
+            || (self.contains(InlineFormatStyle::Strikethrough) && inserted.contains('~'))
     }
 }
 
@@ -846,6 +861,35 @@ mod tests {
         state.toggle(InlineFormatStyle::InlineCode, 2);
         assert_eq!(state.apply_post_edit("ab", "ab\u{0007}", 64), None);
         assert!(state.is_empty());
+
+        // Multiline, leading/trailing whitespace, and delimiter-conflicting insertions
+        // clear virtual state rather than synthesizing invalid CommonMark.
+        for (style, inserted) in [
+            (InlineFormatStyle::Bold, "a\nb"),
+            (InlineFormatStyle::Bold, " world"),
+            (InlineFormatStyle::Bold, "world "),
+            (InlineFormatStyle::Bold, "a*b"),
+            (InlineFormatStyle::Italic, "*"),
+            (InlineFormatStyle::InlineCode, "`"),
+            (InlineFormatStyle::Strikethrough, "~"),
+        ] {
+            state.toggle(style, 2);
+            let after = format!("ab{inserted}");
+            assert_eq!(
+                state.apply_post_edit("ab", &after, 64),
+                None,
+                "style={style:?} inserted={inserted:?}"
+            );
+            assert!(state.is_empty());
+        }
+
+        // Happy-path Strikethrough synthesis verifies `conflicts_with_inserted`
+        // only rejects `~` and wraps ordinary text cleanly.
+        state.toggle(InlineFormatStyle::Strikethrough, 2);
+        let strike = state
+            .apply_post_edit("ab", "abx", 64)
+            .expect("strikethrough synthesis");
+        assert_eq!(strike.into_text(), "ab~~x~~");
 
         // No-op when anchor is unset.
         assert_eq!(state.apply_post_edit("ab", "abx", 64), None);

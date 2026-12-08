@@ -541,4 +541,28 @@ mod tests {
             ViewportSlice::project(1, doc.revision(), doc.rope(), ViewportSpec::default());
         assert_eq!(restored.lines()[2].display_text, "line 2");
     }
+
+    #[test]
+    fn unicode_line_separators_and_form_feeds_do_not_split_logical_lines() {
+        for sample in ["a\u{2028}b", "a\u{2029}b", "a\x0Cb", "a\x0Bb", "a\u{0085}b"] {
+            let rope = Rope::from_str(sample);
+            assert_eq!(
+                logical_line_count(&rope),
+                1,
+                "{sample:?} must remain one logical line"
+            );
+            let slice =
+                ViewportSlice::project(1, Revision::INITIAL, &rope, ViewportSpec::default());
+            assert_eq!(slice.lines().len(), 1);
+            assert_eq!(slice.lines()[0].display_text, sample);
+            for offset in 0..=sample.len() {
+                if !sample.is_char_boundary(offset) {
+                    continue;
+                }
+                let (line, col) = source_byte_to_line_col(&rope, offset).expect("round trip");
+                assert_eq!(line, 0);
+                assert_eq!(line_col_to_source_byte(&rope, line, col), Some(offset));
+            }
+        }
+    }
 }

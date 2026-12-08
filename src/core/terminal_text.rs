@@ -7,12 +7,15 @@
 //! from untrusted text goes through `push_display`, which replaces anything
 //! the terminal could interpret with a visible substitute.
 //!
-//! Columns here are terminal cells. Wide East Asian characters take two cells
-//! and combining marks take none, following Unicode Standard Annex #11 as
-//! implemented by `unicode-width`.
+//! Columns here are terminal cells. Wide East Asian characters and emoji
+//! sequences take two cells and combining marks attach to their extended
+//! grapheme cluster, following Unicode Standard Annex #11 and #29 as
+//! implemented by `unicode-width` and `unicode-segmentation`.
 
+use std::ops::ControlFlow;
 use std::path::Path;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Column interval between tab stops when a tab character is drawn.
 pub const TAB_STOP: usize = 4;
@@ -23,11 +26,11 @@ pub const REPLACEMENT: char = '\u{FFFD}';
 // The locale clock applies this same predicate before it trims.
 pub use noter_platform::is_terminal_unsafe;
 
-/// Escapes terminal controls in a diagnostic path while keeping ordinary
-/// separators and printable characters readable.
-pub fn escaped_cli_path(path: &Path) -> String {
+/// Escapes terminal-unsafe scalars in `text` while keeping ordinary printable
+/// characters readable.
+pub fn escape_terminal_text(text: &str) -> String {
     let mut escaped = String::new();
-    for character in path.display().to_string().chars() {
+    for character in text.chars() {
         if is_terminal_unsafe(character) {
             escaped.extend(character.escape_debug());
         } else {
@@ -35,6 +38,12 @@ pub fn escaped_cli_path(path: &Path) -> String {
         }
     }
     escaped
+}
+
+/// Escapes terminal controls in a diagnostic path while keeping ordinary
+/// separators and printable characters readable.
+pub fn escaped_cli_path(path: &Path) -> String {
+    escape_terminal_text(&path.display().to_string())
 }
 
 /// Returns the cells `character` occupies when drawn starting at `column`.
@@ -64,69 +73,145 @@ pub fn push_display(out: &mut String, character: char, column: usize) -> usize {
     width
 }
 
+/// Visits `(byte_offset, cluster)` over display units of `text`.
+///
+/// Extended grapheme clusters are preserved intact when every scalar in the
+/// cluster is terminal-safe. Any cluster containing a terminal-unsafe scalar
+/// (including `\t`, C0/C1 controls, bidi controls, and line separators) is
+/// split into individual scalars so no control character can hide inside a
+/// cluster.
+pub fn for_each_display_cluster<'a>(
+    text: &'a str,
+    mut visit: impl FnMut(usize, &'a str) -> ControlFlow<()>,
+) {
+    for (cluster_start, cluster) in text.grapheme_indices(true) {
+        if cluster.chars().any(is_terminal_unsafe) {
+            for (rel_offset, character) in cluster.char_indices() {
+                let len = character.len_utf8();
+                let scalar = &cluster[rel_offset..rel_offset + len];
+                if visit(cluster_start + rel_offset, scalar).is_break() {
+                    return;
+                }
+            }
+        } else if visit(cluster_start, cluster).is_break() {
+            return;
+        }
+    }
+}
+
+/// Returns the cells one display `cluster` occupies when drawn at `column`.
+pub fn cluster_width(cluster: &str, column: usize) -> usize {
+    let mut chars = cluster.chars();
+    let Some(first) = chars.next() else {
+        return 0;
+    };
+    if chars.next().is_none() {
+        return cell_width(first, column);
+    }
+    if cluster.chars().any(is_terminal_unsafe) {
+        return cluster.chars().fold(0, |width, character| {
+            width + cell_width(character, column + width)
+        });
+    }
+    cluster.width()
+}
+
+/// Appends one display `cluster` as drawn at `column` and returns its width.
+pub fn push_display_cluster(out: &mut String, cluster: &str, column: usize) -> usize {
+    let mut chars = cluster.chars();
+    let Some(first) = chars.next() else {
+        return 0;
+    };
+    if chars.next().is_none() {
+        return push_display(out, first, column);
+    }
+    if cluster.chars().any(is_terminal_unsafe) {
+        return cluster.chars().fold(0, |width, character| {
+            width + push_display(out, character, column + width)
+        });
+    }
+    out.push_str(cluster);
+    cluster.width()
+}
+
 /// Returns `text` with every unsafe character replaced, for one-line labels
 /// such as file names, status messages, and prompt input.
 pub fn sanitize_line(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut column = 0;
-    for character in text.chars() {
-        column += push_display(&mut out, character, column);
-    }
+    for_each_display_cluster(text, |_, cluster| {
+        column += push_display_cluster(&mut out, cluster, column);
+        ControlFlow::Continue(())
+    });
     out
 }
 
 /// Returns `text` sanitized and cut or padded to exactly `width` cells.
 ///
-/// A wide character that would straddle the last cell is replaced by a
-/// space, so the result never draws past `width`.
+/// A wide character or emoji cluster that would straddle the last cell is
+/// replaced by spaces, so the result never draws past `width`.
 pub fn fit_line(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     let mut out = String::with_capacity(width);
     let mut column = 0;
-    for character in text.chars() {
-        let cells = cell_width(character, column);
-        if column + cells > width {
-            break;
+    for_each_display_cluster(text, |_, cluster| {
+        let cells = cluster_width(cluster, column);
+        if column + cells > width || (cells == 0 && column == width) {
+            return ControlFlow::Break(());
         }
-        column += push_display(&mut out, character, column);
-    }
+        column += push_display_cluster(&mut out, cluster, column);
+        ControlFlow::Continue(())
+    });
     out.extend(std::iter::repeat_n(' ', width - column));
     out
 }
 
 /// Returns the cells `text` occupies when drawn from column zero.
 pub fn display_width(text: &str) -> usize {
-    text.chars().fold(0, |column, character| {
-        column + cell_width(character, column)
-    })
+    let mut column = 0;
+    for_each_display_cluster(text, |_, cluster| {
+        column += cluster_width(cluster, column);
+        ControlFlow::Continue(())
+    });
+    column
 }
 
 /// Returns the column where the character at byte `offset` of `line` starts.
 ///
-/// An offset past the end, or inside a character, counts every character
+/// An offset past the end, or inside a grapheme cluster, counts every cluster
 /// that starts before it.
 pub fn column_of(line: &str, offset: usize) -> usize {
-    line.char_indices()
-        .take_while(|(start, _)| *start < offset)
-        .fold(0, |column, (_, character)| {
-            column + cell_width(character, column)
-        })
+    let mut column = 0;
+    for_each_display_cluster(line, |start, cluster| {
+        if start >= offset {
+            return ControlFlow::Break(());
+        }
+        column += cluster_width(cluster, column);
+        ControlFlow::Continue(())
+    });
+    column
 }
 
-/// Returns the byte offset of the character drawn at `column` of `line`.
+/// Returns the byte offset of the grapheme cluster drawn at `column` of `line`.
 ///
-/// A column inside a wide character or a tab resolves to that character's
-/// start, and a column past the end resolves to the end of the line, so the
-/// result is always a character boundary.
+/// A column inside a wide character, emoji sequence, or tab resolves to that
+/// cluster's start, and a column past the end resolves to the end of the line,
+/// so the result is always a character boundary.
 pub fn offset_at_column(line: &str, column: usize) -> usize {
     let mut start_column = 0;
-    for (offset, character) in line.char_indices() {
-        let width = cell_width(character, start_column);
+    let mut found = line.len();
+    for_each_display_cluster(line, |offset, cluster| {
+        let width = cluster_width(cluster, start_column);
         if column < start_column + width {
-            return offset;
+            found = offset;
+            return ControlFlow::Break(());
         }
         start_column += width;
-    }
-    line.len()
+        ControlFlow::Continue(())
+    });
+    found
 }
 
 #[cfg(test)]
@@ -223,6 +308,60 @@ mod tests {
         assert_eq!(offset_at_column(line, 4), 5);
         assert_eq!(offset_at_column(line, 5), line.len());
         assert_eq!(offset_at_column(line, 50), line.len());
+    }
+
+    #[test]
+    fn extended_grapheme_clusters_use_cluster_cell_widths() {
+        // Skin-tone modifier, ZWJ sequence, VS16 emoji, keycap, regional flag, combining mark.
+        let thumb_light = "\u{1F44D}\u{1F3FB}";
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let heart = "\u{2764}\u{FE0F}";
+        let keycap = "1\u{FE0F}\u{20E3}";
+        let flag = "\u{1F1FA}\u{1F1F8}";
+
+        assert_eq!(display_width(thumb_light), 2);
+        assert_eq!(display_width(family), 2);
+        assert_eq!(display_width(heart), 2);
+        assert_eq!(display_width(keycap), 2);
+        assert_eq!(display_width(flag), 2);
+        assert_eq!(display_width("e\u{0301}"), 1);
+
+        // Straddling a 2-cell emoji cluster pads cleanly instead of splitting it.
+        assert_eq!(fit_line(&format!("a{family}b"), 2), "a ");
+        assert_eq!(fit_line(&format!("a{family}b"), 3), format!("a{family}"));
+        assert_eq!(fit_line(&format!("a{family}b"), 4), format!("a{family}b"));
+        assert_eq!(fit_line("\u{0301}a", 0), "");
+
+        // Column <-> offset mapping treats the whole grapheme cluster as one unit.
+        let line = format!("a{family}b");
+        let after_family = 1 + family.len();
+        assert_eq!(column_of(&line, 1), 1);
+        assert_eq!(column_of(&line, after_family), 3);
+        assert_eq!(offset_at_column(&line, 1), 1);
+        assert_eq!(offset_at_column(&line, 2), 1);
+        assert_eq!(offset_at_column(&line, 3), after_family);
+
+        // Unsafe characters adjacent to or inside a cluster are still replaced.
+        let mut out = String::new();
+        assert_eq!(push_display_cluster(&mut out, "", 0), 0);
+        assert_eq!(cluster_width("", 0), 0);
+        assert_eq!(cluster_width("a\u{1B}", 0), 2);
+        assert_eq!(push_display_cluster(&mut out, "a\u{1B}", 0), 2);
+        assert_eq!(out, "a\u{FFFD}");
+        assert_eq!(display_width("\r\n"), 2);
+        assert_eq!(sanitize_line("\r\n"), "\u{FFFD}\u{FFFD}");
+
+        // Multi-scalar unsafe cluster with tab at nonzero column, nonzero offset,
+        // and trailing zero-width cluster at exact width boundary.
+        assert_eq!(cluster_width("a\t", 1), 3);
+        let mut tab_out = String::new();
+        assert_eq!(push_display_cluster(&mut tab_out, "a\t", 1), 3);
+        assert_eq!(tab_out, "a  ");
+        assert_eq!(column_of("a\r\nb", 2), 2);
+        assert_eq!(offset_at_column("a\r\nb", 2), 2);
+        assert_eq!(fit_line("a\r\nb", 2), "a\u{FFFD}");
+        assert_eq!(fit_line("a\u{200B}", 1), "a");
+        assert_eq!(fit_line("\u{0301}a", 1), "\u{0301}a");
     }
 
     #[test]

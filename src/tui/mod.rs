@@ -58,8 +58,8 @@ use noter::core::save_recovery::{
 };
 use noter::core::search::{LiteralSearch, MatchCase, SearchDirection};
 use noter::core::terminal_text::{
-    cell_width, column_of, display_width, escaped_cli_path, fit_line, offset_at_column,
-    push_display,
+    cell_width, cluster_width, column_of, display_width, escaped_cli_path, fit_line,
+    for_each_display_cluster, offset_at_column, push_display_cluster,
 };
 use noter::core::undo::{
     HistoryApplyOutcome, HistoryError, HistoryLimits, HistoryRecordOutcome, UndoHistory,
@@ -565,10 +565,123 @@ impl TuiSession {
         self.document.rope().to_string()
     }
 
-    /// Moves the caret using pure navigation logic.
+    /// Moves the caret using rope-backed navigation without copying the whole document.
     pub fn move_caret(&mut self, direction: MoveDirection, unit: MoveUnit) {
-        let text = self.text();
-        self.caret_byte = move_caret(&text, self.caret_byte, direction, unit);
+        let rope = self.document.rope();
+        let caret = self.caret_byte.min(rope.len_bytes());
+        self.caret_byte = match unit {
+            MoveUnit::Character => self.character_step(direction),
+            MoveUnit::LineHome => {
+                let table = self.line_table();
+                let (row, _) = table.caret_in_rope(rope, caret);
+                table.line(row).start
+            }
+            MoveUnit::LineEnd => {
+                let table = self.line_table();
+                let (row, _) = table.caret_in_rope(rope, caret);
+                table.line(row).end
+            }
+            MoveUnit::Line => {
+                let delta = match direction {
+                    MoveDirection::Backward => -1_isize,
+                    MoveDirection::Forward => 1_isize,
+                };
+                self.line_step(caret, delta)
+            }
+            MoveUnit::Word => self.word_step(caret, direction),
+            MoveUnit::Document => match direction {
+                MoveDirection::Backward => 0,
+                MoveDirection::Forward => rope.len_bytes(),
+            },
+        };
+    }
+
+    /// Scans forward or backward by one word directly on the rope without allocating.
+    fn word_step(&self, caret: usize, direction: MoveDirection) -> usize {
+        let rope = self.document.rope();
+        let len = rope.len_bytes();
+        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+        match direction {
+            MoveDirection::Forward => {
+                if caret >= len {
+                    return len;
+                }
+                let start_char = rope.byte_to_char(caret);
+                let mut chars = rope.chars_at(start_char);
+                let Some(first) = chars.next() else {
+                    return len;
+                };
+                let mut offset = caret + first.len_utf8();
+                if first.is_whitespace() {
+                    for ch in chars {
+                        if !ch.is_whitespace() {
+                            return offset;
+                        }
+                        offset += ch.len_utf8();
+                    }
+                    return len;
+                }
+                let class = is_word(first);
+                for ch in chars {
+                    if ch.is_whitespace() || is_word(ch) != class {
+                        return offset;
+                    }
+                    offset += ch.len_utf8();
+                }
+                len
+            }
+            MoveDirection::Backward => {
+                if caret == 0 {
+                    return 0;
+                }
+                let mut chars = rope.chars_at(rope.byte_to_char(caret)).reversed();
+                let mut offset = caret;
+                let last = loop {
+                    let Some(ch) = chars.next() else {
+                        return 0;
+                    };
+                    offset -= ch.len_utf8();
+                    if !ch.is_whitespace() {
+                        break ch;
+                    }
+                };
+                let class = is_word(last);
+                for ch in chars {
+                    if ch.is_whitespace() || is_word(ch) != class {
+                        return offset;
+                    }
+                    offset -= ch.len_utf8();
+                }
+                0
+            }
+        }
+    }
+
+    /// Moves the caret vertically by `delta` logical lines in `O(line length)`.
+    fn move_caret_lines(&mut self, delta: isize) {
+        let caret = self.caret_byte.min(self.document.rope().len_bytes());
+        self.caret_byte = self.line_step(caret, delta);
+    }
+
+    fn line_step(&self, caret: usize, delta: isize) -> usize {
+        let rope = self.document.rope();
+        let table = self.line_table();
+        let (row, display_col) = table.caret_in_rope(rope, caret);
+        let steps = delta.unsigned_abs();
+        let target_row = if delta < 0 {
+            if row < steps {
+                return 0;
+            }
+            row - steps
+        } else {
+            if row.saturating_add(steps) >= table.len() {
+                return rope.len_bytes();
+            }
+            row + steps
+        };
+        let target = table.line(target_row);
+        let target_text = rope.byte_slice(target.start..target.end).to_string();
+        target.start + offset_at_column(&target_text, display_col)
     }
 
     /// Replaces `range` with `inserted` as one transaction and moves the
@@ -1716,18 +1829,17 @@ fn push_line_window(
     let mut column = 0;
     let mut drawn = 0;
     let mut current = None;
-    for (offset, character) in line.char_indices() {
+    for_each_display_cluster(line, |offset, cluster| {
         if column >= last_column {
-            break;
+            return std::ops::ControlFlow::Break(());
         }
-        let cells = cell_width(character, column);
+        let cells = cluster_width(cluster, column);
         if cells == 0 {
-            // A combining mark, joiner, or variation selector attaches to the
-            // character before it and is drawn only when that one was.
+            // Standalone zero-width clusters attach only when a preceding cell was drawn.
             if column > first_column && drawn > 0 {
-                push_display(out, character, column);
+                push_display_cluster(out, cluster, column);
             }
-            continue;
+            return std::ops::ControlFlow::Continue(());
         }
         let visible_start = column.max(first_column);
         let visible_end = (column + cells).min(last_column);
@@ -1742,14 +1854,15 @@ fn push_line_window(
                 current = Some(style);
             }
             if visible_end - visible_start == cells {
-                push_display(out, character, column);
+                push_display_cluster(out, cluster, column);
             } else {
                 out.extend(std::iter::repeat_n(' ', visible_end - visible_start));
             }
             drawn += visible_end - visible_start;
         }
         column += cells;
-    }
+        std::ops::ControlFlow::Continue(())
+    });
     if current != Some(Style::Text) {
         push_style(out, paint, Style::Text);
     }
@@ -1924,9 +2037,26 @@ fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
     if let Some(hint) = &session.recovery_path_hint {
         return (format!(" {hint}"), Role::BarStrong);
     }
+    if session.save_is_blocked() {
+        return (
+            " ! Saves paused (Ctrl+R to reconcile) ".to_owned(),
+            Role::Warning,
+        );
+    }
+    if session.save_durability.is_at_risk() {
+        return (
+            " ! Durability uncertain (Ctrl+R for details, Ctrl+S to save again) ".to_owned(),
+            Role::Warning,
+        );
+    }
+    let bom_suffix = if session.document.bom().is_present() {
+        "  │  BOM"
+    } else {
+        ""
+    };
     if let Some(words) = &session.word_count_label {
         let with_words = format!(
-            " Ln {}, Col {}  │  {}  │  {} B  │  {} L  │  {}  │  {} ",
+            " Ln {}, Col {}  │  {}  │  {} B  │  {} L  │  {}  │  {}{bom_suffix} ",
             caret_line + 1,
             caret_column + 1,
             words,
@@ -1941,7 +2071,7 @@ fn status_line(frame: &Frame<'_>, columns: usize) -> (String, Role) {
     }
     (
         format!(
-            " Ln {}, Col {}  │  {} B  │  {} L  │  {}  │  {} ",
+            " Ln {}, Col {}  │  {} B  │  {} L  │  {}  │  {}{bom_suffix} ",
             caret_line + 1,
             caret_column + 1,
             byte_len,
@@ -2675,7 +2805,11 @@ fn osc52_copy(text: &str) -> String {
 #[allow(clippy::too_many_lines)]
 fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16) {
     if session.show_help {
-        if let TuiEvent::Key(TuiKey::Escape | TuiKey::Ctrl('g') | TuiKey::Enter) = event {
+        if matches!(
+            event,
+            TuiEvent::Key(TuiKey::Escape | TuiKey::Ctrl('g') | TuiKey::Enter | TuiKey::F(1))
+                | TuiEvent::Mouse(TuiMouseEvent::Press { .. })
+        ) {
             session.show_help = false;
         }
         return;
@@ -2825,6 +2959,9 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                 TuiEvent::Key(TuiKey::Backspace) => {
                     session.prompt_input.pop();
                 }
+                TuiEvent::Key(TuiKey::Ctrl('u')) => {
+                    session.prompt_input.clear();
+                }
                 TuiEvent::Key(TuiKey::Char(c)) => {
                     session.prompt_input.push(c);
                 }
@@ -2846,6 +2983,9 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                 }
                 TuiEvent::Key(TuiKey::Backspace) => {
                     session.prompt_input.pop();
+                }
+                TuiEvent::Key(TuiKey::Ctrl('u')) => {
+                    session.prompt_input.clear();
                 }
                 TuiEvent::Key(TuiKey::Char(c)) => {
                     session.prompt_input.push(c);
@@ -2899,8 +3039,11 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
             }
             TuiMouseEvent::Press { col, row } => {
                 let first_text_row = 2;
-                if (first_text_row..first_text_row + viewport_height(rows))
-                    .contains(&usize::from(row))
+                let editor_visible =
+                    usize::from(rows) > CHROME_ROWS && usize::from(cols) >= MIN_COLUMNS;
+                if editor_visible
+                    && (first_text_row..first_text_row + viewport_height(rows))
+                        .contains(&usize::from(row))
                 {
                     let table = session.line_table();
                     let span = table.line(session.scroll_row + usize::from(row) - first_text_row);
@@ -2983,16 +3126,14 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                 session.move_caret(MoveDirection::Forward, MoveUnit::Word);
             }
             TuiKey::PageUp => {
-                let page_size = (rows as usize).saturating_sub(4).max(1);
-                for _ in 0..page_size {
-                    session.move_caret(MoveDirection::Backward, MoveUnit::Line);
-                }
+                let page_size =
+                    isize::try_from((rows as usize).saturating_sub(4).max(1)).unwrap_or(isize::MAX);
+                session.move_caret_lines(-page_size);
             }
             TuiKey::PageDown => {
-                let page_size = (rows as usize).saturating_sub(4).max(1);
-                for _ in 0..page_size {
-                    session.move_caret(MoveDirection::Forward, MoveUnit::Line);
-                }
+                let page_size =
+                    isize::try_from((rows as usize).saturating_sub(4).max(1)).unwrap_or(isize::MAX);
+                session.move_caret_lines(page_size);
             }
             TuiKey::Enter => {
                 session.insert_newline();
@@ -6192,5 +6333,48 @@ mod tests {
             "editing the document must refresh the cached LineTable"
         );
         assert_eq!(after_edit.len(), 3);
+    }
+
+    #[test]
+    fn word_and_line_navigation_preserve_blank_line_jumps_display_columns_and_min_size_guard() {
+        // Word navigation crosses multiple blank lines identically in both directions.
+        let mut session = untitled();
+        session.insert_str("foo\n\n\nbar");
+        session.caret_byte = 3;
+        session.move_caret(MoveDirection::Forward, MoveUnit::Word);
+        assert_eq!(session.caret_byte, 6);
+        session.move_caret(MoveDirection::Backward, MoveUnit::Word);
+        assert_eq!(session.caret_byte, 0);
+
+        // Vertical line movement preserves terminal display columns across tabs, wide CJK, and ZWJ emoji.
+        let mut wide = untitled();
+        wide.insert_str("\tfoo\n\tbar");
+        wide.caret_byte = 1; // right after tab (display column 4)
+        wide.move_caret(MoveDirection::Forward, MoveUnit::Line);
+        assert_eq!(wide.caret_byte, 6); // right after tab on line 2
+
+        let mut cjk = untitled();
+        cjk.insert_str("世界\n世界");
+        cjk.caret_byte = 3; // display column 2
+        cjk.move_caret(MoveDirection::Forward, MoveUnit::Line);
+        assert_eq!(cjk.caret_byte, 10); // byte 3 of line 2 (7 + 3)
+
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        let line = format!("a{family}b");
+        let mut emoji = untitled();
+        emoji.insert_str(&format!("{line}\n{line}"));
+        emoji.caret_byte = 1 + family.len(); // on 'b' (display column 3)
+        emoji.move_caret(MoveDirection::Forward, MoveUnit::Line);
+        assert_eq!(emoji.caret_byte, line.len() + 1 + 1 + family.len());
+
+        // Mouse click below minimum terminal size does not move caret.
+        let before = emoji.caret_byte;
+        handle_event(
+            &mut emoji,
+            TuiEvent::Mouse(TuiMouseEvent::Press { col: 1, row: 2 }),
+            10,
+            4,
+        );
+        assert_eq!(emoji.caret_byte, before);
     }
 }

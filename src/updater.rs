@@ -5,10 +5,12 @@
 //! telemetry, cookies, document data, or log files.
 
 use std::cmp::Ordering;
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use noter::core::terminal_text::escape_terminal_text;
 
 /// Official GitHub repository owning Noter releases.
 pub const GITHUB_REPOSITORY: &str = "blisspixel/noter";
@@ -280,7 +282,10 @@ pub fn parse_latest_release_json(json: &str) -> Result<ReleaseInfo, String> {
     let raw_tag = extract_first_json_string_field(json, "tag_name")
         .ok_or_else(|| "GitHub release response did not contain a valid `tag_name`".to_owned())?;
     if !is_valid_release_tag(&raw_tag) {
-        return Err(format!("release tag `{raw_tag}` is not a valid SemVer tag"));
+        return Err(format!(
+            "release tag `{}` is not a valid SemVer tag",
+            escape_terminal_text(&raw_tag)
+        ));
     }
     let version = raw_tag.strip_prefix('v').unwrap_or(&raw_tag).to_owned();
     let release_notes_url = format!("{RELEASES_PAGE_URL}/tag/{raw_tag}");
@@ -296,46 +301,104 @@ fn is_valid_release_tag(tag: &str) -> bool {
 }
 
 fn extract_first_json_string_field(json: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let mut offset = 0usize;
-    while let Some(pos) = json[offset..].find(&needle) {
-        let after_key = &json[offset + pos + needle.len()..];
-        let trimmed = after_key.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let value_start = after_colon.trim_start();
-            if let Some(parsed) = parse_json_string(value_start) {
-                return Some(parsed);
+    let bytes = json.as_bytes();
+    let mut index = 0_usize;
+    let mut object_depth = 0_usize;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => {
+                object_depth += 1;
+                index += 1;
             }
+            b'}' => {
+                object_depth = object_depth.saturating_sub(1);
+                index += 1;
+            }
+            b'"' => {
+                let (token, end) = scan_json_string_token(json, index)?;
+                index = end;
+                if object_depth == 1 && token == field {
+                    let rest = json[index..].trim_start();
+                    if let Some(after_colon) = rest.strip_prefix(':') {
+                        let value_start = after_colon.trim_start();
+                        if let Some((parsed, _)) = scan_json_string_token(value_start, 0) {
+                            return Some(parsed);
+                        }
+                    }
+                }
+            }
+            _ => index += 1,
         }
-        offset += pos + needle.len();
     }
     None
 }
 
-fn parse_json_string(text: &str) -> Option<String> {
-    let mut chars = text.chars();
-    if chars.next()? != '"' {
+fn scan_json_string_token(text: &str, start: usize) -> Option<(String, usize)> {
+    let slice = text.get(start..)?;
+    let mut chars = slice.char_indices();
+    let (_, first) = chars.next()?;
+    if first != '"' {
         return None;
     }
     let mut out = String::new();
-    while let Some(ch) = chars.next() {
+    while let Some((rel, ch)) = chars.next() {
         if ch == '"' {
-            return Some(out);
+            return Some((out, start + rel + 1));
         }
         if ch == '\\' {
-            match chars.next()? {
+            let (_, escaped) = chars.next()?;
+            match escaped {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let first = parse_hex4(&mut chars)?;
+                    if (0xD800..=0xDBFF).contains(&first) {
+                        if chars.next()?.1 != '\\' || chars.next()?.1 != 'u' {
+                            return None;
+                        }
+                        let second = parse_hex4(&mut chars)?;
+                        if !(0xDC00..=0xDFFF).contains(&second) {
+                            return None;
+                        }
+                        let scalar = 0x1_0000
+                            + ((u32::from(first - 0xD800) << 10) | u32::from(second - 0xDC00));
+                        out.push(char::from_u32(scalar)?);
+                    } else if (0xDC00..=0xDFFF).contains(&first) {
+                        return None;
+                    } else {
+                        out.push(char::from_u32(u32::from(first))?);
+                    }
+                }
                 _ => return None,
             }
-        } else if ch.is_control() {
+        } else if ch < '\u{0020}' {
             return None;
         } else {
             out.push(ch);
         }
     }
     None
+}
+
+fn parse_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
+    let mut hex = [0_u8; 4];
+    for slot in &mut hex {
+        let (_, ch) = chars.next()?;
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        *slot = ch as u8;
+    }
+    std::str::from_utf8(&hex)
+        .ok()
+        .and_then(|s| u16::from_str_radix(s, 16).ok())
 }
 
 /// Parses a `<64 hex>  <filename>` `.sha256` sidecar file and requires an exact
@@ -361,7 +424,8 @@ pub fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<Strin
         let listed = raw_name.trim_start_matches('*');
         if listed != expected_filename {
             return Err(format!(
-                "SHA-256 checksum file targets `{listed}`, expected `{expected_filename}`"
+                "SHA-256 checksum file targets `{}`, expected `{expected_filename}`",
+                escape_terminal_text(listed)
             ));
         }
     }
@@ -410,18 +474,90 @@ pub trait ReleaseTransport {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct CurlTransport;
 
+fn resolve_system_tool(unix_name: &str, windows_name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = unix_name;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let candidate = PathBuf::from(root).join("System32").join(windows_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32").join(windows_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = windows_name;
+        PathBuf::from(unix_name)
+    }
+}
+
+fn drain_bounded_stderr(stderr: Option<std::process::ChildStderr>) -> String {
+    let Some(mut stderr) = stderr else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    let mut buf = [0_u8; 1024];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if kept.len() < 4096 {
+                    let take = read.min(4096 - kept.len());
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    escape_terminal_text(String::from_utf8_lossy(&kept).trim())
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn wait(mut self) -> io::Result<std::process::ExitStatus> {
+        self.0.take().map_or_else(
+            || Err(io::Error::other("child process already waited")),
+            |mut child| child.wait(),
+        )
+    }
+
+    fn kill_and_wait(mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl CurlTransport {
-    const fn binary_name() -> &'static str {
-        if cfg!(windows) { "curl.exe" } else { "curl" }
+    fn binary_path() -> PathBuf {
+        resolve_system_tool("curl", "curl.exe")
     }
 
     fn base_args(max_bytes: u64, timeout_secs: &str) -> Vec<String> {
         vec![
+            // `-q` must be the very first argument so `~/.curlrc` / `_curlrc` cannot weaken TLS or alter output.
+            "-q".to_owned(),
             "--fail".to_owned(),
             "--silent".to_owned(),
             "--show-error".to_owned(),
             "--location".to_owned(),
+            "--max-redirs".to_owned(),
+            "5".to_owned(),
             "--proto".to_owned(),
+            "=https".to_owned(),
+            "--proto-redir".to_owned(),
             "=https".to_owned(),
             "--tlsv1.2".to_owned(),
             "--max-time".to_owned(),
@@ -436,55 +572,140 @@ impl CurlTransport {
 
 impl ReleaseTransport for CurlTransport {
     fn fetch_text(&self, url: &str, max_bytes: u64) -> Result<String, String> {
-        let mut command = Command::new(Self::binary_name());
+        let binary = Self::binary_path();
+        let mut command = Command::new(&binary);
         command.args(Self::base_args(max_bytes, CHECK_TIMEOUT_SECS));
-        command.args(["--header", "Accept: application/vnd.github+json", url]);
-        let output = command.output().map_err(|error| {
+        command.args(["--header", "Accept: application/vnd.github+json", "--", url]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
             format!(
                 "Could not run `{}` to check for updates: {error}",
-                Self::binary_name()
+                escape_terminal_text(&binary.display().to_string())
             )
         })?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if detail.is_empty() {
-                "Update request failed.".to_owned()
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let guard = ChildGuard(Some(child));
+
+        let read_result = std::thread::scope(|scope| {
+            let stderr_handle = scope.spawn(move || drain_bounded_stderr(stderr));
+            let mut bytes = Vec::new();
+            let result = if let Some(stdout) = stdout {
+                stdout
+                    .take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .map(|_| bytes)
+                    .map_err(|error| format!("Could not read update metadata: {error}"))
             } else {
-                format!("Update request failed: {detail}")
-            });
-        }
-        if (output.stdout.len() as u64) > max_bytes {
-            return Err("Update metadata exceeded the safety size limit.".to_owned());
-        }
-        String::from_utf8(output.stdout)
-            .map_err(|_| "Update metadata was not valid UTF-8.".to_owned())
+                Ok(bytes)
+            };
+            let overflowed = result.as_ref().is_ok_and(|b| (b.len() as u64) > max_bytes);
+            if result.is_err() || overflowed {
+                guard.kill_and_wait();
+                let _ = stderr_handle.join();
+                return if overflowed {
+                    Err("Update metadata exceeded the safety size limit.".to_owned())
+                } else {
+                    result
+                };
+            }
+            let status = guard
+                .wait()
+                .map_err(|error| format!("Could not wait for update check: {error}"));
+            let stderr_text = stderr_handle.join().unwrap_or_default();
+            match status {
+                Ok(s) if s.success() => result,
+                Ok(_) => Err(if stderr_text.is_empty() {
+                    "Update request failed.".to_owned()
+                } else {
+                    format!("Update request failed: {stderr_text}")
+                }),
+                Err(error) => Err(error),
+            }
+        });
+        let bytes = read_result?;
+        String::from_utf8(bytes).map_err(|_| "Update metadata was not valid UTF-8.".to_owned())
     }
 
     fn download_file(&self, url: &str, destination: &Path, max_bytes: u64) -> Result<(), String> {
-        let mut command = Command::new(Self::binary_name());
+        let mut file = File::create(destination)
+            .map_err(|error| format!("Could not create download staging file: {error}"))?;
+        let binary = Self::binary_path();
+        let mut command = Command::new(&binary);
         command.args(Self::base_args(max_bytes, DOWNLOAD_TIMEOUT_SECS));
-        command.arg("--output").arg(destination).arg(url);
-        let output = command.output().map_err(|error| {
-            format!(
-                "Could not run `{}` to download the release: {error}",
-                Self::binary_name()
-            )
-        })?;
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(if detail.is_empty() {
-                "Release download failed.".to_owned()
-            } else {
-                format!("Release download failed: {detail}")
-            });
+        command.args(["--", url]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(destination);
+                return Err(format!(
+                    "Could not run `{}` to download the release: {error}",
+                    escape_terminal_text(&binary.display().to_string())
+                ));
+            }
+        };
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let guard = ChildGuard(Some(child));
+
+        let outcome = std::thread::scope(|scope| {
+            let stderr_handle = scope.spawn(move || drain_bounded_stderr(stderr));
+            let mut total = 0_u64;
+            let mut copy_error: Option<String> = None;
+            if let Some(mut stdout) = stdout {
+                let mut buffer = [0_u8; 16 * 1024];
+                loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            total = total.saturating_add(read as u64);
+                            if total > max_bytes {
+                                copy_error = Some(
+                                    "Downloaded archive size was outside safety bounds.".to_owned(),
+                                );
+                                break;
+                            }
+                            if let Err(error) = file.write_all(&buffer[..read]) {
+                                copy_error =
+                                    Some(format!("Could not write downloaded archive: {error}"));
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            copy_error = Some(format!("Could not read release download: {error}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(error) = copy_error {
+                guard.kill_and_wait();
+                let _ = stderr_handle.join();
+                return Err(error);
+            }
+            let status = guard
+                .wait()
+                .map_err(|error| format!("Could not wait for release download: {error}"))?;
+            let stderr_detail = stderr_handle.join().unwrap_or_default();
+            if !status.success() {
+                return Err(if stderr_detail.is_empty() {
+                    "Release download failed.".to_owned()
+                } else {
+                    format!("Release download failed: {stderr_detail}")
+                });
+            }
+            if total == 0 || total > max_bytes {
+                return Err("Downloaded archive size was outside safety bounds.".to_owned());
+            }
+            Ok(())
+        });
+        drop(file);
+        if outcome.is_err() {
+            let _ = fs::remove_file(destination);
         }
-        let len = fs::metadata(destination)
-            .map_err(|error| format!("Downloaded archive could not be verified: {error}"))?
-            .len();
-        if len == 0 || len > max_bytes {
-            return Err("Downloaded archive size was outside safety bounds.".to_owned());
-        }
-        Ok(())
+        outcome
     }
 }
 
@@ -586,6 +807,9 @@ pub fn install_verified_update_with(
     if let Some(manager) = report.managed_by {
         return Err(manager.guidance().to_owned());
     }
+    if report.availability != UpdateAvailability::UpdateAvailable {
+        return Err("No newer release is available to install.".to_owned());
+    }
     let asset = report.asset.ok_or_else(|| {
         "No prebuilt release archive is available for this operating system and CPU.".to_owned()
     })?;
@@ -658,12 +882,18 @@ fn create_private_staging_dir(parent: &Path) -> Result<PathBuf, String> {
         let _ = write!(suffix, "{byte:02x}");
     }
     let dir = parent.join(format!(".noter-update-{suffix}"));
-    fs::create_dir(&dir)
-        .map_err(|error| format!("Could not create update staging directory: {error}"))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|error| format!("Could not create update staging directory: {error}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(&dir)
+            .map_err(|error| format!("Could not create update staging directory: {error}"))?;
     }
     Ok(dir)
 }
@@ -681,19 +911,22 @@ fn extract_archive_with_tar(
     dest_dir: &Path,
     asset: PlatformAsset,
 ) -> Result<PathBuf, String> {
-    let tar_bin = if cfg!(windows) { "tar.exe" } else { "tar" };
-    let mut command = Command::new(tar_bin);
+    let tar_bin = resolve_system_tool("tar", "tar.exe");
+    let mut command = Command::new(&tar_bin);
     if asset.archive_name.ends_with(".tar.xz") {
         command.arg("-xJf");
     } else {
         command.arg("-xf");
     }
     command.arg(archive).arg("-C").arg(dest_dir);
-    let output = command
-        .output()
-        .map_err(|error| format!("Could not extract release archive with `{tar_bin}`: {error}"))?;
+    let output = command.output().map_err(|error| {
+        format!(
+            "Could not extract release archive with `{}`: {error}",
+            escape_terminal_text(&tar_bin.display().to_string())
+        )
+    })?;
     if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = escape_terminal_text(String::from_utf8_lossy(&output.stderr).trim());
         return Err(format!("Failed to extract release archive: {detail}"));
     }
     find_extracted_binary(dest_dir, asset.binary_name, 0)
@@ -742,7 +975,8 @@ fn verify_extracted_binary_version(binary: &Path, expected_version: &str) -> Res
     let expected = format!("noter {expected_version}");
     if reported != expected {
         return Err(format!(
-            "Downloaded binary reported `{reported}`, expected `{expected}`. Current installation was left unchanged."
+            "Downloaded binary reported `{}`, expected `{expected}`. Current installation was left unchanged.",
+            escape_terminal_text(&reported)
         ));
     }
     Ok(())
@@ -1196,5 +1430,54 @@ mod tests {
         .expect_err("tampered archive must be refused");
         assert!(err.contains("SHA-256 verification failed"));
         assert_eq!(fs::read(&target).expect("read kept"), b"kept-binary");
+
+        // Refuses install when already current or ahead of latest.
+        let mut current = available;
+        current.availability = UpdateAvailability::AlreadyCurrent;
+        let refused = install_verified_update_with(
+            &current,
+            &target,
+            &transport,
+            |_archive, _extract_dir, _asset| unreachable!("must not extract when current"),
+            |_bin, _expected| unreachable!("must not run when current"),
+        )
+        .expect_err("AlreadyCurrent must be refused");
+        assert!(refused.contains("No newer release"));
+    }
+
+    #[test]
+    fn updater_escapes_terminal_controls_ignores_nested_tags_and_hardens_curl_args() {
+        use noter::core::terminal_text::is_terminal_unsafe;
+
+        // Nested object `"tag_name"` must not shadow top-level release `"tag_name"`.
+        let nested_json = r#"[{"author":{"tag_name":"v9.9.9"},"tag_name":"v0.2.0"}]"#;
+        let parsed = parse_latest_release_json(nested_json).expect("parse top-level tag");
+        assert_eq!(parsed.tag, "v0.2.0");
+
+        // Bidi override in invalid tag is escaped in error text.
+        let evil_tag_json = "[{\"tag_name\":\"bad\u{202E}tag\"}]";
+        let err = parse_latest_release_json(evil_tag_json).expect_err("invalid tag");
+        assert!(!err.chars().any(is_terminal_unsafe), "escaped: {err:?}");
+
+        // ANSI escape in sidecar filename mismatch is escaped.
+        let sidecar = format!("{}  evil\x1b]52;c;YQ==\x07.zip\n", "a".repeat(64));
+        let err = parse_sha256_sidecar(&sidecar, "expected.zip").expect_err("mismatch");
+        assert!(!err.chars().any(is_terminal_unsafe), "escaped: {err:?}");
+
+        // Curl base args disable ~/.curlrc (`-q` first) and restrict redirects.
+        let args = CurlTransport::base_args(1024, "20");
+        assert_eq!(args.first().map(String::as_str), Some("-q"));
+        assert!(args.windows(2).any(|w| w == ["--proto-redir", "=https"]));
+        assert!(args.windows(2).any(|w| w == ["--max-redirs", "5"]));
+
+        // Lone UTF-16 surrogates in JSON strings are rejected while valid surrogate pairs pass.
+        assert!(parse_latest_release_json(r#"[{"tag_name":"\uD800v0.2.0"}]"#).is_err());
+        let surrogate_body = r#"[{"body":"rocket \uD83D\uDE80","tag_name":"v0.2.1"}]"#;
+        assert_eq!(
+            parse_latest_release_json(surrogate_body)
+                .expect("valid surrogate pair in body")
+                .tag,
+            "v0.2.1"
+        );
     }
 }
