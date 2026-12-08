@@ -6,6 +6,37 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Measure terminal cell widths per extended grapheme cluster in
+  `src/core/terminal_text.rs` and `src/tui/mod.rs` (handling emoji ZWJ
+  sequences, skin-tone modifiers, VS16, keycaps, and regional flags while
+  splitting any cluster containing terminal-unsafe controls) and add shared
+  `escape_terminal_text` escaping for CLI theme and updater error paths (#123).
+- Harden platform and trust-kernel safety across two independent audit rounds:
+  make `unix_restore_terminal_on_terminate` one-shot via `AtomicU8` CAS
+  (`crates/noter-platform`), add reparse-point and null-pointer guards plus
+  trailing-space DOS device stem rejection on Windows, replace remaining bare
+  `File::open` calls in `src/core/fs_storage.rs` with `open_existing_no_follow`,
+  fix crash recovery and `Document::from_bytes_with_bom` for `Bom::Absent`
+  documents starting with `U+FEFF`, disable `ropey`'s `unicode_lines` feature
+  to enforce Noter's exact CR/LF/CRLF model in `viewport.rs`, fix `O(N^2)`
+  analysis/formatting hot spots and code/HTML opaque masking in
+  `src/core/markdown_quality.rs`, guard non-boundary offsets in
+  `WordCountTracker::apply_transaction`, harden `CurlTransport` (`-q`, pinned
+  Windows `System32` tool paths, `--proto-redir =https`, `--max-redirs 5`,
+  concurrent stderr drain, drop-guarded child reaping, atomic Unix `0o700`
+  staging, depth-aware RFC 8259 JSON tag parsing), and harden `user_themes`
+  (`open_existing_no_follow`, bounded directory scan, UTF-8 BOM support).
+- Refine GUI and TUI ergonomics and README clarity: cache `Markdown Diagnostics`
+  error states per `(serial, revision, rules)` with dialog-close/document-switch
+  cancellation, fix FR-117 sticky formatting edge cases (`**hel|lo**`, IME
+  commits, non-empty selection clearing, `***` exit, invalid CommonMark
+  synthesis), add rope-native TUI word/line/page navigation preserving display
+  columns across tabs/wide/ZWJ clusters, add `Escape` + focus restoration across
+  floating dialogs, refreshable green/red diff previews in `Format Markdown`,
+  rule tooltips and wrapped rows in `Markdown Diagnostics`, clickable status-bar
+  Markdown checks, `Replace All` confirmation counts, persistent TUI save-pause
+  warnings, expanded 36-pair WCAG contrast validation, calmer world-row digital
+  rain, and a streamlined `README.md` with four refreshed native screenshots.
 - Implement M6 Markdown quality engine (`src/core/markdown_quality.rs`) covering
   the ratified CommonMark 0.31.2 + GFM subset (`strikethrough`, `tables`,
   `tasklists`), BOM and YAML/TOML front matter preservation, bounded/cancellable

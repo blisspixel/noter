@@ -72,6 +72,8 @@ impl FindBar {
             if replace_visible {
                 self.replace_scope = ReplaceScope::Selection;
             }
+        } else if selection.anchor() == selection.active() {
+            self.replace_scope = ReplaceScope::Document;
         }
     }
 
@@ -225,7 +227,7 @@ impl FindBar {
             ui.horizontal(|ui| {
                 self.show_query_field(ui);
                 self.show_find_controls(ui, revision, source, selection, action);
-                if ui.button("Close").clicked() {
+                if ui.button("Close").on_hover_text("Close (Esc)").clicked() {
                     self.open = false;
                     *action = Some(FindBarAction::Close);
                 }
@@ -234,7 +236,7 @@ impl FindBar {
         }
         ui.horizontal(|ui| {
             self.show_query_field(ui);
-            if ui.button("Close").clicked() {
+            if ui.button("Close").on_hover_text("Close (Esc)").clicked() {
                 self.open = false;
                 *action = Some(FindBarAction::Close);
             }
@@ -290,10 +292,18 @@ impl FindBar {
         selection: Selection,
         action: &mut Option<FindBarAction>,
     ) {
-        if ui.button("Previous").clicked() {
+        if ui
+            .button("Previous")
+            .on_hover_text("Previous match (Shift+Enter)")
+            .clicked()
+        {
             *action = Some(FindBarAction::Previous);
         }
-        if ui.button("Next").clicked() {
+        if ui
+            .button("Next")
+            .on_hover_text("Next match (Enter)")
+            .clicked()
+        {
             *action = Some(FindBarAction::Next);
         }
         let mut case_sensitive = self.match_case == MatchCase::Sensitive;
@@ -305,7 +315,14 @@ impl FindBar {
             };
             self.invalidate_query();
         }
-        ui.label(self.status_text(revision, source, selection));
+        let status = self.status_text(revision, source, selection);
+        if status == "No matches" {
+            ui.colored_label(ui.visuals().warn_fg_color, status);
+        } else if status == "Enter text to find" {
+            ui.colored_label(ui.visuals().weak_text_color(), status);
+        } else {
+            ui.label(status);
+        }
     }
 
     fn show_replace_row(
@@ -457,6 +474,14 @@ impl FindBar {
             Ok(search) => search,
             Err(error) => return error.to_string(),
         };
+        if let Some(FindFeedback::Replaced {
+            count,
+            revision: at,
+        }) = self.feedback
+            && at == revision
+        {
+            return format!("Replaced {count}; {match_count} remain");
+        }
         if match_count == 0 {
             return "No matches".to_owned();
         }
@@ -476,15 +501,11 @@ impl FindBar {
                 navigation.match_count()
             );
         }
-        if let Some(FindFeedback::Replaced {
-            count,
-            revision: at,
-        }) = self.feedback
-            && at == revision
-        {
-            return format!("Replaced {count}; {match_count} remain");
+        if match_count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{match_count} matches")
         }
-        format!("{match_count} matches")
     }
 
     fn cached_match_count(&mut self, revision: Revision, source: &str) -> Option<usize> {

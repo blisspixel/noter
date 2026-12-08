@@ -213,7 +213,7 @@ impl ThemePalette {
         &'static str,
         egui::Color32,
         f64,
-    ); 26] {
+    ); 36] {
         const AAA: f64 = ENHANCED_TEXT_CONTRAST;
         const AA: f64 = TEXT_CONTRAST;
         const UI: f64 = CONTROL_CONTRAST;
@@ -222,15 +222,29 @@ impl ThemePalette {
             ("text", self.text, "surface", self.surface, AAA),
             ("text", self.text, "window", self.window, AAA),
             ("strong_text", self.strong_text, "bg", self.bg, AAA),
+            (
+                "strong_text",
+                self.strong_text,
+                "surface",
+                self.surface,
+                AAA,
+            ),
+            ("strong_text", self.strong_text, "window", self.window, AAA),
             ("muted", self.muted, "bg", self.bg, AA),
             ("muted", self.muted, "surface", self.surface, AA),
             ("muted", self.muted, "window", self.window, AA),
             ("muted", self.muted, "raised", self.raised, AA),
             ("accent", self.accent, "bg", self.bg, AA),
             ("accent", self.accent, "surface", self.surface, AA),
+            ("accent", self.accent, "window", self.window, AA),
+            ("accent", self.accent, "raised", self.raised, AA),
             ("info", self.info, "bg", self.bg, AA),
+            ("info", self.info, "surface", self.surface, AA),
+            ("info", self.info, "window", self.window, AA),
             ("warning", self.warning, "bg", self.bg, AA),
             ("warning", self.warning, "surface", self.surface, AA),
+            ("warning", self.warning, "window", self.window, AA),
+            ("warning", self.warning, "raised", self.raised, AA),
             ("error", self.error, "bg", self.bg, AA),
             ("error", self.error, "surface", self.surface, AA),
             ("error", self.error, "window", self.window, AA),
@@ -245,6 +259,7 @@ impl ThemePalette {
             ),
             ("text", self.text, "selection", self.selection, AA),
             ("text", self.text, "raised", self.raised, AA),
+            ("text", self.text, "active", self.active, AA),
             (
                 "selected_text",
                 self.selected_text,
@@ -253,6 +268,7 @@ impl ThemePalette {
                 AA,
             ),
             ("strong_text", self.strong_text, "active", self.active, AA),
+            ("outline", self.outline, "bg", self.bg, UI),
             ("outline", self.outline, "surface", self.surface, UI),
             ("outline", self.outline, "window", self.window, UI),
             ("outline", self.outline, "raised", self.raised, UI),
@@ -889,6 +905,11 @@ fn overlay_session_visuals(visuals: &mut egui::Visuals, colors: &SessionColors) 
         || contrast_ratio(visuals.error_fg_color, visuals.panel_fill) < TEXT_CONTRAST
     {
         visuals.error_fg_color = foreground;
+    }
+    if contrast_ratio(visuals.warn_fg_color, background) < TEXT_CONTRAST
+        || contrast_ratio(visuals.warn_fg_color, visuals.panel_fill) < TEXT_CONTRAST
+    {
+        visuals.warn_fg_color = foreground;
     }
     for widget in [
         &mut visuals.widgets.noninteractive,

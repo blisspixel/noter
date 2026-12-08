@@ -1254,11 +1254,12 @@ impl RecoveryOfferState {
 }
 
 fn validate_content_body(content: &[u8], bom: Bom) -> Result<&str, RecoveryQuarantineReason> {
-    let (detected, body) = Bom::split_utf8(content);
-    if detected != bom {
-        // BOM tag must match the leading bytes so restore cannot invent a mark.
-        return Err(RecoveryQuarantineReason::InvalidFormatTags);
-    }
+    let body = match bom {
+        Bom::Utf8 => content
+            .strip_prefix(Bom::UTF8_BYTES)
+            .ok_or(RecoveryQuarantineReason::InvalidFormatTags)?,
+        Bom::Absent => content,
+    };
     std::str::from_utf8(body).map_err(|_| RecoveryQuarantineReason::InvalidUtf8)
 }
 
@@ -1847,6 +1848,31 @@ mod tests {
             content: b"no bom".to_vec(),
         });
         assert_eq!(err, Err(RecoveryQuarantineReason::InvalidFormatTags));
+
+        // Bom::Absent document whose body legitimately starts with U+FEFF is valid.
+        let snapshot = RecoverySnapshot::try_new(RecoverySnapshotParts {
+            document_id: RecoveryDocumentId::new([1; 16]),
+            instance_id: RecoveryInstanceId::new([2; 16]),
+            revision: Revision::new(1),
+            created_at: RecoveryWallTime::from_unix_millis(1),
+            updated_at: RecoveryWallTime::from_unix_millis(1),
+            original_path: Vec::new(),
+            bom: Bom::Absent,
+            encoding: Encoding::Utf8,
+            selection: Selection::caret("\u{FEFF}unsaved".len()),
+            content: "\u{FEFF}unsaved".as_bytes().to_vec(),
+        })
+        .expect("Bom::Absent document starting with U+FEFF must be accepted");
+        let encoded = snapshot.encode();
+        let RecoveryStartupDisposition::Offer(decoded) = validate_recovery_record(&encoded) else {
+            panic!("Bom::Absent record starting with U+FEFF must validate cleanly");
+        };
+        assert_eq!(decoded.bom(), Bom::Absent);
+        assert_eq!(decoded.content(), "\u{FEFF}unsaved".as_bytes());
+        assert_eq!(
+            decoded.selection(),
+            Selection::caret("\u{FEFF}unsaved".len())
+        );
     }
 
     #[test]

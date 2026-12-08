@@ -1,4 +1,5 @@
 use eframe::egui;
+use noter::core::line_endings::logical_lines;
 use noter::core::navigation::line_start_offset;
 
 use crate::bounded_text_input::{
@@ -8,6 +9,20 @@ use crate::keyboard_nav::modal_event_may_complete_action;
 
 const LINE_INPUT_ID: &str = "noter-go-to-line-input";
 const MAX_LINE_NUMBER_BYTES: usize = 20;
+
+fn select_all_text_edit(ctx: &egui::Context, id: egui::Id, char_count: usize) {
+    if char_count == 0 {
+        return;
+    }
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(char_count),
+        )));
+    state.store(ctx, id);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GoToLineAction {
@@ -66,12 +81,19 @@ impl GoToLineDialog {
         let mut window_open = self.open;
         let mut close_clicked = false;
         let mut submit = false;
+        let total_lines = logical_lines(source).count().max(1);
         egui::Window::new("Go To Line")
             .open(&mut window_open)
             .collapsible(false)
             .resizable(false)
             .show(context, |ui| {
-                let label = ui.label("Line number");
+                let label = ui
+                    .horizontal(|ui| {
+                        let label = ui.label("Line number");
+                        ui.weak(format!("(1 to {total_lines})"));
+                        label
+                    })
+                    .inner;
                 let id = egui::Id::unique(LINE_INPUT_ID);
                 let stored_input_was_clamped =
                     truncate_to_utf8_byte_limit(&mut self.input, MAX_LINE_NUMBER_BYTES);
@@ -93,6 +115,7 @@ impl GoToLineDialog {
                 let event_was_clamped = event_was_clamped || buffer_was_clamped;
                 if self.request_focus {
                     response.request_focus();
+                    select_all_text_edit(ui.ctx(), id, self.input.chars().count());
                     self.request_focus = false;
                 }
                 let result_was_clamped =

@@ -876,6 +876,7 @@ fn validate_windows_component(name: &OsStr) -> io::Result<()> {
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     let numbered_device = stem
         .strip_prefix("COM")
@@ -2796,5 +2797,15 @@ mod tests {
     fn namespace_is_send_and_sync() {
         const fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WindowsRecoveryNamespace>();
+    }
+
+    #[test]
+    fn windows_entry_name_rejects_trailing_space_dos_device_stems() {
+        for name in ["CON .txt", "NUL  .rec", "COM1 .log", "LPT9 .tmp"] {
+            assert!(
+                WindowsRecoveryEntryName::new(OsStr::new(name)).is_err(),
+                "{name:?} must be rejected as a DOS device stem"
+            );
+        }
     }
 }

@@ -286,12 +286,18 @@ impl WordCountTracker {
             None
         } else {
             let start_char = rope.byte_to_char(start_byte);
+            if rope.char_to_byte(start_char) != start_byte {
+                return;
+            }
             Some(rope.char(start_char - 1))
         };
         let right_neighbor = if end_byte_after == rope.len_bytes() {
             None
         } else {
             let end_char = rope.byte_to_char(end_byte_after);
+            if rope.char_to_byte(end_char) != end_byte_after {
+                return;
+            }
             Some(rope.char(end_char))
         };
         cached.words = count_words_after_edit(
@@ -1121,5 +1127,66 @@ mod tests {
             start + WORD_COUNT_IDLE_DELAY,
         );
         assert_eq!(after_over.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+    }
+
+    #[test]
+    fn tracker_apply_transaction_ignores_misaligned_utf8_offsets_without_panicking() {
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        let rope = Rope::from_str("世a");
+        let mut tracker = WordCountTracker::default();
+        let now = Instant::now();
+        let _ = tracker.observe(1, Revision::INITIAL, &rope, Selection::caret(0), now);
+        let initial = tracker.total.as_ref().map(|c| c.words);
+
+        // Byte offset 1 splits the 3-byte char '世' (`byte_to_char(1) == 0`).
+        let bad_tx = EditTransaction::new(
+            Revision::INITIAL,
+            vec![TextEdit::replace(TextRange::new(1, 1), "x", "")],
+            Selection::caret(1),
+            Selection::caret(2),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        tracker.apply_transaction(1, Revision::new(1), &rope, &bad_tx);
+        assert_eq!(tracker.total.as_ref().map(|c| c.words), initial);
+        assert_eq!(
+            tracker.total.as_ref().map(|c| c.revision),
+            Some(Revision::INITIAL)
+        );
+
+        // Second-character misaligned start_byte (`start_char == 1 > 0`).
+        let rope2 = Rope::from_str("a世");
+        let _ = tracker.observe(2, Revision::INITIAL, &rope2, Selection::caret(0), now);
+        let bad_tx2 = EditTransaction::new(
+            Revision::INITIAL,
+            vec![TextEdit::replace(TextRange::new(2, 2), "x", "")],
+            Selection::caret(2),
+            Selection::caret(3),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        tracker.apply_transaction(2, Revision::new(1), &rope2, &bad_tx2);
+        assert_eq!(
+            tracker.total.as_ref().map(|c| c.revision),
+            Some(Revision::INITIAL)
+        );
+
+        // Misaligned end_byte_after (`start_byte == 0`, `inserted.len() == 1` inside 3-byte '世').
+        let rope3 = Rope::from_str("世");
+        let _ = tracker.observe(3, Revision::INITIAL, &rope3, Selection::caret(0), now);
+        let bad_tx3 = EditTransaction::new(
+            Revision::INITIAL,
+            vec![TextEdit::replace(TextRange::new(0, 0), "a", "")],
+            Selection::caret(0),
+            Selection::caret(1),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        tracker.apply_transaction(3, Revision::new(1), &rope3, &bad_tx3);
+        assert_eq!(
+            tracker.total.as_ref().map(|c| c.revision),
+            Some(Revision::INITIAL)
+        );
     }
 }

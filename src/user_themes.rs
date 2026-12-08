@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
-use noter::core::terminal_text::is_terminal_unsafe;
+use noter::core::terminal_text::{escape_terminal_text, is_terminal_unsafe};
 
 use crate::theme::{ThemePalette, ThemeSlot};
 
@@ -116,7 +116,7 @@ pub fn scan_user_themes(dir: &Path) -> UserThemeScan {
         return UserThemeScan::default();
     };
     let mut candidates = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries.take(1_024).flatten() {
         let path = entry.path();
         if path.extension().and_then(std::ffi::OsStr::to_str) == Some("toml") {
             candidates.push(path);
@@ -146,12 +146,16 @@ pub fn load_user_theme_file(path: &Path) -> Result<UserTheme, String> {
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .ok_or_else(|| "theme filename must be valid UTF-8".to_owned())?;
-    let slug = file_name
-        .strip_suffix(".toml")
-        .ok_or_else(|| format!("theme `{file_name}` must end in `.toml`"))?;
+    let slug = file_name.strip_suffix(".toml").ok_or_else(|| {
+        format!(
+            "theme `{}` must end in `.toml`",
+            escape_terminal_text(file_name)
+        )
+    })?;
     if !is_valid_theme_slug(slug) {
         return Err(format!(
-            "theme `{slug}` has an invalid slug; use lowercase letters, digits, `_`, `.`, `+`, or `-`"
+            "theme `{}` has an invalid slug; use lowercase letters, digits, `_`, `.`, `+`, or `-`",
+            escape_terminal_text(slug)
         ));
     }
 
@@ -166,8 +170,14 @@ pub fn load_user_theme_file(path: &Path) -> Result<UserTheme, String> {
         ));
     }
 
-    let file = fs::File::open(path)
+    let file = noter_platform::open_existing_no_follow(path)
         .map_err(|error| format!("theme `{slug}` could not be opened: {error}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| format!("theme `{slug}` could not be inspected: {error}"))?;
+    if opened_meta.file_type().is_symlink() || !opened_meta.is_file() {
+        return Err(format!("theme `{slug}` must be a regular file"));
+    }
     let mut bytes = Vec::with_capacity(
         usize::try_from(metadata.len())
             .unwrap_or(MAX_USER_THEME_BYTES)
@@ -268,7 +278,12 @@ impl RawUserThemeFields {
             "info" => self.info = Some(parse_hex_role(slug, key, value)?),
             "selection" => self.selection = Some(parse_hex_role(slug, key, value)?),
             "selected_text" => self.selected_text = Some(parse_hex_role(slug, key, value)?),
-            _ => return Err(format!("theme `{slug}`: unknown key `{key}`")),
+            _ => {
+                return Err(format!(
+                    "theme `{slug}`: unknown key `{}`",
+                    escape_terminal_text(key)
+                ));
+            }
         }
         Ok(())
     }
@@ -360,7 +375,8 @@ impl RawUserThemeFields {
 pub fn parse_user_theme_toml(slug: &str, text: &str) -> Result<UserTheme, String> {
     if !is_valid_theme_slug(slug) {
         return Err(format!(
-            "theme `{slug}` has an invalid slug; use lowercase letters, digits, `_`, `.`, `+`, or `-`"
+            "theme `{}` has an invalid slug; use lowercase letters, digits, `_`, `.`, `+`, or `-`",
+            escape_terminal_text(slug)
         ));
     }
     if text.len() > MAX_USER_THEME_BYTES {
@@ -369,6 +385,7 @@ pub fn parse_user_theme_toml(slug: &str, text: &str) -> Result<UserTheme, String
         ));
     }
 
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut seen_keys = BTreeSet::new();
     let mut fields = RawUserThemeFields::default();
 
@@ -384,7 +401,8 @@ pub fn parse_user_theme_toml(slug: &str, text: &str) -> Result<UserTheme, String
                 continue;
             }
             return Err(format!(
-                "theme `{slug}` line {line_no}: unknown table `[{section}]`"
+                "theme `{slug}` line {line_no}: unknown table `[{}]`",
+                escape_terminal_text(section)
             ));
         }
         let Some((raw_key, raw_value)) = line.split_once('=') else {
@@ -395,7 +413,10 @@ pub fn parse_user_theme_toml(slug: &str, text: &str) -> Result<UserTheme, String
         let key = raw_key.trim();
         let value = raw_value.trim();
         if !seen_keys.insert(key.to_owned()) {
-            return Err(format!("theme `{slug}`: duplicate key `{key}`"));
+            return Err(format!(
+                "theme `{slug}`: duplicate key `{}`",
+                escape_terminal_text(key)
+            ));
         }
         fields.apply_field(slug, key, value)?;
     }
@@ -631,5 +652,27 @@ selection = \"#2a4a72\"
         assert_eq!(scan.themes[0].slug, "midnight-slate");
         assert_eq!(scan.errors.len(), 1);
         assert!(scan.errors[0].contains("unknown key `url`"));
+    }
+
+    #[test]
+    fn user_theme_errors_escape_terminal_controls_and_parser_accepts_utf8_bom() {
+        let with_bom = format!("\u{FEFF}{VALID_DARK_TOML}");
+        let parsed = parse_user_theme_toml("bom-theme", &with_bom).expect("BOM must be accepted");
+        assert_eq!(parsed.slug, "bom-theme");
+
+        let bad_table = format!("{VALID_DARK_TOML}[\x1b]52;c;YQ==\x07]\n");
+        let err = parse_user_theme_toml("evil", &bad_table).expect_err("bad table");
+        assert!(!err.chars().any(is_terminal_unsafe), "escaped: {err:?}");
+
+        let bad_key = format!("{VALID_DARK_TOML}k\u{202E}x = \"1\"\n");
+        let err = parse_user_theme_toml("evil", &bad_key).expect_err("bad key");
+        assert!(!err.chars().any(is_terminal_unsafe), "escaped: {err:?}");
+
+        let bad_slug_err =
+            parse_user_theme_toml("bad\x1bslug", VALID_DARK_TOML).expect_err("bad slug");
+        assert!(
+            !bad_slug_err.chars().any(is_terminal_unsafe),
+            "escaped: {bad_slug_err:?}"
+        );
     }
 }

@@ -170,12 +170,21 @@ fn paint_digital_rain(context: &egui::Context, viewport: egui::Rect, now: f64) {
             % f64::from(cycle);
         let head_y = viewport.top() + phase as f32 - trail_height;
         let x = (column as f32 + 0.5).mul_add(COLUMN_WIDTH, viewport.left());
+        let head_step = Duration::try_from_secs_f64(phase / f64::from(GLYPH_SIZE))
+            .map_or(0, |duration| duration.as_secs());
         let mut trail = String::with_capacity(trail_length * 2);
         for row in 0..trail_length {
             if row > 0 {
                 trail.push('\n');
             }
-            trail.push(rain_symbol(column, row, frame));
+            let world_row = head_step.wrapping_sub((trail_length - row) as u64);
+            // Keep glyphs anchored to their world row as drops fall, with calm sparse shimmer.
+            let shimmer = if mix64(world_row ^ (column as u64)).trailing_zeros() >= 3 {
+                frame / 4
+            } else {
+                0
+            };
+            trail.push(rain_symbol(column, world_row as usize, shimmer));
         }
         painter.text(
             egui::pos2(x, head_y),
@@ -187,7 +196,7 @@ fn paint_digital_rain(context: &egui::Context, viewport: egui::Rect, now: f64) {
         painter.text(
             egui::pos2(x, head_y),
             egui::Align2::CENTER_TOP,
-            rain_symbol(column, trail_length, frame),
+            rain_symbol(column, head_step as usize, frame / 2),
             font.clone(),
             head,
         );

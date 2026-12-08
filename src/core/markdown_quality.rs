@@ -140,6 +140,21 @@ impl QualityRule {
         }
     }
 
+    /// Returns a concise human-readable description for tooltips and docs.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::HeadingIncrement => "Heading levels should increment by one (MD001)",
+            Self::TrailingSpaces => "Trailing spaces other than a two-space hard break (MD009)",
+            Self::MultipleBlankLines => "Multiple consecutive blank lines (MD012)",
+            Self::HeadingSpace => "Missing space after ATX '#' heading marker (MD018)",
+            Self::EmphasisSpacing => "Spaces inside emphasis markers (MD037)",
+            Self::FencedCodeLanguage => "Fenced code block missing a language label (MD040)",
+            Self::EmptyLinkDestination => "Link with an empty destination URL (MD042)",
+            Self::FinalNewline => "Non-empty file missing a trailing newline (MD047)",
+        }
+    }
+
     /// Distinguishes portable syntax defects from optional style preferences.
     #[must_use]
     pub const fn category(self) -> DiagnosticCategory {
@@ -542,45 +557,6 @@ const fn segment_byte_len(segment: super::line_endings::LineSegment<'_>) -> usiz
         }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FenceState {
-    character: char,
-    length: usize,
-    bare: bool,
-}
-
-impl FenceState {
-    const fn closes(self, opening: Self) -> bool {
-        self.character == opening.character && self.length >= opening.length && self.bare
-    }
-}
-
-fn parse_fence_line(line: &str) -> Option<FenceState> {
-    let trimmed = line.trim_start_matches(' ');
-    if line.len() - trimmed.len() > 3 {
-        return None;
-    }
-    let marker = trimmed.chars().next()?;
-    if !matches!(marker, '`' | '~') {
-        return None;
-    }
-    let length = trimmed.chars().take_while(|&ch| ch == marker).count();
-    if length < 3 {
-        return None;
-    }
-    let rest = &trimmed[length..];
-    let bare = rest.trim_matches([' ', '\t']).is_empty();
-    // CommonMark forbids backticks in the info string of a backtick code fence.
-    if marker == '`' && rest.contains('`') {
-        return None;
-    }
-    Some(FenceState {
-        character: marker,
-        length,
-        bare,
-    })
-}
-
 fn parse_atx_heading(line: &str) -> Option<usize> {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
@@ -615,19 +591,46 @@ fn missing_heading_space_offset(line: &str) -> Option<usize> {
     }
 }
 
-fn line_number_at_offset(source: &str, byte_offset: usize) -> usize {
-    let bounded = byte_offset.min(source.len());
-    let mut line_number = 1_usize;
-    let mut pos = 0_usize;
+fn compute_line_starts(source: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut offset = 0_usize;
     for segment in logical_lines(source) {
-        let len = segment_byte_len(segment);
-        if bounded < pos + len {
-            return line_number;
-        }
-        pos += len;
-        line_number += 1;
+        starts.push(offset);
+        offset += segment_byte_len(segment);
     }
-    line_number.saturating_sub(1).max(1)
+    starts
+}
+
+fn line_number_at_offset(line_starts: &[usize], byte_offset: usize) -> usize {
+    line_starts
+        .partition_point(|&start| start <= byte_offset)
+        .max(1)
+}
+
+fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn advance_overlaps_opaque(
+    opaque_ranges: &[Range<usize>],
+    cursor: &mut usize,
+    start: usize,
+    end: usize,
+) -> bool {
+    let skipped = opaque_ranges[*cursor..].partition_point(|range| range.end <= start);
+    *cursor += skipped;
+    *cursor < opaque_ranges.len() && opaque_ranges[*cursor].start < end
 }
 
 /// Runs bounded, cancellable, revision-tagged Markdown quality analysis.
@@ -657,9 +660,17 @@ pub fn analyze_quality(
 
     let (body_start, body_line_offset) = split_front_matter(source);
     let body = &source[body_start..];
-    let mut collector = DiagnosticCollector::new(source, body, body_start, body_line_offset, rules);
-    collector.collect_lines(cancel)?;
+    let line_starts = compute_line_starts(source);
+    let mut collector = DiagnosticCollector::new(
+        source,
+        body,
+        body_start,
+        body_line_offset,
+        rules,
+        line_starts,
+    );
     collector.collect_parser(profile, cancel)?;
+    collector.collect_lines(cancel)?;
     collector
         .diagnostics
         .sort_by_key(|diag| (diag.byte_range.start, diag.line, diag.code()));
@@ -679,6 +690,9 @@ struct DiagnosticCollector<'a> {
     body_start: usize,
     body_line_offset: usize,
     rules: RuleSet,
+    line_starts: Vec<usize>,
+    block_opaque_ranges: Vec<Range<usize>>,
+    inline_opaque_ranges: Vec<Range<usize>>,
     diagnostics: Vec<QualityDiagnostic>,
     truncated: bool,
 }
@@ -690,6 +704,7 @@ impl<'a> DiagnosticCollector<'a> {
         body_start: usize,
         body_line_offset: usize,
         rules: RuleSet,
+        line_starts: Vec<usize>,
     ) -> Self {
         Self {
             full_source,
@@ -697,6 +712,9 @@ impl<'a> DiagnosticCollector<'a> {
             body_start,
             body_line_offset,
             rules,
+            line_starts,
+            block_opaque_ranges: Vec::new(),
+            inline_opaque_ranges: Vec::new(),
             diagnostics: Vec::new(),
             truncated: false,
         }
@@ -711,10 +729,11 @@ impl<'a> DiagnosticCollector<'a> {
     }
 
     fn collect_lines(&mut self, cancel: &CancellationFlag) -> Result<(), QualityError> {
-        let mut fence = None;
         let mut previous_heading_level = None;
         let mut consecutive_blank_lines = 0_usize;
         let mut offset = self.body_start;
+        let mut body_offset = 0_usize;
+        let mut opaque_cursor = 0_usize;
         let mut last_line_number = self.body_line_offset;
         let mut final_line_has_ending = true;
 
@@ -726,29 +745,20 @@ impl<'a> DiagnosticCollector<'a> {
             let line = segment.content();
             let line_start = offset;
             let seg_len = segment_byte_len(segment);
+            let seg_body_start = body_offset;
+            let seg_body_end = seg_body_start + seg_len;
             offset += seg_len;
+            body_offset = seg_body_end;
             last_line_number = line_number;
             final_line_has_ending = segment.ending().is_some();
 
-            if let Some(marker) = parse_fence_line(line) {
-                if fence.is_some_and(|opening| marker.closes(opening)) {
-                    fence = None;
-                } else if fence.is_none() {
-                    if self.rules.contains(QualityRule::FencedCodeLanguage) && marker.bare {
-                        self.push(QualityDiagnostic {
-                            rule: QualityRule::FencedCodeLanguage,
-                            line: line_number,
-                            byte_range: line_start..line_start + line.len(),
-                            message: "Fenced code block should specify a language",
-                            fix: None,
-                        });
-                    }
-                    fence = Some(marker);
-                }
+            if advance_overlaps_opaque(
+                &self.block_opaque_ranges,
+                &mut opaque_cursor,
+                seg_body_start,
+                seg_body_end,
+            ) {
                 consecutive_blank_lines = 0;
-                continue;
-            }
-            if fence.is_some() {
                 continue;
             }
 
@@ -776,7 +786,7 @@ impl<'a> DiagnosticCollector<'a> {
             self.check_headings(line, line_number, line_start, &mut previous_heading_level);
         }
 
-        self.collect_emphasis_and_final_newline(last_line_number, final_line_has_ending);
+        self.collect_emphasis_and_final_newline(last_line_number, final_line_has_ending, cancel)?;
         Ok(())
     }
 
@@ -848,14 +858,27 @@ impl<'a> DiagnosticCollector<'a> {
         &mut self,
         last_line_number: usize,
         final_line_has_ending: bool,
-    ) {
+        cancel: &CancellationFlag,
+    ) -> Result<(), QualityError> {
         if self.rules.contains(QualityRule::EmphasisSpacing) {
+            let mut opaque_cursor = 0_usize;
             for span in recoverable_emphasis_spans(self.body) {
+                if cancel.is_cancelled() {
+                    return Err(QualityError::Cancelled);
+                }
+                if advance_overlaps_opaque(
+                    &self.inline_opaque_ranges,
+                    &mut opaque_cursor,
+                    span.opening().start,
+                    span.closing().end,
+                ) {
+                    continue;
+                }
                 let abs_start = self.body_start + span.opening().start;
                 let abs_end = self.body_start + span.closing().end;
                 let gap_start = self.body_start + span.content().end;
                 let gap_end = self.body_start + span.closing().start;
-                let line_number = line_number_at_offset(self.full_source, abs_start);
+                let line_number = line_number_at_offset(&self.line_starts, abs_start);
                 self.push(QualityDiagnostic {
                     rule: QualityRule::EmphasisSpacing,
                     line: line_number,
@@ -867,6 +890,9 @@ impl<'a> DiagnosticCollector<'a> {
                         description: "Remove space before closing emphasis marker",
                     }),
                 });
+                if self.truncated {
+                    break;
+                }
             }
         }
 
@@ -888,6 +914,7 @@ impl<'a> DiagnosticCollector<'a> {
                 }),
             });
         }
+        Ok(())
     }
 
     fn collect_parser(
@@ -896,27 +923,64 @@ impl<'a> DiagnosticCollector<'a> {
         cancel: &CancellationFlag,
     ) -> Result<(), QualityError> {
         let mut events_seen = 0_usize;
+        let mut block_opaque = Vec::new();
+        let mut inline_opaque = Vec::new();
         let parser = Parser::new_ext(self.body, profile.parser_options()).into_offset_iter();
         for (event, range) in parser {
             if cancel.is_cancelled() {
                 return Err(QualityError::Cancelled);
             }
             advance_event_budget(&mut events_seen, MAX_QUALITY_EVENTS)?;
-            if self.rules.contains(QualityRule::EmptyLinkDestination)
-                && let Event::Start(Tag::Link { dest_url, .. }) = event
-                && dest_url.is_empty()
-            {
-                let abs_start = self.body_start + range.start;
-                let abs_end = self.body_start + range.end;
-                self.push(QualityDiagnostic {
-                    rule: QualityRule::EmptyLinkDestination,
-                    line: line_number_at_offset(self.full_source, abs_start),
-                    byte_range: abs_start..abs_end,
-                    message: "Link has an empty destination",
-                    fix: None,
-                });
+            match event {
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    if self.rules.contains(QualityRule::FencedCodeLanguage)
+                        && let CodeBlockKind::Fenced(info) = kind
+                        && info.trim().is_empty()
+                    {
+                        let first_line_len = self.body[range.clone()]
+                            .find(['\n', '\r'])
+                            .unwrap_or_else(|| range.len());
+                        let abs_start = self.body_start + range.start;
+                        self.push(QualityDiagnostic {
+                            rule: QualityRule::FencedCodeLanguage,
+                            line: line_number_at_offset(&self.line_starts, abs_start),
+                            byte_range: abs_start..abs_start + first_line_len,
+                            message: "Fenced code block should specify a language",
+                            fix: None,
+                        });
+                    }
+                    block_opaque.push(range.clone());
+                    inline_opaque.push(range);
+                }
+                Event::Start(Tag::HtmlBlock) => {
+                    block_opaque.push(range.clone());
+                    inline_opaque.push(range);
+                }
+                Event::Code(_) => {
+                    if self.body[range.clone()].contains(['\n', '\r']) {
+                        block_opaque.push(range.clone());
+                    }
+                    inline_opaque.push(range);
+                }
+                Event::Start(Tag::Link { dest_url, .. })
+                    if self.rules.contains(QualityRule::EmptyLinkDestination)
+                        && dest_url.is_empty() =>
+                {
+                    let abs_start = self.body_start + range.start;
+                    let abs_end = self.body_start + range.end;
+                    self.push(QualityDiagnostic {
+                        rule: QualityRule::EmptyLinkDestination,
+                        line: line_number_at_offset(&self.line_starts, abs_start),
+                        byte_range: abs_start..abs_end,
+                        message: "Link has an empty destination",
+                        fix: None,
+                    });
+                }
+                _ => {}
             }
         }
+        self.block_opaque_ranges = merge_ranges(block_opaque);
+        self.inline_opaque_ranges = merge_ranges(inline_opaque);
         Ok(())
     }
 }
@@ -1093,17 +1157,13 @@ fn collect_opaque_ranges(
             return Err(QualityError::Cancelled);
         }
         advance_event_budget(&mut events_seen, MAX_QUALITY_EVENTS)?;
-        if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)) {
+        if matches!(event, Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock))
+            || (matches!(event, Event::Code(_)) && body[range.clone()].contains(['\n', '\r']))
+        {
             opaque.push(range);
         }
     }
-    Ok(opaque)
-}
-
-fn overlaps_opaque(opaque_ranges: &[Range<usize>], start: usize, end: usize) -> bool {
-    opaque_ranges
-        .iter()
-        .any(|opaque| start < opaque.end && end > opaque.start)
+    Ok(merge_ranges(opaque))
 }
 
 fn build_formatted_candidate(
@@ -1111,26 +1171,31 @@ fn build_formatted_candidate(
     body_start: usize,
     opaque_ranges: &[Range<usize>],
     rules: RuleSet,
-) -> String {
+    cancel: &CancellationFlag,
+) -> Result<String, QualityError> {
     let prefix = &full_source[..body_start];
     let body = &full_source[body_start..];
     let mut candidate = String::with_capacity(full_source.len() + 2);
     candidate.push_str(prefix);
 
     let mut body_offset = 0_usize;
+    let mut opaque_cursor = 0_usize;
     let mut consecutive_blank_lines = 0_usize;
     let mut final_line_has_ending = true;
     let mut final_line_is_opaque = false;
 
     for segment in logical_lines(body) {
+        if cancel.is_cancelled() {
+            return Err(QualityError::Cancelled);
+        }
         let seg_len = segment_byte_len(segment);
         let seg_start = body_offset;
         let seg_end = seg_start + seg_len;
         body_offset = seg_end;
-        final_line_has_ending = segment.ending().is_some();
 
         let line = segment.content();
-        if overlaps_opaque(opaque_ranges, seg_start, seg_end) {
+        if advance_overlaps_opaque(opaque_ranges, &mut opaque_cursor, seg_start, seg_end) {
+            final_line_has_ending = segment.ending().is_some();
             final_line_is_opaque = true;
             candidate.push_str(line);
             if let Some(ending) = segment.ending() {
@@ -1139,7 +1204,6 @@ fn build_formatted_candidate(
             consecutive_blank_lines = 0;
             continue;
         }
-        final_line_is_opaque = false;
 
         let cleaned_line = if rules.contains(QualityRule::TrailingSpaces) {
             let trailing_spaces = line.len() - line.trim_end_matches(' ').len();
@@ -1164,6 +1228,8 @@ fn build_formatted_candidate(
             consecutive_blank_lines = 0;
         }
 
+        final_line_has_ending = segment.ending().is_some();
+        final_line_is_opaque = false;
         candidate.push_str(cleaned_line);
         if let Some(ending) = segment.ending() {
             candidate.push_str(ending.as_str());
@@ -1179,7 +1245,7 @@ fn build_formatted_candidate(
         candidate.push_str(eol.as_str());
     }
 
-    candidate
+    Ok(candidate)
 }
 
 fn compute_line_diff(before: &str, after: &str) -> FormatDiff {
@@ -1247,7 +1313,7 @@ pub fn format_markdown_document(
     let (body_start, _) = split_front_matter(source);
     let original_body = &source[body_start..];
     let opaque_ranges = collect_opaque_ranges(original_body, profile, cancel)?;
-    let candidate = build_formatted_candidate(source, body_start, &opaque_ranges, rules);
+    let candidate = build_formatted_candidate(source, body_start, &opaque_ranges, rules, cancel)?;
 
     if candidate == source {
         return Ok(FormatOutcome::Unchanged);
@@ -1909,18 +1975,16 @@ mod tests {
 
     #[test]
     fn parser_helpers_diff_and_opaque_final_line_boundaries_are_exact() {
-        // Fence parsing boundaries: indent <= 3, >= 3 markers, no backticks in backtick info.
-        assert!(parse_fence_line("    ```").is_none());
-        assert!(parse_fence_line("``").is_none());
-        assert!(parse_fence_line("```rust`extra").is_none());
-        let tilde = parse_fence_line("   ~~~text").expect("tilde fence");
-        assert!(!tilde.bare);
-        assert_eq!(tilde.character, '~');
-        assert_eq!(tilde.length, 3);
-        let closer = parse_fence_line("~~~~").expect("tilde closer");
-        assert!(closer.closes(tilde));
-        let wrong_char = parse_fence_line("````").expect("backtick closer");
-        assert!(!wrong_char.closes(tilde));
+        // Range merging handles unsorted, overlapping, nested, and adjacent spans.
+        assert_eq!(
+            merge_ranges(vec![10..15, 0..5, 5..8, 2..4, 14..20]),
+            vec![0..8, 10..20]
+        );
+        // Advancing across multiple ranges kills `+= -> *=` on cursor updates.
+        let mut cursor = 0;
+        let multi = [0..3, 5..8, 10..15];
+        assert!(advance_overlaps_opaque(&multi, &mut cursor, 11, 12));
+        assert_eq!(cursor, 2);
 
         // ATX heading and missing-space boundaries.
         assert_eq!(parse_atx_heading("   #"), Some(1));
@@ -1934,9 +1998,10 @@ mod tests {
         assert_eq!(missing_heading_space_offset("#123"), None);
 
         // Line-number lookup at start, middle, and EOF.
-        assert_eq!(line_number_at_offset("a\nb\nc", 0), 1);
-        assert_eq!(line_number_at_offset("a\nb\nc", 2), 2);
-        assert_eq!(line_number_at_offset("a\nb\nc", 99), 3);
+        let starts = compute_line_starts("a\nb\nc");
+        assert_eq!(line_number_at_offset(&starts, 0), 1);
+        assert_eq!(line_number_at_offset(&starts, 2), 2);
+        assert_eq!(line_number_at_offset(&starts, 99), 3);
 
         // Final-newline-only format produces a non-empty diff hunk.
         let cancel = CancellationFlag::new();
@@ -2147,10 +2212,30 @@ mod tests {
         );
 
         // A line starting immediately at `opaque.end` is NOT opaque and must be formatted.
-        assert!(!overlaps_opaque(std::slice::from_ref(&(0..10)), 10, 15));
-        assert!(overlaps_opaque(std::slice::from_ref(&(0..10)), 9, 15));
-        assert!(!overlaps_opaque(std::slice::from_ref(&(5..10)), 0, 5));
-        assert!(overlaps_opaque(std::slice::from_ref(&(5..10)), 0, 6));
+        assert!(!advance_overlaps_opaque(
+            std::slice::from_ref(&(0..10)),
+            &mut 0,
+            10,
+            15
+        ));
+        assert!(advance_overlaps_opaque(
+            std::slice::from_ref(&(0..10)),
+            &mut 0,
+            9,
+            15
+        ));
+        assert!(!advance_overlaps_opaque(
+            std::slice::from_ref(&(5..10)),
+            &mut 0,
+            0,
+            5
+        ));
+        assert!(advance_overlaps_opaque(
+            std::slice::from_ref(&(5..10)),
+            &mut 0,
+            0,
+            6
+        ));
 
         let source = "```rust\nlet x = 1;   \n```\nafter   \n";
         let FormatOutcome::Proposed(proposal) = format_markdown_document(
@@ -2256,5 +2341,97 @@ mod tests {
         )
         .expect("valid mid-string fix must succeed");
         assert_eq!(mid_tx.selection_after(), Selection::caret(5));
+    }
+
+    #[test]
+    fn diagnostics_skip_code_and_html_and_formatter_is_idempotent_on_trailing_blank() {
+        let cancel = CancellationFlag::new();
+        // Fenced code, indented code, raw HTML, and multiline inline code must not
+        // emit MD009, MD012, MD018, or MD037.
+        let source = "```text\n*foo *\n##NoSpace\n\n\n```\n\n    indented   \n\n\n    more\n\n<pre>\n##HtmlHeading\n\n\n</pre>\n\n`inline   \nspan`\n";
+        let analysis = analyze_quality(
+            1,
+            Revision::INITIAL,
+            source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        )
+        .expect("analysis succeeds");
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "opaque code/HTML must emit no diagnostics: {:?}",
+            analysis.diagnostics
+        );
+
+        // Trailing unterminated blank line formats idempotently without introducing MD012.
+        for trailing in ["a\n\n ", "a\n\n\t"] {
+            let pass1 = format_markdown_document(
+                1,
+                Revision::INITIAL,
+                trailing,
+                MarkdownProfile::PortableGfm,
+                RuleSet::all(),
+                Selection::caret(0),
+                &cancel,
+            )
+            .expect("pass1");
+            let FormatOutcome::Proposed(proposal) = pass1 else {
+                panic!("expected proposal for {trailing:?}");
+            };
+            assert_eq!(proposal.formatted_source(), "a\n\n");
+            let pass2 = format_markdown_document(
+                1,
+                Revision::INITIAL,
+                proposal.formatted_source(),
+                MarkdownProfile::PortableGfm,
+                RuleSet::all(),
+                Selection::caret(0),
+                &cancel,
+            )
+            .expect("pass2");
+            assert_eq!(pass2, FormatOutcome::Unchanged);
+        }
+
+        // Single-line inline code inside a heading must not skip heading tracking or
+        // cause a false-positive MD001 on the following heading; fences inside HTML
+        // blocks must not emit MD040 or suppress later diagnostics.
+        let inline_code_headings = "# Intro\n## Using `noter`\n### Options\n";
+        let analysis = analyze_quality(
+            1,
+            Revision::INITIAL,
+            inline_code_headings,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        )
+        .expect("analysis");
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "inline code in heading must not trigger false MD001: {:?}",
+            analysis.diagnostics
+        );
+
+        let html_with_fence = "<pre>\n```\n</pre>\n\n# H1\n### H3\n";
+        let analysis = analyze_quality(
+            1,
+            Revision::INITIAL,
+            html_with_fence,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            &cancel,
+        )
+        .expect("analysis");
+        assert_eq!(analysis.diagnostics.len(), 1);
+        assert_eq!(analysis.diagnostics[0].rule, QualityRule::HeadingIncrement);
+
+        for rule in QualityRule::ALL {
+            assert!(
+                rule.description().contains(rule.code()),
+                "description for {:?} must identify {}",
+                rule,
+                rule.code()
+            );
+        }
     }
 }

@@ -6,17 +6,15 @@
 
 **A private, native Notepad replacement for plain text and Markdown.**
 
-Open any `.txt` or `.md` file and write. Text and Markdown are both
-first-class: in the window, Markdown files open formatted while plain text
-stays exact to the byte; in the terminal (`noter --tui`), both open as exact
-text. Saves are verified and crash recovery is private. Compiled native Rust,
-one document per window with no tabs by design. No built-in AI, no account, no
-telemetry, no analytics, and no WebView.
+Open any `.txt` or `.md` file and write: Markdown files open formatted in the
+window while plain text and `noter --tui` stay exact to the byte, backed by
+verified atomic saves and private crash recovery. Compiled native Rust, one
+document per window, with no AI, no accounts, no telemetry, and no WebView.
 
 | Dark (default) - Markdown Mode | Light - Markdown Mode |
 | --- | --- |
 | ![Noter editing Markdown in the default Dark theme](docs/assets/noter-dark.png) | ![Noter editing Markdown in the Light theme](docs/assets/noter-light.png) |
-| **Text Mode (exact source)** | **Green Screen (CRT)** |
+| **Light - Text Mode (exact source)** | **Green Screen (CRT) - Markdown Mode** |
 | ![Noter showing exact Markdown source in Text Mode](docs/assets/noter-light-text.png) | ![Noter editing Markdown in the Green Screen CRT theme](docs/assets/noter-green-screen.png) |
 
 Switching views never alters a single byte unless you edit. Noter opens in Dark
@@ -30,8 +28,9 @@ Linux Omarchy adaptation, and loads declarative local user themes; see
   network access, and no proprietary format. Full contract in
   [docs/PRIVACY.md](docs/PRIVACY.md).
 - **Text, Markdown, and Terminal:** Switch between exact UTF-8 Text Mode and
-  source-backed Markdown Mode in the window, or run `noter --tui` with modern
-  and Nano shortcuts, mouse support, host terminal colors, and `NO_COLOR`.
+  source-backed Markdown Mode (with portable diagnostics and
+  semantic-preserving Format Markdown), or run `noter --tui` with modern and
+  Nano shortcuts, mouse support, host terminal colors, and `NO_COLOR`.
 - **Verified saves and private recovery:** Atomic replacement, BLAKE3 conflict
   checks, owner-restricted crash recovery, and live word counts in both status
   bars. Architecture in [docs/DESIGN.md](docs/DESIGN.md).
@@ -62,10 +61,16 @@ sh install-noter.sh --version 0.1.0-beta.2.3
 ```
 
 To build from source, clone the repository and run `.\scripts\install.ps1`
-(Windows) or `sh scripts/install.sh` (macOS/Linux). See
-[docs/INSTALLATION.md](docs/INSTALLATION.md) for install locations,
-uninstallation, CLI options, and theme CLI commands (`noter theme list`,
-`noter theme check FILE`).
+(Windows) or `sh scripts/install.sh` (macOS/Linux). Quick start:
+
+```sh
+noter notes.md           # open in the native window (Markdown Mode for .md)
+noter --tui notes.txt    # edit in the terminal
+noter theme list         # list built-in and local user themes
+```
+
+See [docs/INSTALLATION.md](docs/INSTALLATION.md) for install locations,
+uninstallation, CLI options, updates, and `noter theme check FILE`.
 
 ## Status and known issues
 
@@ -93,16 +98,18 @@ Open data-affecting issues:
 
 ## Documentation
 
+Full index in [docs/README.md](docs/README.md).
+
 | Document | Purpose |
 | --- | --- |
+| [Installation & CLI](docs/INSTALLATION.md) | Installers, source builds, CLI, and updates |
+| [Native Markdown Mode](docs/MARKDOWN.md) | Source-backed Markdown editing, diagnostics, and formatting |
+| [Themes](docs/THEMES.md) | Dark default, slots, contrast validator, and user theme files |
+| [Privacy Contract](docs/PRIVACY.md) | Offline law, zero-telemetry guarantee, and local bounds |
+| [Technical Design](docs/DESIGN.md) | Architecture, save protocol, recovery, and TUI |
+| [Product Requirements](docs/REQUIREMENTS.md) | Functional contracts, budgets, and non-goals |
 | [Roadmap](docs/ROADMAP.md) | Release milestones, version train, and exit criteria |
 | [Release Readiness](docs/RELEASE_READINESS.md) | Automated, native, and deferred checkpoint gates |
-| [Technical Design](docs/DESIGN.md) | Architecture, save protocol, recovery, and TUI |
-| [Themes](docs/THEMES.md) | Dark default, slots, validator, and user theme files |
-| [Installation & CLI](docs/INSTALLATION.md) | Installers, source builds, CLI, and updates |
-| [Native Markdown Mode](docs/MARKDOWN.md) | Source-backed Markdown editing and CommonMark rules |
-| [Privacy Contract](docs/PRIVACY.md) | Offline law, zero-telemetry guarantee, and local bounds |
-| [Product Requirements](docs/REQUIREMENTS.md) | Functional contracts, budgets, and non-goals |
 | [Code Quality Standards](docs/CODE-QUALITY-STANDARDS.md) | CI gates, coverage, and mutation standards |
 | [Changelog](CHANGELOG.md) | Version history and unreleased changes |
 | [Contributing](CONTRIBUTING.md) | Working agreement and pull requests |

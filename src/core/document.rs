@@ -166,13 +166,40 @@ impl Document {
     /// the shared document ceiling, or [`NoterError::InvalidUtf8`] when bytes
     /// after an optional UTF-8 byte-order mark are not valid UTF-8.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NoterError> {
-        if bytes.len() > MAX_DOCUMENT_BYTES {
+        Self::validate_byte_len(bytes.len())?;
+        let (bom, content) = Bom::split_utf8(bytes);
+        Self::from_validated_body(content, bom)
+    }
+
+    /// Loads UTF-8 bytes with an explicit [`Bom`] tag (used by crash recovery
+    /// so a `Bom::Absent` document whose text starts with `U+FEFF` preserves
+    /// its exact `bom`, rope bytes, and byte-offset selection).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NoterError::DocumentTooLarge`] when serialized input exceeds
+    /// the shared document ceiling, or [`NoterError::InvalidUtf8`] when bytes
+    /// are not valid UTF-8.
+    pub fn from_bytes_with_bom(bytes: &[u8], bom: Bom) -> Result<Self, NoterError> {
+        Self::validate_byte_len(bytes.len())?;
+        let content = match bom {
+            Bom::Utf8 => bytes.strip_prefix(Bom::UTF8_BYTES).unwrap_or(bytes),
+            Bom::Absent => bytes,
+        };
+        Self::from_validated_body(content, bom)
+    }
+
+    const fn validate_byte_len(actual: usize) -> Result<(), NoterError> {
+        if actual > MAX_DOCUMENT_BYTES {
             return Err(NoterError::DocumentTooLarge {
-                actual: bytes.len(),
+                actual,
                 maximum: MAX_DOCUMENT_BYTES,
             });
         }
-        let (bom, content) = Bom::split_utf8(bytes);
+        Ok(())
+    }
+
+    fn from_validated_body(content: &[u8], bom: Bom) -> Result<Self, NoterError> {
         let text = std::str::from_utf8(content)?;
         let rope = Rope::from_str(text);
         let saved_baseline = Some(SavedBaseline::exact(&rope));
@@ -1118,5 +1145,19 @@ mod tests {
                 "dirty mismatch at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn from_bytes_with_bom_preserves_leading_ufeff_in_bom_absent_documents() {
+        let raw = "\u{FEFF}unsaved";
+        let doc = Document::from_bytes_with_bom(raw.as_bytes(), Bom::Absent).expect("load");
+        assert_eq!(doc.bom(), Bom::Absent);
+        assert_eq!(doc.rope().to_string(), raw);
+        assert_eq!(doc.to_bytes(), raw.as_bytes());
+
+        let with_bom =
+            Document::from_bytes_with_bom(raw.as_bytes(), Bom::Utf8).expect("load utf8 bom");
+        assert_eq!(with_bom.bom(), Bom::Utf8);
+        assert_eq!(with_bom.rope().to_string(), "unsaved");
     }
 }
