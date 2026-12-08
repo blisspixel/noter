@@ -34,7 +34,7 @@ SCREENSHOT_SOURCE_GLOBS = (
     "src/**/*.rs",
 )
 EXPECTED_SCREENSHOT_SOURCE_SHA256 = (
-    "ec650eda02f0ca235aabe0f99c7cf5d2e7ba89d1c658b4e49eda7f55068a6c4d"
+    "5cb05eb1f84ac9d242bde819fc4ae4e1943a045779069bc2fffca8df1480485a"
 )
 EXPECTED_SHA256 = {
     Path(

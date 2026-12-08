@@ -6,6 +6,15 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+## 0.1.0-beta.2.3 - 2026-12-07
+
+- Record the 2026-12-07 Windows M5 CPU baseline receipt on `eframe` 0.38.0 and
+  Rust 1.100.1 (`docs/evidence/m5-cpu-windows-2026-12-07.json`, `c34b735`),
+  measuring 26% to 32% faster edit p95 latency while confirming 139,273
+  whole-document AccessKit nodes remain the architectural bottleneck (#51).
+- Identify candidate `0.1.0-beta.2.3` with Windows MSI package sequence `0.0.7`
+  (upgrade code `04EFB570-9D04-49E1-B908-F5CEBD979E1B` unchanged).
+
 - Add explicit, user-initiated GitHub release updates (`Help > Check for
   Updates...`, `noter update --check`, and `noter update --install`) using
   native HTTPS `curl` and `tar` with zero network client crates, pure-Rust

@@ -1,16 +1,13 @@
 # Playtest Brief
 
-**Updated:** 2026-10-13
+**Updated:** 2026-12-07
 
-**Build under test:** [beta.2.2](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.2),
-tag `v0.1.0-beta.2.2` at `e835efb9a7efd2f3d417d6e8558d90c59bed8259`, printing
-`noter 0.1.0-beta.2.2`. The
-[publication record](evidence/beta2.2-publication-2026-10-13.md) identifies that
-tag. The published
-[beta.2.1](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.1)
-tag does not include the retained-sibling bound. Record the binary checksum
-for every report. Beta.1's terminal preview has known safety defects; do not
-use it for this round. The beta.2
+**Build under test:** candidate `0.1.0-beta.2.3`, printing `noter 0.1.0-beta.2.3`.
+Prior published baseline: [beta.2.2](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.2),
+tag `v0.1.0-beta.2.2` at `e835efb9a7efd2f3d417d6e8558d90c59bed8259`, recorded in
+[beta2.2-publication-2026-10-13.md](evidence/beta2.2-publication-2026-10-13.md).
+Record the binary checksum for every report. Beta.1's terminal preview has
+known safety defects; do not use it for this round. The beta.2
 [publication record](evidence/beta2-publication-2026-10-11.md) identifies that
 earlier tag; the [readiness record](RELEASE_READINESS.md) retains remaining gates.
 

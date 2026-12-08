@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "noter"
-version = "0.1.0-beta.2.2"
+version = "0.1.0-beta.2.3"
 dependencies = [
  "blake3",
  "eframe",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "noter-platform"
-version = "0.1.0-beta.2.2"
+version = "0.1.0-beta.2.3"
 dependencies = [
  "libc",
  "rustix 1.1.6",
