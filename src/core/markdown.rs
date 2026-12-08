@@ -304,6 +304,237 @@ fn markdown_block_start(line: &str) -> Option<&str> {
     (line.len() - trimmed.len() <= 3).then_some(trimmed)
 }
 
+/// Inline Markdown formatting style supported by sticky formatting intent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InlineFormatStyle {
+    /// Strong emphasis (`**...**`).
+    Bold,
+    /// Emphasis (`*...*`).
+    Italic,
+    /// GFM strikethrough (`~~...~~`).
+    Strikethrough,
+    /// Inline code span (`` `...` ``).
+    InlineCode,
+}
+
+impl InlineFormatStyle {
+    /// Canonical nesting order from outermost to innermost delimiter.
+    pub const ALL: [Self; 4] = [
+        Self::Bold,
+        Self::Italic,
+        Self::Strikethrough,
+        Self::InlineCode,
+    ];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Bold => 0x01,
+            Self::Italic => 0x02,
+            Self::Strikethrough => 0x04,
+            Self::InlineCode => 0x08,
+        }
+    }
+
+    /// Returns the canonical Markdown delimiter for this inline style.
+    #[must_use]
+    pub const fn marker(self) -> &'static str {
+        match self {
+            Self::Bold => "**",
+            Self::Italic => "*",
+            Self::Strikethrough => "~~",
+            Self::InlineCode => "`",
+        }
+    }
+}
+
+/// Source update produced when sticky formatting intent synthesizes real
+/// Markdown delimiters around newly inserted printable characters.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StickySynthesis {
+    text: String,
+    caret_byte: usize,
+}
+
+impl StickySynthesis {
+    /// Returns the updated Markdown block source containing synthesized delimiters.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Consumes the synthesis and returns the updated Markdown source string.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        self.text
+    }
+
+    /// Returns the UTF-8 byte offset where the caret should land inside the
+    /// newly synthesized span (immediately after the inserted text, before the
+    /// closing delimiters).
+    #[must_use]
+    pub const fn caret_byte(&self) -> usize {
+        self.caret_byte
+    }
+}
+
+/// In-memory sticky formatting intent for empty selections in Markdown Mode
+/// (FR-117).
+///
+/// Toggling Bold, Italic, Strikethrough, or Inline Code at a collapsed caret
+/// records virtual formatting intent here without writing invalid empty marker
+/// pairs (`****`) into the document. Delimiters are synthesized only when
+/// printable characters are inserted, and intent carries across Enter and
+/// horizontal whitespace until toggled off or the caret moves away.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct ActiveFormattingState {
+    mask: u8,
+    anchor_byte: Option<usize>,
+}
+
+impl ActiveFormattingState {
+    /// Creates an empty formatting intent state.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            mask: 0,
+            anchor_byte: None,
+        }
+    }
+
+    /// Returns whether no virtual formatting style is armed.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.mask == 0
+    }
+
+    /// Returns the UTF-8 byte offset where virtual intent is anchored, if any.
+    #[must_use]
+    pub const fn anchor_byte(self) -> Option<usize> {
+        self.anchor_byte
+    }
+
+    /// Returns whether `style` is currently armed.
+    #[must_use]
+    pub const fn contains(self, style: InlineFormatStyle) -> bool {
+        (self.mask & style.bit()) != 0
+    }
+
+    /// Clears all pending virtual formatting intent.
+    pub const fn clear(&mut self) {
+        self.mask = 0;
+        self.anchor_byte = None;
+    }
+
+    /// Toggles `style` at `caret_byte`.
+    ///
+    /// If intent was previously anchored at a different caret position, the
+    /// stale mask is cleared before toggling `style`.
+    pub fn toggle(&mut self, style: InlineFormatStyle, caret_byte: usize) {
+        if self.anchor_byte != Some(caret_byte) {
+            self.mask = 0;
+        }
+        self.mask ^= style.bit();
+        self.anchor_byte = (self.mask != 0).then_some(caret_byte);
+    }
+
+    /// Clears stale virtual intent when the caret moves away from its anchor.
+    pub fn reconcile_caret(&mut self, caret_byte: usize) {
+        if self.anchor_byte != Some(caret_byte) {
+            self.clear();
+        }
+    }
+
+    /// Returns the opening delimiter sequence for all armed styles.
+    #[must_use]
+    pub fn opening_delimiters(self) -> String {
+        let mut delimiters = String::new();
+        for style in InlineFormatStyle::ALL {
+            if self.contains(style) {
+                delimiters.push_str(style.marker());
+            }
+        }
+        delimiters
+    }
+
+    /// Returns the matching closing delimiter sequence in exact reverse order.
+    #[must_use]
+    pub fn closing_delimiters(self) -> String {
+        let mut delimiters = String::new();
+        for style in InlineFormatStyle::ALL.into_iter().rev() {
+            if self.contains(style) {
+                delimiters.push_str(style.marker());
+            }
+        }
+        delimiters
+    }
+
+    /// Processes a completed edit from `before` to `after` while virtual intent
+    /// is armed.
+    ///
+    /// - A pure line break (`\n`, `\r\n`, `\r`) or horizontal whitespace
+    ///   insertion at the anchor advances the anchor and preserves the armed
+    ///   styles without writing empty delimiters.
+    /// - A pure printable insertion at the anchor synthesizes balanced opening
+    ///   and closing delimiters (respecting `max_bytes`), clears virtual intent
+    ///   because the caret now sits inside real delimiters, and returns the
+    ///   synthesized source and caret offset.
+    /// - Any other edit (deletion, out-of-anchor change, control-only input, or
+    ///   size-limit overflow) clears virtual intent and returns `None`.
+    pub fn apply_post_edit(
+        &mut self,
+        before: &str,
+        after: &str,
+        max_bytes: usize,
+    ) -> Option<StickySynthesis> {
+        let anchor = self.anchor_byte?;
+        if anchor > before.len() || !before.is_char_boundary(anchor) || after.len() <= before.len()
+        {
+            self.clear();
+            return None;
+        }
+        let prefix = &before[..anchor];
+        let suffix = &before[anchor..];
+        if !after.starts_with(prefix) || !after.ends_with(suffix) {
+            self.clear();
+            return None;
+        }
+        let inserted_end = after.len() - suffix.len();
+        let inserted = &after[anchor..inserted_end];
+        if is_sticky_carry_insertion(inserted) {
+            self.anchor_byte = Some(inserted_end);
+            return None;
+        }
+        if !inserted
+            .chars()
+            .any(|ch| !ch.is_control() && !ch.is_whitespace())
+        {
+            self.clear();
+            return None;
+        }
+        let opening = self.opening_delimiters();
+        let closing = self.closing_delimiters();
+        let added_bytes = opening.len() + closing.len();
+        if after.len().saturating_add(added_bytes) > max_bytes {
+            self.clear();
+            return None;
+        }
+        let mut text = String::with_capacity(after.len() + added_bytes);
+        text.push_str(prefix);
+        text.push_str(&opening);
+        text.push_str(inserted);
+        text.push_str(&closing);
+        text.push_str(suffix);
+        let caret_byte = anchor + opening.len() + inserted.len();
+        self.clear();
+        Some(StickySynthesis { text, caret_byte })
+    }
+}
+
+fn is_sticky_carry_insertion(inserted: &str) -> bool {
+    matches!(inserted, "\n" | "\r\n" | "\r")
+        || (!inserted.is_empty() && inserted.chars().all(|ch| ch == ' ' || ch == '\t'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +735,119 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("MD001", 3), ("MD047", 4)]
         );
+    }
+
+    #[test]
+    fn sticky_formatting_toggles_combines_carries_across_enter_and_synthesizes_delimiters() {
+        let mut state = ActiveFormattingState::new();
+        assert!(state.is_empty());
+        assert_eq!(state.anchor_byte(), None);
+        assert!(!state.contains(InlineFormatStyle::Bold));
+
+        // Toggling Bold then off leaves state empty and writes nothing.
+        state.toggle(InlineFormatStyle::Bold, 6);
+        assert!(!state.is_empty());
+        assert!(state.contains(InlineFormatStyle::Bold));
+        assert_eq!(state.anchor_byte(), Some(6));
+        state.toggle(InlineFormatStyle::Bold, 6);
+        assert!(state.is_empty());
+        assert_eq!(state.anchor_byte(), None);
+
+        // Combine Bold + Italic + Strikethrough + InlineCode at byte 6.
+        state.toggle(InlineFormatStyle::Bold, 6);
+        state.toggle(InlineFormatStyle::Italic, 6);
+        state.toggle(InlineFormatStyle::Strikethrough, 6);
+        state.toggle(InlineFormatStyle::InlineCode, 6);
+        assert_eq!(state.opening_delimiters(), "***~~`");
+        assert_eq!(state.closing_delimiters(), "`~~***");
+
+        // Toggling at a new caret position resets stale styles first.
+        state.toggle(InlineFormatStyle::Bold, 2);
+        assert!(state.contains(InlineFormatStyle::Bold));
+        assert!(!state.contains(InlineFormatStyle::Italic));
+        assert_eq!(state.anchor_byte(), Some(2));
+
+        // Carry across LF, CRLF, CR, and horizontal spaces without writing empty markers.
+        state.clear();
+        state.toggle(InlineFormatStyle::Bold, 5);
+        state.toggle(InlineFormatStyle::Italic, 5);
+        assert_eq!(state.apply_post_edit("Hello", "Hello\n", 1024), None);
+        assert_eq!(state.anchor_byte(), Some(6));
+        assert_eq!(state.apply_post_edit("Hello\n", "Hello\n\r\n", 1024), None);
+        assert_eq!(state.anchor_byte(), Some(8));
+        assert_eq!(
+            state.apply_post_edit("Hello\n\r\n", "Hello\n\r\n\r", 1024),
+            None
+        );
+        assert_eq!(state.anchor_byte(), Some(9));
+        assert_eq!(
+            state.apply_post_edit("Hello\n\r\n\r", "Hello\n\r\n\r \t", 1024),
+            None
+        );
+        assert_eq!(state.anchor_byte(), Some(11));
+        assert!(state.contains(InlineFormatStyle::Bold));
+        assert!(state.contains(InlineFormatStyle::Italic));
+
+        // Typing printable text synthesizes balanced delimiters and places caret inside.
+        let synth = state
+            .apply_post_edit("Hello\n\r\n\r \t", "Hello\n\r\n\r \tcafé", 1024)
+            .expect("printable insertion should synthesize delimiters");
+        assert_eq!(synth.text(), "Hello\n\r\n\r \t***café***");
+        assert_eq!(synth.caret_byte(), 11 + 3 + "café".len());
+        assert_eq!(synth.into_text(), "Hello\n\r\n\r \t***café***");
+        assert!(state.is_empty());
+        assert_eq!(state.anchor_byte(), None);
+    }
+
+    #[test]
+    fn sticky_formatting_reconciles_caret_and_fails_closed_on_invalid_or_oversized_edits() {
+        let mut state = ActiveFormattingState::new();
+        state.toggle(InlineFormatStyle::Bold, 4);
+        state.reconcile_caret(4);
+        assert!(state.contains(InlineFormatStyle::Bold));
+        state.reconcile_caret(5);
+        assert!(state.is_empty());
+
+        // Mid-string insertion with InlineCode (1 + 1 = 2 != 1 * 1 = 1) tests
+        // exact `max_bytes` arithmetic and preserves prefix and suffix cleanly.
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        let mid = state
+            .apply_post_edit("abXY", "ab!XY", 7)
+            .expect("exact max_bytes boundary must succeed");
+        assert_eq!(mid.text(), "ab`!`XY");
+        assert_eq!(mid.caret_byte(), 4);
+
+        // Exceeding max_bytes by 1 clears state and returns None.
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        assert_eq!(state.apply_post_edit("abXY", "ab!XY", 6), None);
+        assert!(state.is_empty());
+
+        // Deletion, out-of-anchor edit, mid-UTF-8 anchor, out-of-bounds anchor, and control-only input all clear cleanly.
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        assert_eq!(state.apply_post_edit("abcd", "abc", 64), None);
+        assert!(state.is_empty());
+
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        assert_eq!(state.apply_post_edit("abcd", "Xabcd", 64), None);
+        assert!(state.is_empty());
+
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        assert_eq!(state.apply_post_edit("abcd", "abcdX", 64), None);
+        assert!(state.is_empty());
+
+        state.toggle(InlineFormatStyle::InlineCode, 1);
+        assert_eq!(state.apply_post_edit("é", "éx", 64), None);
+        assert!(state.is_empty());
+
+        state.toggle(InlineFormatStyle::InlineCode, 10);
+        assert_eq!(state.apply_post_edit("ab", "abx", 64), None);
+        assert!(state.is_empty());
+
+        state.toggle(InlineFormatStyle::InlineCode, 2);
+        assert_eq!(state.apply_post_edit("ab", "ab\u{0007}", 64), None);
+        assert!(state.is_empty());
+
+        // No-op when anchor is unset.
+        assert_eq!(state.apply_post_edit("ab", "abx", 64), None);
     }
 }

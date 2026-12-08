@@ -1,0 +1,112 @@
+//! M5 vertical-slice benchmark: measures rope-backed viewport projection,
+//! bounded visible-window accessibility run generation, and core edits across
+//! 1 MiB, 8 MiB, and 50 MiB documents (prose, short-lines, and single long-line).
+
+use std::hint::black_box;
+use std::time::Instant;
+
+use noter::core::document::Document;
+use noter::core::edit::{
+    EditOrigin, EditTimestamp, EditTransaction, Selection, TextEdit, TextRange,
+};
+use noter::core::viewport::{
+    DEFAULT_HORIZONTAL_WINDOW_BYTES, ViewportSlice, ViewportSpec, line_col_to_source_byte,
+};
+
+fn build_repeated(pattern: &str, target_bytes: usize) -> String {
+    let mut out = String::with_capacity(target_bytes + pattern.len());
+    while out.len() < target_bytes {
+        out.push_str(pattern);
+    }
+    out.truncate(target_bytes);
+    while !out.is_char_boundary(out.len()) {
+        out.pop();
+    }
+    out
+}
+
+fn measure_median_us(iterations: usize, mut f: impl FnMut()) -> f64 {
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        f();
+        samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+}
+
+fn bench_profile(label: &str, source: &str) {
+    let mut doc = Document::from_bytes(source.as_bytes()).expect("document");
+    let total_lines = doc.rope().len_lines();
+    let mid_line = total_lines / 2;
+    let spec = ViewportSpec {
+        first_visible_line: mid_line,
+        visible_lines: 40,
+        overscan_lines: 4,
+        horizontal_byte_offset: if total_lines <= 2 {
+            source.len() / 2
+        } else {
+            0
+        },
+        horizontal_max_bytes: DEFAULT_HORIZONTAL_WINDOW_BYTES,
+    };
+
+    let mut run_count = 0_usize;
+    let project_us = measure_median_us(31, || {
+        let slice = ViewportSlice::project(1, doc.revision(), doc.rope(), spec);
+        let runs = slice.accessible_runs();
+        run_count = runs.len();
+        black_box(runs);
+    });
+
+    let edit_byte = line_col_to_source_byte(doc.rope(), mid_line, 0).expect("mid byte");
+    let insert_and_project_us = measure_median_us(31, || {
+        let tx = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(edit_byte, edit_byte),
+                "a",
+                "",
+            )],
+            Selection::caret(edit_byte),
+            Selection::caret(edit_byte + 1),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        let _ = doc.apply_transaction(&tx).expect("apply insert");
+        let slice = ViewportSlice::project(1, doc.revision(), doc.rope(), spec);
+        let runs = slice.accessible_runs();
+        black_box(runs);
+    });
+
+    println!(
+        "{label:<22}: project+a11y {project_us:7.1} us | insert+project+a11y {insert_and_project_us:7.1} us | a11y runs={run_count}"
+    );
+}
+
+fn main() {
+    let prose_line =
+        "Noter keeps ordinary plain text and Markdown files local, fast, and byte-exact.\n";
+    let short_line = "short\n";
+    let long_chunk = "abcdefghij0123456789";
+
+    for (size_label, bytes) in [
+        ("1 MiB", 1024 * 1024),
+        ("8 MiB", 8 * 1024 * 1024),
+        ("50 MiB", 50 * 1024 * 1024),
+    ] {
+        bench_profile(
+            &format!("{size_label} prose"),
+            &build_repeated(prose_line, bytes),
+        );
+        bench_profile(
+            &format!("{size_label} short-lines"),
+            &build_repeated(short_line, bytes),
+        );
+        bench_profile(
+            &format!("{size_label} long-line"),
+            &build_repeated(long_chunk, bytes),
+        );
+    }
+}

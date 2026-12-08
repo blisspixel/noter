@@ -13,3 +13,4 @@ requirements.
 | [0004](0004-unix-recovery-namespace.md) | Accepted | Unix recovery namespace binding and retirement |
 | [0005](0005-windows-recovery-replacement.md) | Accepted | Windows predecessor-preserving recovery replacement |
 | [0006](0006-windows-local-recovery-root.md) | Accepted | Windows local recovery root and legacy review |
+| [0007](0007-unix-retained-save-cleanup.md) | Proposed | Unix retained save-sibling cleanup policy |

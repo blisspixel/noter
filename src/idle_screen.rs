@@ -164,7 +164,7 @@ fn paint_digital_rain(context: &egui::Context, viewport: egui::Rect, now: f64) {
         let column_hash = mix64(column as u64 ^ 0xA076_1D64_78BD_642F);
         let trail_length = MIN_TRAIL_LENGTH + column_hash as usize % TRAIL_LENGTH_VARIATION;
         let trail_height = trail_length as f32 * GLYPH_SIZE;
-        let fall_rate = 34.0 + (column_hash >> 16) as f32 % 48.0;
+        let fall_rate = rain_fall_rate(column_hash);
         let cycle = GLYPH_SIZE.mul_add(4.0, viewport.height() + trail_height);
         let phase = animation_time.mul_add(f64::from(fall_rate), (column_hash >> 32) as f64)
             % f64::from(cycle);
@@ -200,6 +200,10 @@ fn paint_digital_rain(context: &egui::Context, viewport: egui::Rect, now: f64) {
         egui::FontId::monospace(11.0),
         egui::Color32::from_rgb(74, 145, 82),
     );
+}
+
+fn rain_fall_rate(column_hash: u64) -> f32 {
+    34.0 + ((column_hash >> 16) % 48) as f32
 }
 
 fn rain_column_count(width: f32) -> usize {
@@ -448,5 +452,21 @@ mod tests {
             assert!(!screen.show(ui.ctx(), EFFECT));
             assert!(!screen.active);
         });
+    }
+
+    #[test]
+    fn rain_columns_span_many_distinct_fall_speeds() {
+        let mut speeds = std::collections::BTreeSet::new();
+        for column in 0..MAX_COLUMNS {
+            let column_hash = mix64(column as u64 ^ 0xA076_1D64_78BD_642F);
+            let rate = rain_fall_rate(column_hash);
+            assert!((34.0..82.0).contains(&rate));
+            speeds.insert(rate.to_bits());
+        }
+        assert!(
+            speeds.len() >= 25,
+            "expected varied fall speeds across {MAX_COLUMNS} columns, got {}",
+            speeds.len()
+        );
     }
 }

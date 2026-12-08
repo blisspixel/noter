@@ -5,7 +5,7 @@ use noter::core::edit::{EditOrigin, Selection};
 use noter::core::line_endings::{
     LineEnding, LineEndingInsertionContext, LineEndingProfile, logical_lines,
 };
-use noter::core::markdown::recoverable_emphasis_spans;
+use noter::core::markdown::{ActiveFormattingState, InlineFormatStyle, recoverable_emphasis_spans};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::bounded_text_input::{
@@ -429,6 +429,16 @@ impl MarkdownCommand {
         }
     }
 
+    const fn sticky_inline_style(self) -> Option<InlineFormatStyle> {
+        match self {
+            Self::Bold => Some(InlineFormatStyle::Bold),
+            Self::Italic => Some(InlineFormatStyle::Italic),
+            Self::Strikethrough => Some(InlineFormatStyle::Strikethrough),
+            Self::InlineCode => Some(InlineFormatStyle::InlineCode),
+            Self::Link | Self::BulletedList | Self::Quote => None,
+        }
+    }
+
     const fn ends_group(self) -> bool {
         matches!(self, Self::Italic | Self::Strikethrough | Self::InlineCode)
     }
@@ -555,12 +565,23 @@ struct ActiveBlock {
     request_focus: bool,
     pending_reopen: Option<PendingInlineReopen>,
     ime_composition: Option<BlockImeComposition>,
+    sticky_format: ActiveFormattingState,
 }
 
 #[derive(Debug)]
 struct BlockImeComposition {
     draft: String,
     base_selection: CharSelection,
+}
+
+struct ActiveFrameCompletion<'a> {
+    editor_id: egui::Id,
+    changed: bool,
+    sticky_before: Option<&'a str>,
+    maximum_draft_bytes: usize,
+    finish_requested: bool,
+    input_origin: EditOrigin,
+    ime_focus_restore: Option<ImeCommitFocusRestore>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -582,6 +603,7 @@ impl ActiveBlock {
             request_focus: true,
             pending_reopen: None,
             ime_composition: None,
+            sticky_format: ActiveFormattingState::new(),
         }
     }
 
@@ -591,7 +613,39 @@ impl ActiveBlock {
 
     fn apply(&mut self, command: MarkdownCommand) {
         self.cancel_ime_composition();
-        let result = apply_markdown_command(&self.draft, self.selection.ordered_range(), command);
+        let range = self.selection.ordered_range();
+        if range.start == range.end
+            && let Some(style) = command.sticky_inline_style()
+        {
+            let caret_byte = self.selection.to_byte_selection(&self.draft).active();
+            if markdown_command_is_active(&self.draft, range.clone(), command) {
+                if self
+                    .draft
+                    .get(caret_byte..)
+                    .is_some_and(|rest| rest.starts_with(style.marker()))
+                {
+                    let next_char = self.selection.active + style.marker().chars().count();
+                    self.selection = CharSelection::caret(next_char);
+                    self.sticky_format.clear();
+                    self.request_focus = true;
+                    return;
+                }
+            } else {
+                if self.sticky_format.contains(style)
+                    || !inline_marker_insertion_is_ambiguous(
+                        &self.draft,
+                        &(caret_byte..caret_byte),
+                        style.marker(),
+                    )
+                {
+                    self.sticky_format.toggle(style, caret_byte);
+                }
+                self.request_focus = true;
+                return;
+            }
+        }
+        self.sticky_format.clear();
+        let result = apply_markdown_command(&self.draft, range, command);
         self.draft = result.text;
         self.selection = self.selection.with_ordered_range(result.selection);
         self.dirty = true;
@@ -602,6 +656,7 @@ impl ActiveBlock {
 
     fn apply_block_style(&mut self, style: BlockStyle) {
         self.cancel_ime_composition();
+        self.sticky_format.clear();
         let result = apply_block_style(&self.draft, self.selection.ordered_range(), style);
         let changed = result.text != self.draft;
         self.draft = result.text;
@@ -616,6 +671,68 @@ impl ActiveBlock {
 
     fn command_is_active(&self, command: MarkdownCommand) -> bool {
         markdown_command_is_active(&self.draft, self.selection.ordered_range(), command)
+            || command
+                .sticky_inline_style()
+                .is_some_and(|style| self.sticky_format.contains(style))
+    }
+
+    fn finish_active_editor_frame(
+        &mut self,
+        ui: &egui::Ui,
+        completion: ActiveFrameCompletion<'_>,
+        mut output: egui::text_edit::TextEditOutput,
+    ) -> bool {
+        self.apply_sticky_formatting_post_input(
+            completion.sticky_before,
+            completion.changed,
+            completion.maximum_draft_bytes,
+            &mut output.state,
+        );
+        if completion.finish_requested {
+            ui.input_mut(|input| input.events.retain(|event| !is_plain_escape_press(event)));
+        }
+        if completion.changed {
+            self.dirty = true;
+            self.pending_origin.get_or_insert(completion.input_origin);
+        }
+        // Shared document history owns Undo and Redo. Discard egui's whole-string
+        // snapshots so an active block cannot retain an independent history.
+        output.state.clear_undoer();
+        output.state.store(ui.ctx(), output.response.id);
+        if let Some(restore) = completion.ime_focus_restore {
+            restore.restore(ui, completion.editor_id);
+        }
+        completion.changed
+    }
+
+    fn apply_sticky_formatting_post_input(
+        &mut self,
+        before: Option<&str>,
+        changed: bool,
+        maximum_draft_bytes: usize,
+        output_state: &mut egui::text_edit::TextEditState,
+    ) {
+        if self.ime_composition.is_some() {
+            return;
+        }
+        let Some(before) = before else {
+            return;
+        };
+        if changed {
+            if let Some(synthesis) =
+                self.sticky_format
+                    .apply_post_edit(before, &self.draft, maximum_draft_bytes)
+            {
+                let caret_byte = synthesis.caret_byte();
+                self.draft = synthesis.into_text();
+                let caret_chars = self.draft[..caret_byte].chars().count();
+                self.selection = CharSelection::caret(caret_chars);
+                output_state.cursor.set_char_range(self.display_selection());
+            }
+        } else {
+            let caret_byte = self.selection.to_byte_selection(&self.draft).active();
+            self.sticky_format.reconcile_caret(caret_byte);
+        }
     }
 
     fn cancel_ime_composition(&mut self) {
@@ -1981,13 +2098,14 @@ impl MarkdownEditor {
         activation
     }
 
-    fn show_active_editor(
+    fn prepare_active_editor_input(
         &mut self,
-        ui: &mut egui::Ui,
-        source: &str,
-        line_endings: LineEndingProfile,
-        maximum_draft_bytes: usize,
-    ) -> (bool, bool, Option<MarkdownProjectionLimit>) {
+        ui: &egui::Ui,
+    ) -> (
+        Option<ImeCommitFocusRestore>,
+        bool,
+        Option<NativeClipboardAction>,
+    ) {
         if !self.deferred_input_restored {
             let _ = self.restore_deferred_input(ui);
         }
@@ -2005,6 +2123,22 @@ impl MarkdownEditor {
         if editor_accepts_input && let Some(command) = Self::take_format_command(ui) {
             self.apply_command(command);
         }
+        (
+            ime_focus_restore,
+            editor_accepts_input,
+            native_clipboard_action,
+        )
+    }
+
+    fn show_active_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: &str,
+        line_endings: LineEndingProfile,
+        maximum_draft_bytes: usize,
+    ) -> (bool, bool, Option<MarkdownProjectionLimit>) {
+        let (ime_focus_restore, editor_accepts_input, native_clipboard_action) =
+            self.prepare_active_editor_input(ui);
         let Some(active) = self.active.as_mut() else {
             return (false, false, None);
         };
@@ -2014,6 +2148,8 @@ impl MarkdownEditor {
             return (false, false, None);
         };
         let editor_id = active.editor_id();
+        let sticky_before = (!active.sticky_format.is_empty() && active.ime_composition.is_none())
+            .then(|| active.draft.clone());
         let (
             native_cut_changed,
             restore_selection,
@@ -2073,21 +2209,19 @@ impl MarkdownEditor {
             cancelled_ime_for_plain_enter
                 && (policy_was_limited || ime_input_was_limited || buffer_was_limited),
         );
-        let changed = native_cut_changed || widget_changed;
-        if finish_requested {
-            ui.input_mut(|input| input.events.retain(|event| !is_plain_escape_press(event)));
-        }
-        if changed {
-            active.dirty = true;
-            active.pending_origin.get_or_insert(input_origin);
-        }
-        // Shared document history owns Undo and Redo. Discard egui's whole-string
-        // snapshots so an active block cannot retain an independent history.
-        output.state.clear_undoer();
-        output.state.store(ui.ctx(), output.response.id);
-        if let Some(restore) = ime_focus_restore {
-            restore.restore(ui, editor_id);
-        }
+        let changed = active.finish_active_editor_frame(
+            ui,
+            ActiveFrameCompletion {
+                editor_id,
+                changed: native_cut_changed || widget_changed,
+                sticky_before: sticky_before.as_deref(),
+                maximum_draft_bytes,
+                finish_requested,
+                input_origin,
+                ime_focus_restore,
+            },
+            output,
+        );
         (
             changed,
             finish_requested,
@@ -5657,18 +5791,31 @@ mod tests {
                 ..Default::default()
             };
             let _ = show_markdown_frame(&context, &mut editor, &mut source, input);
-            let _ = show_markdown_frame(
-                &context,
-                &mut editor,
-                &mut source,
-                egui::RawInput::default(),
-            );
+            for _ in 0..4 {
+                if !editor.has_deferred_input() {
+                    break;
+                }
+                let _ = show_markdown_frame(
+                    &context,
+                    &mut editor,
+                    &mut source,
+                    egui::RawInput::default(),
+                );
+            }
             source
         };
 
         assert_eq!(
             run(vec![egui::Event::Text("x".to_owned()), bold_shortcut()]),
-            "ax****b"
+            "axb"
+        );
+        assert_eq!(
+            run(vec![
+                egui::Event::Text("x".to_owned()),
+                bold_shortcut(),
+                egui::Event::Text("y".to_owned()),
+            ]),
+            "ax**y**b"
         );
         assert_eq!(
             run(vec![bold_shortcut(), egui::Event::Text("x".to_owned())]),
@@ -5743,13 +5890,17 @@ mod tests {
         let _ = context.run_headless_ui(egui::RawInput::default(), |ui| {
             assert!(editor.restore_deferred_input(ui));
             ui.memory_mut(|memory| memory.request_focus(egui::Id::unique("other-control")));
-            assert_eq!(
-                editor.show(ui, &mut source),
-                MarkdownShowOutcome::Changed(EditOrigin::MarkdownFormatting)
-            );
+            assert_eq!(editor.show(ui, &mut source), MarkdownShowOutcome::Unchanged);
         });
 
-        assert_eq!(source, "ax****b");
+        assert_eq!(source, "axb");
+        assert!(
+            editor
+                .active
+                .as_ref()
+                .expect("active block should remain open")
+                .command_is_active(MarkdownCommand::Bold)
+        );
         assert!(editor.has_deferred_input());
         let _ = show_markdown_frame(
             &context,
@@ -8132,6 +8283,7 @@ mod tests {
                 request_focus: false,
                 pending_reopen: None,
                 ime_composition: None,
+                sticky_format: ActiveFormattingState::new(),
             }),
             finished_selection: None,
             rendered_drag: None,
@@ -9366,5 +9518,106 @@ mod tests {
             }
         );
         assert_eq!(source, format!("text{paste}"));
+    }
+
+    #[test]
+    fn sticky_formatting_avoids_empty_markers_carries_across_enter_and_exits_span() {
+        let context = egui::Context::default();
+        let (mut editor, editor_id) = editor_with_active("Hello ", 6);
+        let mut source = "Hello ".to_owned();
+        context.memory_mut(|memory| memory.request_focus(editor_id));
+        let send = |editor: &mut MarkdownEditor, source: &mut String, events: Vec<egui::Event>| {
+            let _ = show_markdown_frame(
+                &context,
+                editor,
+                source,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+            );
+        };
+        send(&mut editor, &mut source, Vec::new());
+
+        let bold_key = egui::Event::Key {
+            key: egui::Key::B,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let bold_release = egui::Event::Key {
+            key: egui::Key::B,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        let enter_key = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // Toggle Bold on empty selection: no `****` written, Bold toolbar state active.
+        send(&mut editor, &mut source, vec![bold_key.clone()]);
+        send(&mut editor, &mut source, vec![bold_release]);
+        assert_eq!(source, "Hello ");
+        assert!(
+            editor
+                .active
+                .as_ref()
+                .expect("active")
+                .command_is_active(MarkdownCommand::Bold)
+        );
+
+        // Press Enter: intent carries across the newline without emitting `****`.
+        let eol = LineEndingProfile::detect(&source)
+            .fallback_insertion()
+            .as_str();
+        send(&mut editor, &mut source, vec![enter_key]);
+        assert_eq!(source, format!("Hello {eol}"));
+        assert!(
+            editor
+                .active
+                .as_ref()
+                .expect("active")
+                .command_is_active(MarkdownCommand::Bold)
+        );
+
+        // Typing printable text synthesizes balanced delimiters and places caret inside.
+        send(
+            &mut editor,
+            &mut source,
+            vec![egui::Event::Text("world".to_owned())],
+        );
+        assert_eq!(source, format!("Hello {eol}**world**"));
+        assert!(
+            editor
+                .active
+                .as_ref()
+                .expect("active")
+                .command_is_active(MarkdownCommand::Bold)
+        );
+
+        // Toggling Bold off right before closing `**` exits past `**` without deleting markers.
+        send(&mut editor, &mut source, vec![bold_key]);
+        let after_exit = editor.active.as_ref().expect("active");
+        assert_eq!(source, format!("Hello {eol}**world**"));
+        assert_eq!(
+            after_exit.selection,
+            CharSelection::caret(source.chars().count())
+        );
+        assert!(!after_exit.command_is_active(MarkdownCommand::Bold));
+
+        // Typing after exiting produces unformatted text outside `**world**`.
+        send(
+            &mut editor,
+            &mut source,
+            vec![egui::Event::Text("!".to_owned())],
+        );
+        assert_eq!(source, format!("Hello {eol}**world**!"));
     }
 }

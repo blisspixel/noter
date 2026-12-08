@@ -205,6 +205,60 @@ impl ThemePalette {
         ]
     }
 
+    const fn contrast_pairs(
+        &self,
+    ) -> [(
+        &'static str,
+        egui::Color32,
+        &'static str,
+        egui::Color32,
+        f64,
+    ); 26] {
+        const AAA: f64 = ENHANCED_TEXT_CONTRAST;
+        const AA: f64 = TEXT_CONTRAST;
+        const UI: f64 = CONTROL_CONTRAST;
+        [
+            ("text", self.text, "bg", self.bg, AAA),
+            ("text", self.text, "surface", self.surface, AAA),
+            ("text", self.text, "window", self.window, AAA),
+            ("strong_text", self.strong_text, "bg", self.bg, AAA),
+            ("muted", self.muted, "bg", self.bg, AA),
+            ("muted", self.muted, "surface", self.surface, AA),
+            ("muted", self.muted, "window", self.window, AA),
+            ("muted", self.muted, "raised", self.raised, AA),
+            ("accent", self.accent, "bg", self.bg, AA),
+            ("accent", self.accent, "surface", self.surface, AA),
+            ("info", self.info, "bg", self.bg, AA),
+            ("warning", self.warning, "bg", self.bg, AA),
+            ("warning", self.warning, "surface", self.surface, AA),
+            ("error", self.error, "bg", self.bg, AA),
+            ("error", self.error, "surface", self.surface, AA),
+            ("error", self.error, "window", self.window, AA),
+            ("success", self.success, "surface", self.surface, AAA),
+            ("success", self.success, "window", self.window, AAA),
+            (
+                "selected_text",
+                self.selected_text,
+                "selection",
+                self.selection,
+                AA,
+            ),
+            ("text", self.text, "selection", self.selection, AA),
+            ("text", self.text, "raised", self.raised, AA),
+            (
+                "selected_text",
+                self.selected_text,
+                "active",
+                self.active,
+                AA,
+            ),
+            ("strong_text", self.strong_text, "active", self.active, AA),
+            ("outline", self.outline, "surface", self.surface, UI),
+            ("outline", self.outline, "window", self.window, UI),
+            ("outline", self.outline, "raised", self.raised, UI),
+        ]
+    }
+
     /// Validates opacity and every WCAG contrast pair for this palette.
     ///
     /// # Errors
@@ -222,75 +276,7 @@ impl ThemePalette {
             }
         }
 
-        let pairs = [
-            ("text", self.text, "bg", self.bg, ENHANCED_TEXT_CONTRAST),
-            (
-                "strong_text",
-                self.strong_text,
-                "bg",
-                self.bg,
-                ENHANCED_TEXT_CONTRAST,
-            ),
-            ("muted", self.muted, "bg", self.bg, TEXT_CONTRAST),
-            ("accent", self.accent, "bg", self.bg, TEXT_CONTRAST),
-            ("info", self.info, "bg", self.bg, TEXT_CONTRAST),
-            ("warning", self.warning, "bg", self.bg, TEXT_CONTRAST),
-            (
-                "warning",
-                self.warning,
-                "surface",
-                self.surface,
-                TEXT_CONTRAST,
-            ),
-            ("error", self.error, "bg", self.bg, TEXT_CONTRAST),
-            ("error", self.error, "surface", self.surface, TEXT_CONTRAST),
-            ("error", self.error, "window", self.window, TEXT_CONTRAST),
-            (
-                "success",
-                self.success,
-                "surface",
-                self.surface,
-                ENHANCED_TEXT_CONTRAST,
-            ),
-            (
-                "success",
-                self.success,
-                "window",
-                self.window,
-                ENHANCED_TEXT_CONTRAST,
-            ),
-            (
-                "selected_text",
-                self.selected_text,
-                "selection",
-                self.selection,
-                TEXT_CONTRAST,
-            ),
-            ("text", self.text, "raised", self.raised, TEXT_CONTRAST),
-            (
-                "selected_text",
-                self.selected_text,
-                "active",
-                self.active,
-                TEXT_CONTRAST,
-            ),
-            (
-                "strong_text",
-                self.strong_text,
-                "active",
-                self.active,
-                TEXT_CONTRAST,
-            ),
-            (
-                "outline",
-                self.outline,
-                "surface",
-                self.surface,
-                CONTROL_CONTRAST,
-            ),
-        ];
-
-        for (role, fg, against, bg, minimum) in pairs {
+        for (role, fg, against, bg, minimum) in self.contrast_pairs() {
             let ratio = contrast_ratio(fg, bg);
             if ratio < minimum {
                 return Err(ThemeValidationError {
@@ -1682,5 +1668,19 @@ mod tests {
             assert_eq!(color, phosphor);
             assert!(contrast_ratio(color, visuals.panel_fill) >= ENHANCED_TEXT_CONTRAST);
         }
+    }
+
+    #[test]
+    fn validator_rejects_low_contrast_panel_text_on_surface() {
+        let mut low_panel = built_in_palettes::DARK;
+        low_panel.bg = egui::Color32::from_rgb(0x00, 0x00, 0x00);
+        low_panel.surface = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+        low_panel.window = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+        low_panel.text = egui::Color32::from_rgb(0xcc, 0xcc, 0xcc);
+        let err = low_panel
+            .validate()
+            .expect_err("1.61:1 panel text on surface must be rejected");
+        assert_eq!(err.role, "text");
+        assert_eq!(err.against, Some("surface"));
     }
 }

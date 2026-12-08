@@ -6,6 +6,52 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Implement M6 Markdown quality engine (`src/core/markdown_quality.rs`) covering
+  the ratified CommonMark 0.31.2 + GFM subset (`strikethrough`, `tables`,
+  `tasklists`), BOM and YAML/TOML front matter preservation, bounded/cancellable
+  revision-tagged diagnostics (`MD001`, `MD009`, `MD012`, `MD018`, `MD037`,
+  `MD040`, `MD042`, `MD047`) with independent per-rule toggling and safe fixes,
+  and explicit deterministic semantic-equivalence-verified `Format Document`
+  wired into `Edit > Format Markdown...` (diff preview, stale-revision check,
+  1-step Undo) and `View > Markdown Diagnostics...` (async cancellable worker
+  above 64 KiB, per-rule toggles, per-finding safe Fix buttons) (#54).
+- Add M5 rope-backed virtualized viewport slice (`src/core/viewport.rs`) with
+  O(visible lines) bounded projection and accessibility runs, bidirectional
+  `(line, col) <-> source_byte` mapping, and 50 MiB benchmark evidence
+  (`docs/evidence/m5-viewport-slice-2026-12-07.md`, 63.5 us prose
+  project+a11y and 48 runs vs 139,273 whole-document AccessKit nodes) (#51).
+- Implement FR-117 sticky formatting state (`ActiveFormattingState` in
+  `src/core/markdown.rs` wired into `src/markdown_ui.rs`) so toggling Bold,
+  Italic, Strikethrough, or Inline Code at an empty selection records virtual
+  intent without emitting empty `****` pairs, carries cleanly across Enter and
+  horizontal whitespace, synthesizes balanced delimiters upon printable
+  insertion, and steps cleanly past closing delimiters when toggled off (#52).
+- Draft `docs/adr/0007-unix-retained-save-cleanup.md` (Proposed) analyzing
+  owner-only private parent verification vs private staging vs current manual
+  cleanup for Unix retained save siblings (#59).
+- Fix `.github/dependabot.yml` (remove unsupported `semver-major-days` under
+  `github-actions` cooldown) and switch `.github/workflows/dependency-auto-merge.yml`
+  from restricted public-repo `pull_request_target` to a checkout-free
+  `workflow_run` trigger (#116).
+- Fix recovery scheduler stale-acknowledgement feedback loop (`src/core/recovery.rs`)
+  by restarting `dirty_since` at the acknowledged snapshot's start time instead
+  of keeping an expired deadline, preventing back-to-back recovery writes when
+  write time overlaps typing while preserving the `15s + write_time` RPO.
+- Skip rather than abort on the 128 MiB startup recovery byte budget
+  (`src/core/recovery_store.rs`) so smaller recovery records sorted behind
+  large ones are still offered at startup.
+- Batch rope chunks in 32 KiB buffers before feeding BLAKE3 in
+  `src/core/document.rs` to hit BLAKE3 SIMD multi-chunk hashing with bit-exact
+  digests, and extend `src/core/word_count.rs` CJK ideograph ranges with
+  Unicode 15.1 Extension I, Unicode 17.0 Extension J, U+3005, and U+3007.
+- Expand `ThemePalette::validate` (`src/theme.rs`) to enforce contrast on drawn
+  panel/window/selection/outline pairs (`text` on `surface`/`window`, `muted`
+  on `surface`/`window`/`raised`, `accent` on `surface`, `outline` on
+  `window`/`raised`, `text` on `selection`), fix integer modulo before `as f32`
+  in `src/idle_screen.rs` so digital-rain columns vary across 36 distinct
+  speeds instead of 3, and clarify `n = 30` order-statistic caveats and Windows
+  build confounding in `docs/M5_EDITOR_EVIDENCE.md`.
+
 ## 0.1.0-beta.2.3 - 2026-12-07
 
 - Record the 2026-12-07 Windows M5 CPU baseline receipt on `eframe` 0.38.0 and
