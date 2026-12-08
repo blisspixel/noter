@@ -1,0 +1,163 @@
+{
+  "tag": "v0.1.0-beta.2.3",
+  "version": "0.1.0-beta.2.3",
+  "commit": "3b1666e37ff47cbb705ebd878493c270b498ba05",
+  "published_at": "2026-12-08T02:04:57Z",
+  "prerelease": true,
+  "draft": false,
+  "release_url": "https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3",
+  "publication_run": "https://github.com/blisspixel/noter/actions/runs/47960791373",
+  "main_ci_run": "https://github.com/blisspixel/noter/actions/runs/47955866869",
+  "pull_request_ci_run": "https://github.com/blisspixel/noter/actions/runs/47944049277",
+  "dry_run": "https://github.com/blisspixel/noter/actions/runs/47956735469",
+  "msi": {
+    "product_version": "0.0.7",
+    "display_version": "0.1.0-beta.2.3",
+    "upgrade_code": "04EFB570-9D04-49E1-B908-F5CEBD979E1B",
+    "product_name": "Noter"
+  },
+  "windows_archive_executable": {
+    "version_output": "noter 0.1.0-beta.2.3",
+    "sha256": "89bb0319e6b9f17276e29f3aa050d1e2bea6cb086f5ec37c373b32bc98af8680"
+  },
+  "sboms": {
+    "noter_aarch64-apple-darwin.cdx.xml": {
+      "metadata_name": "noter",
+      "metadata_version": "0.1.0-beta.2.3",
+      "component_count": 180,
+      "spec_version": "1.5"
+    },
+    "noter_x86_64-apple-darwin.cdx.xml": {
+      "metadata_name": "noter",
+      "metadata_version": "0.1.0-beta.2.3",
+      "component_count": 181,
+      "spec_version": "1.5"
+    },
+    "noter_x86_64-pc-windows-msvc.cdx.xml": {
+      "metadata_name": "noter",
+      "metadata_version": "0.1.0-beta.2.3",
+      "component_count": 168,
+      "spec_version": "1.5"
+    },
+    "noter_x86_64-unknown-linux-gnu.cdx.xml": {
+      "metadata_name": "noter",
+      "metadata_version": "0.1.0-beta.2.3",
+      "component_count": 253,
+      "spec_version": "1.5"
+    }
+  },
+  "attestation": {
+    "count": 21,
+    "signer_workflow": "blisspixel/noter/.github/workflows/release.yml",
+    "source_digest": "3b1666e37ff47cbb705ebd878493c270b498ba05",
+    "source_ref": "refs/heads/main",
+    "deny_self_hosted_runners": true
+  },
+  "assets": [
+    {
+      "name": "dist-manifest.json",
+      "size": 48485,
+      "sha256": "4c005ee8cb2e660b18e1e0db28d05ede7f60768ee47cdc384f0224dda914cda8"
+    },
+    {
+      "name": "noter-aarch64-apple-darwin.tar.xz",
+      "size": 2912652,
+      "sha256": "bb24c71a95bded9604038fce7cade31256e8f5d4f7d47c56537c38e9e22ae9d5"
+    },
+    {
+      "name": "noter-aarch64-apple-darwin.tar.xz.sha256",
+      "size": 101,
+      "sha256": "964a5648e62fbf64c30910d7ac398f0164209f2f95c548caadbe08c91ec536b9"
+    },
+    {
+      "name": "noter-installer.ps1",
+      "size": 22252,
+      "sha256": "1c87a1c7113970b6426e2555e1d8afa2e8563f9baa5a01404e6d5c5f41566c14"
+    },
+    {
+      "name": "noter-installer.sh",
+      "size": 52995,
+      "sha256": "0e0a297bd01074de14d6de0080dcb9c3b4aac6182ebb300170e216660f0651df"
+    },
+    {
+      "name": "noter-x86_64-apple-darwin.tar.xz",
+      "size": 3465908,
+      "sha256": "ac6f81fcec1e36a43d0eb3bf5f57805333ce108647809cb3d1ca503a5d54fbad"
+    },
+    {
+      "name": "noter-x86_64-apple-darwin.tar.xz.sha256",
+      "size": 100,
+      "sha256": "fd2795d9dbcc24d60451fab921c25dbdfb0da1538ab49d71f2fcd1d95a1ca53b"
+    },
+    {
+      "name": "noter-x86_64-pc-windows-msvc.msi",
+      "size": 5070848,
+      "sha256": "ad90d57446892bd5bbc9cb521ff2a0dd6d2a9deedc34885343ae6958c561ece9"
+    },
+    {
+      "name": "noter-x86_64-pc-windows-msvc.msi.sha256",
+      "size": 100,
+      "sha256": "9c0ed275eff18db96ddfd9965adc12359681a64646006661243e9eccd032372e"
+    },
+    {
+      "name": "noter-x86_64-pc-windows-msvc.zip",
+      "size": 4977184,
+      "sha256": "b4c9e1c2e3d5bfb37e5672f456957946bb2390605e753143bd9e11f51097e1a3"
+    },
+    {
+      "name": "noter-x86_64-pc-windows-msvc.zip.sha256",
+      "size": 100,
+      "sha256": "f8c60f218cb79c0b0dc7f332738096c2e0fd1267af5de22227a86f2930a32b57"
+    },
+    {
+      "name": "noter-x86_64-unknown-linux-gnu.tar.xz",
+      "size": 4553040,
+      "sha256": "d549d0f0c0a634d4bb13c407fbe23f2c3390e4836c9847332f1eeb5e74bd8eb4"
+    },
+    {
+      "name": "noter-x86_64-unknown-linux-gnu.tar.xz.sha256",
+      "size": 105,
+      "sha256": "334164ab6432d67090f859c4bf1cc2a69ec5d84558ad724e644c894a514eb23d"
+    },
+    {
+      "name": "noter.rb",
+      "size": 2101,
+      "sha256": "664a67e05760d2ab85367a425417892d503b9f69f8426b54f4c509a6455b49ce"
+    },
+    {
+      "name": "noter_aarch64-apple-darwin.cdx.xml",
+      "size": 229665,
+      "sha256": "1bf815d8ace899699dce26b99fca3a3e0d50487323bbfe2be2fbdf0694a77678"
+    },
+    {
+      "name": "noter_x86_64-apple-darwin.cdx.xml",
+      "size": 230869,
+      "sha256": "7002f6d639daa843b7cb43e3b8823c701159daf2558aad16faa42d55fd04c566"
+    },
+    {
+      "name": "noter_x86_64-pc-windows-msvc.cdx.xml",
+      "size": 210459,
+      "sha256": "7a381b09a31f62cabdcf9e0dc50b6fab8b2d9a04be202f8d34d5b7ec052fc056"
+    },
+    {
+      "name": "noter_x86_64-unknown-linux-gnu.cdx.xml",
+      "size": 324979,
+      "sha256": "31b881fe3b10bf10fc4221a95bc03c776f7a41232b5526cd580962bff372de02"
+    },
+    {
+      "name": "sha256.sum",
+      "size": 582,
+      "sha256": "68c646069672fd9ddbf54eb1dabedb0685219ca3dc1cfb5237d823da3b6b7c2d"
+    },
+    {
+      "name": "source.tar.gz",
+      "size": 2576347,
+      "sha256": "fdc614c8514b582c146b2a16333740ba47a69e080b6d7fecf3659018c531bae5"
+    },
+    {
+      "name": "source.tar.gz.sha256",
+      "size": 81,
+      "sha256": "0617f339aea3d79b6f1d10f13ba2db4c9826c31b4c59c01e480f7df65aa69f73"
+    }
+  ]
+}
