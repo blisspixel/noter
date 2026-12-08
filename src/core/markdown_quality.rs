@@ -2021,7 +2021,7 @@ mod tests {
             &cancel,
         )
         .expect("exact MAX_QUALITY_SOURCE_BYTES must be accepted by analyze_quality");
-        assert!(analysis.diagnostics().is_empty());
+        assert_eq!(analysis.diagnostics(), []);
 
         let outcome = format_markdown_document(
             1,
@@ -2157,10 +2157,10 @@ mod tests {
         );
 
         // A line starting immediately at `opaque.end` is NOT opaque and must be formatted.
-        assert!(!overlaps_opaque(&[0..10], 10, 15));
-        assert!(overlaps_opaque(&[0..10], 9, 15));
-        assert!(!overlaps_opaque(&[5..10], 0, 5));
-        assert!(overlaps_opaque(&[5..10], 0, 6));
+        assert!(!overlaps_opaque(std::slice::from_ref(&(0..10)), 10, 15));
+        assert!(overlaps_opaque(std::slice::from_ref(&(0..10)), 9, 15));
+        assert!(!overlaps_opaque(std::slice::from_ref(&(5..10)), 0, 5));
+        assert!(overlaps_opaque(std::slice::from_ref(&(5..10)), 0, 6));
 
         let source = "```rust\nlet x = 1;   \n```\nafter   \n";
         let FormatOutcome::Proposed(proposal) = format_markdown_document(
@@ -2209,7 +2209,7 @@ mod tests {
             build_diagnostic_fix_transaction(
                 Revision::INITIAL,
                 source,
-                &make_diag(4..3, "x"),
+                &make_diag(Range { start: 4, end: 3 }, "x"),
                 Selection::caret(0),
             ),
             Err(QualityError::InvalidFix(_))

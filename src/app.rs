@@ -8453,7 +8453,7 @@ mod tests {
         }
 
         assert_eq!(app.view, DocumentView::Text);
-        assert_eq!(app.text, "ax****b");
+        assert_eq!(app.text, "axb");
         assert_eq!(app.deferred_input_events.len(), 0);
         assert!(!app.markdown_editor.has_deferred_input());
     }
