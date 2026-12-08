@@ -852,6 +852,13 @@ mod projected {
                     },
                     |deletion| deletion.ending,
                 );
+            let ending = if matches!(ending, LineEnding::Cr)
+                && self.source.as_bytes().get(source_byte) == Some(&b'\n')
+            {
+                LineEnding::Lf
+            } else {
+                ending
+            };
             let remaining = self.maximum.saturating_sub(self.source.len());
             let normalized = normalize_inserted_text(text, ending, remaining);
             self.was_limited |= normalized.was_limited();
@@ -870,9 +877,11 @@ mod projected {
             let inserted_source_length = normalized.text().len();
             self.source.insert_str(source_byte, normalized.text());
             self.rebuild_projection();
+            let end_byte = source_byte + inserted_source_length;
             let display_end = self
-                .source_byte_to_display_char(source_byte + inserted_source_length)
-                .expect("normalized insertion must end on a projected boundary");
+                .source_byte_to_display_char(end_byte)
+                .or_else(|| self.source_byte_to_display_char(end_byte.saturating_sub(1)))
+                .unwrap_or(display_index);
             usize::from(display_end).saturating_sub(usize::from(display_index))
         }
     }
@@ -1016,6 +1025,13 @@ mod projected {
                 .insertion_at(self.source, source_start)
                 .expect("a projected boundary cannot split source CRLF");
             self.source.replace_range(source_start..source_end, "");
+            let ending = if matches!(ending, LineEnding::Cr)
+                && self.source.as_bytes().get(source_start) == Some(&b'\n')
+            {
+                LineEnding::Lf
+            } else {
+                ending
+            };
             let normalized = normalize_inserted_text(
                 &text[replacement_bytes],
                 ending,
@@ -2602,5 +2618,33 @@ mod tests {
         let (value, was_limited) = edit_with_events("full", 4, 0..2, events, false);
         assert_eq!(value, "full");
         assert!(was_limited);
+    }
+
+    #[test]
+    fn inserting_newline_before_lf_in_mixed_cr_lf_document_does_not_panic_or_coalesce() {
+        let mut source = "a\rb\n".to_owned();
+        let context = context_for(&source);
+        {
+            let mut buffer = ProjectedTextBuffer::new(&mut source, 64, context);
+            let inserted = buffer.insert_text("\n", egui::text::CharIndex(3));
+            assert_eq!(inserted, 1);
+        }
+        assert_eq!(source, "a\rb\n\n");
+
+        // Replacing a character immediately before '\n' with a newline after a
+        // recent CR-context deletion also avoids coalescing into CRLF.
+        let mut source_replace = "a\rxb\n".to_owned();
+        let context_replace = context_for(&source_replace);
+        {
+            let mut buffer = ProjectedTextBuffer::new(&mut source_replace, 64, context_replace);
+            let range = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(3),
+                egui::text::CCursor::new(4),
+            );
+            let cursor = buffer.delete_selected(&range);
+            let inserted = buffer.insert_text("\n", cursor.index);
+            assert_eq!(inserted, 1);
+        }
+        assert_eq!(source_replace, "a\rx\n\n");
     }
 }

@@ -527,6 +527,36 @@ class LinuxDesktopInstallerTests(ReleaseInstallerTests):
         self.assertFalse((self.data_home / "applications").exists())
         self.assertFalse((self.bin_dir / "noter").exists())
 
+    def test_traversal_or_malformed_version_is_refused(self) -> None:
+        installer = Path(__file__).with_name("install.sh")
+        for bad_version in (
+            "v1/../../../../../attacker/repo/releases/download/v1.0.0",
+            "0.1.0-beta..1",
+            "0.1.0?foo=bar",
+            "vv0.1.0",
+        ):
+            with self.subTest(bad_version=bad_version):
+                result = subprocess.run(
+                    [
+                        "sh",
+                        str(installer),
+                        "--binary",
+                        "--version",
+                        bad_version,
+                        "--root",
+                        str(self.bin_dir.parent),
+                        "--check",
+                    ],
+                    cwd=self.root,
+                    env=self.environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid release version", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

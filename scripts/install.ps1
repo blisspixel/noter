@@ -76,13 +76,26 @@ function Get-NewestReleaseTag {
     $newest.tag_name
 }
 
+function Assert-ValidReleaseTag {
+    param([Parameter(Mandatory)][string]$Tag)
+
+    if ($Tag.Length -gt 64 -or $Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+        throw "Invalid Noter release version '$Tag'."
+    }
+    $Tag
+}
+
 function Get-ReleaseTag {
     param([Parameter(Mandatory)][string]$Requested)
 
-    if ($Requested -eq 'latest') {
-        return Get-NewestReleaseTag
+    $candidate = if ($Requested -eq 'latest') {
+        Get-NewestReleaseTag
+    } elseif ($Requested.StartsWith('v')) {
+        $Requested
+    } else {
+        "v$Requested"
     }
-    if ($Requested.StartsWith('v')) { $Requested } else { "v$Requested" }
+    Assert-ValidReleaseTag -Tag $candidate
 }
 
 # Reads and writes the user PATH through the registry so %VARIABLE% entries
@@ -326,22 +339,36 @@ function Install-FromRelease {
         # The sidecar reads "<hash> *<file>". Split with a pattern: String.Split
         # with a string argument splits on characters in Windows PowerShell 5.1
         # but on the whole string in PowerShell 7.
-        $expectedHash = ((Get-Content -LiteralPath $tempChecksum -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+        $rawChecksum = [string](Get-Content -LiteralPath $tempChecksum -Raw)
+        $checksumTokens = @($rawChecksum.Trim() -split '\s+' | Where-Object { $_ -ne '' })
+        $expectedHash = if ($checksumTokens.Count -ge 1) { $checksumTokens[0].ToLowerInvariant() } else { '' }
+        if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid checksum sidecar for $archiveName."
+        }
+        if ($checksumTokens.Count -ge 2) {
+            $sidecarFile = $checksumTokens[1].TrimStart('*')
+            if ($sidecarFile -ne $archiveName) {
+                throw "Checksum sidecar filename mismatch for ${archiveName}: got '$sidecarFile'."
+            }
+        }
         $actualHash = (Get-FileHash -LiteralPath $tempArchive -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ([string]::IsNullOrEmpty($expectedHash) -or $actualHash -ne $expectedHash) {
+        if ($actualHash -ne $expectedHash) {
             throw "Checksum mismatch for ${archiveName}: expected $expectedHash, got $actualHash."
         }
 
         $extractDir = Join-Path $tempDir 'extracted'
         Expand-Archive -LiteralPath $tempArchive -DestinationPath $extractDir -Force
-        $extractedBinary = Get-ChildItem -LiteralPath $extractDir -Filter 'noter.exe' -Recurse | Select-Object -First 1
+        $extractedBinary = Get-ChildItem -LiteralPath $extractDir -Filter 'noter.exe' -File -Recurse |
+            Where-Object { -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) } |
+            Select-Object -First 1
         if ($null -eq $extractedBinary) {
             throw 'The release archive did not contain noter.exe.'
         }
-        $expectedVersion = "noter $($tag.TrimStart('v'))"
-        $stagedVersion = (Invoke-NoterCli -Binary $extractedBinary.FullName -Arguments @('--version')).StdOut.Trim()
-        if ($stagedVersion -ne $expectedVersion) {
-            throw "The downloaded binary reported '$stagedVersion', expected '$expectedVersion'."
+        $expectedVersion = "noter $($tag.Substring(1))"
+        $versionResult = Invoke-NoterCli -Binary $extractedBinary.FullName -Arguments @('--version')
+        $stagedVersion = $versionResult.StdOut.Trim()
+        if ($versionResult.ExitCode -ne 0 -or -not [string]::IsNullOrWhiteSpace($versionResult.StdErr) -or $stagedVersion -ne $expectedVersion) {
+            throw "The downloaded binary reported '$stagedVersion' (exit $($versionResult.ExitCode)), expected '$expectedVersion'."
         }
 
         # Copy the new file beside the destination first, so the final step

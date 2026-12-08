@@ -203,7 +203,11 @@ impl LineEndingInsertionContext {
 
         let preceding = last_line_ending(&editable[..byte_offset]).or(self.preceding);
         let following = first_line_ending(&editable[byte_offset..]).or(self.following);
-        Some(select_insertion(self.profile, preceding, following))
+        let ending = select_insertion(self.profile, preceding, following);
+        Some(avoid_crlf_coalescing(
+            ending,
+            editable.as_bytes().get(byte_offset) == Some(&b'\n'),
+        ))
     }
 }
 
@@ -510,7 +514,22 @@ impl LineEndingProfile {
             }
         };
 
-        Some(select_insertion(self, preceding, following))
+        let ending = select_insertion(self, preceding, following);
+        Some(avoid_crlf_coalescing(
+            ending,
+            text.get_char(char_index) == Some('\n'),
+        ))
+    }
+}
+
+/// Prevents inserting a bare CR directly before an existing LF, which would
+/// coalesce with the following LF into a single CRLF instead of inserting a
+/// new line break and would leave the insertion endpoint inside a CRLF pair.
+const fn avoid_crlf_coalescing(ending: LineEnding, followed_by_lf: bool) -> LineEnding {
+    if matches!(ending, LineEnding::Cr) && followed_by_lf {
+        LineEnding::Lf
+    } else {
+        ending
     }
 }
 
@@ -1006,6 +1025,47 @@ mod tests {
         assert_eq!(
             first_leading_line_ending("plain text".bytes(), [true, true, true]),
             None
+        );
+    }
+
+    #[test]
+    fn mixed_cr_insertion_before_lf_avoids_coalescing_into_crlf() {
+        let source = "a\rb\n";
+        let rope = Rope::from_str(source);
+        let profile = LineEndingProfile::detect(source);
+        let context = profile
+            .insertion_context(source, 0..source.len())
+            .expect("full range must be valid");
+
+        // Inserting right before the LF must not pick CR (which would coalesce
+        // into CRLF); inserting before 'b' still follows the preceding CR.
+        assert_eq!(profile.insertion_at(&rope, 3), Some(LineEnding::Lf));
+        assert_eq!(context.insertion_at(source, 3), Some(LineEnding::Lf));
+        assert_eq!(profile.insertion_at(&rope, 2), Some(LineEnding::Cr));
+        assert_eq!(context.insertion_at(source, 2), Some(LineEnding::Cr));
+
+        // Preceding CRLF before LF does not coalesce and remains CRLF.
+        let crlf_source = "a\r\nb\n";
+        let crlf_rope = Rope::from_str(crlf_source);
+        let crlf_profile = LineEndingProfile::detect(crlf_source);
+        let crlf_context = crlf_profile
+            .insertion_context(crlf_source, 0..crlf_source.len())
+            .expect("full range must be valid");
+        assert_eq!(
+            crlf_profile.insertion_at(&crlf_rope, 4),
+            Some(LineEnding::CrLf)
+        );
+        assert_eq!(
+            crlf_context.insertion_at(crlf_source, 4),
+            Some(LineEnding::CrLf)
+        );
+
+        // Following LF at offset 0 (no preceding ending) resolves to LF directly.
+        let lf_first = Rope::from_str("a\nb\r");
+        let lf_first_profile = LineEndingProfile::detect("a\nb\r");
+        assert_eq!(
+            lf_first_profile.insertion_at(&lf_first, 0),
+            Some(LineEnding::Lf)
         );
     }
 }

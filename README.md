@@ -43,21 +43,21 @@ Linux Omarchy adaptation, and loads declarative local user themes; see
 
 ## Install
 
-Download [v0.1.0-beta.2.3](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.3)
+Download [v0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
 for Windows, macOS, or Linux, or verify and install with the release script:
 
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.3/scripts/install.ps1 -OutFile install-noter.ps1
-powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.3
+Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.ps1 -OutFile install-noter.ps1
+powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.4
 ```
 
 macOS or Linux (`curl`, `tar`, `xz`, `sha256sum`/`shasum`):
 
 ```sh
-curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.3/scripts/install.sh
-sh install-noter.sh --version 0.1.0-beta.2.3
+curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.sh
+sh install-noter.sh --version 0.1.0-beta.2.4
 ```
 
 To build from source, clone the repository and run `.\scripts\install.ps1`
@@ -74,7 +74,7 @@ uninstallation, CLI options, updates, and `noter theme check FILE`.
 
 ## Status and known issues
 
-**Source version:** `0.1.0-beta.2.3`
+**Source version:** `0.1.0-beta.2.4`
 
 Noter is in prerelease; keep backups of important files. Current release
 readiness, verification evidence, and milestone exit criteria live in
