@@ -2540,13 +2540,13 @@ impl NoterApp {
             return;
         }
         let replacement = self.find_bar.replacement().to_owned();
-        let replacement_result = match search.replace_all(
+        let plan = match search.replace_all_plan(
             &self.text,
             scope,
             &replacement,
             self.interactive_text_maximum(),
         ) {
-            Ok(Some(result)) => result,
+            Ok(Some(plan)) => plan,
             Ok(None) => return,
             Err(error) => {
                 self.error_msg = Some(format!(
@@ -2555,14 +2555,13 @@ impl NoterApp {
                 return;
             }
         };
-        let replacement_count = replacement_result.replacement_count();
-        let replacement_text = replacement_result.into_text();
-        if self.text.get(scope.start()..scope.end()) == Some(replacement_text.as_str()) {
+        if plan.edits().is_empty() {
             self.find_bar
                 .record_replacements(0, self.document.revision());
             return;
         }
-        let Some(scope_end) = scope.start().checked_add(replacement_text.len()) else {
+        let replacement_count = plan.replacement_count();
+        let Some(scope_end) = scope.start().checked_add(plan.scoped_text().len()) else {
             self.error_msg = Some(
                 "Replace All could not calculate a valid selection. The document was not changed."
                     .to_owned(),
@@ -2572,7 +2571,7 @@ impl NoterApp {
         let selection_was_forward = self.selection.anchor() <= self.selection.active();
         let preserved_active = self.selection.active();
         self.text
-            .replace_range(scope.start()..scope.end(), &replacement_text);
+            .replace_range(scope.start()..scope.end(), plan.scoped_text());
         let selection_after = match replace_scope {
             ReplaceScope::Selection if selection_was_forward => {
                 Selection::new(scope.start(), scope_end)
@@ -2583,12 +2582,15 @@ impl NoterApp {
             }
         };
         let revision_before = self.document.revision();
-        self.record_editor_change(EditorFrameOutcome {
-            changed: true,
-            selection: selection_after,
-            origin: EditOrigin::Replace,
+        let transaction = EditTransaction::new(
+            revision_before,
+            plan.into_edits(),
+            self.selection,
+            selection_after,
+            EditOrigin::Replace,
             observed_at,
-        });
+        );
+        self.record_editor_change_with(&transaction, Document::apply_transaction);
         if self.document.revision() != revision_before {
             self.synchronize_after_external_edit();
             self.find_bar
@@ -4922,6 +4924,12 @@ impl NoterApp {
                     }
                 }
                 self.selection = applied.selection();
+                self.word_count.apply_transaction(
+                    self.document_editor_serial,
+                    self.document.revision(),
+                    self.document.rope(),
+                    transaction,
+                );
                 let history_outcome = self.history.record(applied);
                 // The transaction is the difference between the rope and this
                 // text, so after it applies the two are already equal.
@@ -9805,6 +9813,35 @@ mod tests {
         app.execute_edit_command(EditCommand::Undo, &egui::Context::default());
         assert_eq!(app.text, source);
         assert_eq!(app.selection, Selection::new(0, source.len()));
+    }
+
+    #[test]
+    fn sparse_replace_all_retains_only_matched_bytes_in_undo_history() {
+        let gap = "x".repeat(100_000);
+        let source = format!("cat{gap}cat");
+        let mut app = NoterApp {
+            text: source.clone(),
+            document: Document::from_bytes(source.as_bytes()).expect("fixture should load"),
+            selection: Selection::new(0, 3),
+            ..NoterApp::default()
+        };
+        app.execute_edit_command(EditCommand::Replace, &egui::Context::default());
+        app.find_bar.set_replacement_for_test("dog".to_owned());
+        app.selection = Selection::new(0, source.len());
+        app.replace_all_matches(EditTimestamp::default());
+
+        assert_eq!(app.text.len(), source.len());
+        assert!(app.text.starts_with("dog") && app.text.ends_with("dog"));
+        assert_eq!(app.document.rope().to_string(), app.text);
+        assert_eq!(app.history.len(), 1);
+        assert_eq!(
+            app.history.retained_bytes(),
+            12,
+            "sparse Replace All must retain only matched + replacement bytes, not the intervening gap"
+        );
+        app.execute_edit_command(EditCommand::Undo, &egui::Context::default());
+        assert_eq!(app.text, source);
+        assert!(!app.document.is_dirty());
     }
 
     #[test]

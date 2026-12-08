@@ -39,6 +39,61 @@ class PercentileTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     baseline.nearest_rank(samples, percentile)
 
+    def test_clopper_pearson_upper_and_gate_sample_sizes(self):
+        self.assertEqual(baseline.binomial_gate_sample_size(0.95, 0, 0.05), 59)
+        self.assertEqual(baseline.binomial_gate_sample_size(0.99, 0, 0.05), 299)
+        self.assertEqual(baseline.binomial_gate_sample_size(0.95, 1, 0.05), 93)
+        self.assertAlmostEqual(
+            baseline.clopper_pearson_upper(0, 30, 0.05),
+            1.0 - 0.05 ** (1.0 / 30),
+            places=12,
+        )
+        self.assertAlmostEqual(
+            baseline.clopper_pearson_upper(0, 59, 0.05), 0.04950761, places=6
+        )
+        self.assertEqual(baseline.clopper_pearson_upper(30, 30, 0.05), 1.0)
+        # Verify monotonicity in k and n
+        self.assertLess(
+            baseline.clopper_pearson_upper(0, 50, 0.05),
+            baseline.clopper_pearson_upper(1, 50, 0.05),
+        )
+        self.assertLess(
+            baseline.clopper_pearson_upper(1, 100, 0.05),
+            baseline.clopper_pearson_upper(1, 50, 0.05),
+        )
+
+    def test_evaluate_latency_gate_distinguishes_underpowered_and_certified_runs(self):
+        budget = 16_000_000
+        underpowered = baseline.evaluate_latency_gate([10_000_000] * 30, budget, 0.95)
+        self.assertEqual(underpowered["exceedances"], 0)
+        self.assertEqual(underpowered["nearest_rank_index"], 29)
+        self.assertEqual(underpowered["required_zero_exceedance_samples"], 59)
+        self.assertFalse(underpowered["certified"])
+
+        certified = baseline.evaluate_latency_gate([10_000_000] * 59, budget, 0.95)
+        self.assertEqual(certified["exceedances"], 0)
+        self.assertTrue(certified["certified"])
+
+        with_one_exceedance = baseline.evaluate_latency_gate(
+            [10_000_000] * 92 + [budget + 1], budget, 0.95
+        )
+        self.assertEqual(with_one_exceedance["exceedances"], 1)
+        self.assertTrue(with_one_exceedance["certified"])
+
+    def test_clopper_pearson_rejects_invalid_inputs(self):
+        for args in (
+            (-1, 10, 0.05),
+            (11, 10, 0.05),
+            (0, 0, 0.05),
+            (0, 10, 0.0),
+            (0, 10, 1.0),
+        ):
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    baseline.clopper_pearson_upper(*args)
+        with self.assertRaises(ValueError):
+            baseline.evaluate_latency_gate([1], 0, 0.95)
+
 
 class CorpusTests(unittest.TestCase):
     def test_smoke_corpus_is_exact_reproducible_and_utf8(self):

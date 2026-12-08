@@ -48,8 +48,18 @@ that candidate is frozen for publication.
   the first leading convention instead of rescanning the entire document on
   tied mixed-EOL edits (#124).
 - Add exact `O(|removed| + |inserted|)` incremental word counting
-  (`count_words_after_edit` in `src/core/word_count.rs`) verified across
-  10,000 randomized UTF-8 and CJK edits (#125).
+  (`count_words_after_edit` and `WordCountTracker::apply_transaction` in
+  `src/core/word_count.rs`) wired into GUI and TUI edits so large-document
+  edits update status-bar word counts instantaneously without a 200 ms rescan
+  (#125).
+- Plan sparse `Replace All` operations as per-match edits in a single
+  `EditTransaction` (`LiteralSearch::replace_all_plan` in `src/core/search.rs`,
+  wired into `src/app.rs`) so undo retains only matched and replacement bytes
+  instead of a bounding span across unchanged text, and clarify simple
+  case-folding and raw-UTF-8 matching semantics in `MatchCase` docs (#124, #125).
+- Add exact one-sided Clopper-Pearson tail certification and binomial gate
+  sample-size helpers (`clopper_pearson_upper`, `binomial_gate_sample_size`,
+  `evaluate_latency_gate`) to `scripts/run_m1_baseline.py` (#124).
 - Eliminate per-frame `rope.to_string()` copies in the TUI (`src/tui/mod.rs`)
   with a rope-native `LineTable::from_rope` cached per `(document_serial, revision)`
   and slice-only rendering of visible rows (#123).

@@ -603,6 +603,12 @@ impl TuiSession {
         match self.document.apply_transaction(&transaction) {
             Ok(applied) => {
                 self.caret_byte = caret_after;
+                self.word_count.apply_transaction(
+                    self.document_serial,
+                    self.document.revision(),
+                    self.document.rope(),
+                    &transaction,
+                );
                 if self.history.record(applied)
                     == HistoryRecordOutcome::ClearedForOversizedTransaction
                 {
