@@ -817,15 +817,28 @@ fn format_quality_error(error: &QualityError) -> String {
     }
 }
 
+enum DiagnosticRowAction {
+    JumpTo(std::ops::Range<usize>),
+    ApplyFix(QualityDiagnostic),
+}
+
 fn show_markdown_diagnostics_list(
     ui: &mut egui::Ui,
     analysis: &QualityAnalysis,
-) -> Option<QualityDiagnostic> {
-    let mut fix_to_apply = None;
+) -> Option<DiagnosticRowAction> {
+    let mut action = None;
+    let syntax_count = analysis
+        .diagnostics()
+        .iter()
+        .filter(|d| d.category() == DiagnosticCategory::PortableSyntax)
+        .count();
+    let style_count = analysis.diagnostics().len().saturating_sub(syntax_count);
     ui.label(format!(
-        "Profile: {} ({} finding(s){})",
+        "Profile: {} ({} finding(s): {} syntax, {} style{})",
         analysis.profile().name(),
         analysis.diagnostics().len(),
+        syntax_count,
+        style_count,
         if analysis.is_truncated() {
             ", capped"
         } else {
@@ -841,22 +854,32 @@ fn show_markdown_diagnostics_list(
         .max_height(280.0)
         .show(ui, |ui| {
             for diag in analysis.diagnostics() {
-                let kind = match diag.category() {
-                    DiagnosticCategory::PortableSyntax => "Syntax",
-                    DiagnosticCategory::StylePolicy => "Style",
+                let (kind, badge_color) = match diag.category() {
+                    DiagnosticCategory::PortableSyntax => ("Syntax", ui.visuals().warn_fg_color),
+                    DiagnosticCategory::StylePolicy => ("Style", ui.visuals().weak_text_color()),
                 };
                 ui.horizontal(|ui| {
-                    ui.monospace(format!("[{kind}] {} L{}:", diag.code(), diag.line()));
+                    let badge =
+                        egui::RichText::new(format!("[{kind}] {} L{}", diag.code(), diag.line()))
+                            .monospace()
+                            .color(badge_color);
+                    if ui
+                        .button(badge)
+                        .on_hover_text("Jump to finding in document")
+                        .clicked()
+                    {
+                        action = Some(DiagnosticRowAction::JumpTo(diag.byte_range().clone()));
+                    }
                     ui.label(diag.message());
                     if let Some(fix) = diag.fix()
                         && ui.button(fix.description()).clicked()
                     {
-                        fix_to_apply = Some(diag.clone());
+                        action = Some(DiagnosticRowAction::ApplyFix(diag.clone()));
                     }
                 });
             }
         });
-    fix_to_apply
+    action
 }
 
 #[derive(Default)]
@@ -4006,12 +4029,22 @@ impl NoterApp {
                     ui.separator();
                     egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         for hunk in proposal.diff().hunks().iter().take(100) {
-                            ui.monospace(format!("Line {}:", hunk.original_line));
+                            ui.label(
+                                egui::RichText::new(format!("Line {}:", hunk.original_line))
+                                    .monospace()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
                             if let Some(before) = &hunk.before {
-                                ui.monospace(format!("  - {before}"));
+                                ui.colored_label(
+                                    ui.visuals().error_fg_color,
+                                    egui::RichText::new(format!("  - {before}")).monospace(),
+                                );
                             }
                             if let Some(after) = &hunk.after {
-                                ui.monospace(format!("  + {after}"));
+                                ui.colored_label(
+                                    ui.visuals().hyperlink_color,
+                                    egui::RichText::new(format!("  + {after}")).monospace(),
+                                );
                             }
                         }
                         if proposal.diff().changed_count() > 100 {
@@ -4054,15 +4087,16 @@ impl NoterApp {
         self.refresh_markdown_diagnostics(ctx);
         let mut open = true;
         let mut close = false;
+        let mut open_format = false;
         let mut next_rules = self.markdown_quality_ui.rules;
-        let mut fix_to_apply: Option<QualityDiagnostic> = None;
+        let mut row_action: Option<DiagnosticRowAction> = None;
         let analyzing = self.markdown_quality_ui.in_flight.is_some();
 
         egui::Window::new("Markdown Diagnostics")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(560.0)
+            .default_width(580.0)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -4108,14 +4142,19 @@ impl NoterApp {
                             );
                         }
                         Some(Ok(analysis)) => {
-                            fix_to_apply = show_markdown_diagnostics_list(ui, analysis);
+                            row_action = show_markdown_diagnostics_list(ui, analysis);
                         }
                     }
                 }
                 ui.separator();
-                if ui.button("Close").clicked() {
-                    close = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui.button("Format Markdown...").clicked() {
+                        open_format = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
             });
 
         if next_rules != self.markdown_quality_ui.rules {
@@ -4123,26 +4162,53 @@ impl NoterApp {
             self.markdown_quality_ui.diagnostics_cache = None;
             self.refresh_markdown_diagnostics(ctx);
         }
-        if let Some(diag) = fix_to_apply {
-            let source = self.document.rope().to_string();
-            match build_diagnostic_fix_transaction(
-                self.document.revision(),
-                &source,
-                &diag,
-                self.selection,
-            ) {
-                Ok(tx) => {
-                    self.apply_quality_transaction(&tx);
-                    self.markdown_quality_ui.diagnostics_cache = None;
-                }
-                Err(error) => {
-                    self.error_msg = Some(format_quality_error(&error));
-                }
-            }
+        if open_format {
+            self.open_format_markdown_preview();
+        }
+        if let Some(action) = row_action {
+            self.handle_diagnostic_row_action(action);
         }
         if !dialog_remains_open(open, close) {
             self.markdown_quality_ui.diagnostics_open = false;
         }
+    }
+
+    fn handle_diagnostic_row_action(&mut self, action: DiagnosticRowAction) {
+        match action {
+            DiagnosticRowAction::JumpTo(range) => {
+                self.jump_to_diagnostic_range(range);
+            }
+            DiagnosticRowAction::ApplyFix(diag) => {
+                let source = self.document.rope().to_string();
+                match build_diagnostic_fix_transaction(
+                    self.document.revision(),
+                    &source,
+                    &diag,
+                    self.selection,
+                ) {
+                    Ok(tx) => {
+                        self.apply_quality_transaction(&tx);
+                        self.markdown_quality_ui.diagnostics_cache = None;
+                    }
+                    Err(error) => {
+                        self.error_msg = Some(format_quality_error(&error));
+                    }
+                }
+            }
+        }
+    }
+
+    fn jump_to_diagnostic_range(&mut self, range: std::ops::Range<usize>) {
+        if range.start > range.end
+            || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start)
+            || !self.text.is_char_boundary(range.end)
+        {
+            return;
+        }
+        let target = Selection::new(range.start, range.end);
+        self.selection = target;
+        self.pending_selection_restore = Some(target);
     }
 
     fn show_unsaved_changes_confirmation(
@@ -14341,5 +14407,26 @@ selection = \"#2b4f7a\"
         assert!(cancel.is_cancelled());
         assert!(app.markdown_quality_ui.in_flight.is_none());
         assert!(app.markdown_quality_ui.diagnostics_cache.is_none());
+    }
+
+    #[test]
+    fn diagnostic_jump_selects_valid_utf8_range_and_ignores_invalid_bounds() {
+        let mut app = NoterApp {
+            text: "café ##Missing".to_owned(),
+            selection: Selection::caret(0),
+            pending_selection_restore: None,
+            ..NoterApp::default()
+        };
+
+        // Valid range selects exact UTF-8 boundaries and schedules selection restore.
+        app.jump_to_diagnostic_range(6..15);
+        assert_eq!(app.selection, Selection::new(6, 15));
+        assert_eq!(app.pending_selection_restore, Some(Selection::new(6, 15)));
+
+        // Mid-UTF-8 (`é` is bytes 3..5), inverted, and out-of-bounds ranges leave selection untouched.
+        app.jump_to_diagnostic_range(4..6);
+        app.jump_to_diagnostic_range(std::ops::Range { start: 8, end: 6 });
+        app.jump_to_diagnostic_range(0..999);
+        assert_eq!(app.selection, Selection::new(6, 15));
     }
 }
