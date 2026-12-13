@@ -40,10 +40,10 @@ REVIEWED_RELEASE_WORKFLOW_SHA256 = (
 )
 REVIEWED_WIX_SHA256 = "3143c7b03d1678b859e3cf9967bff54cbad3ac2eb4080428cc7443420093d28d"
 REVIEWED_CI_WORKFLOW_SHA256 = (
-    "1f4bd1a4495e4cf30d8c66353a06e6ac021350040818a83d2f138f0379dc13ba"
+    "ebf762e03a8f7932a0a8ae5dbf32a686cb333814e16a53b7b9fb80168ccedc06"
 )
 REVIEWED_CI_TEST_JOB_SHA256 = (
-    "7c64264754130074ecf14345c91d58cd8610632c2c4251b4d1617bcde688a9cb"
+    "961ba48b8dbf6de66ec06a563f77c5baa658241b80a843bbfa203029f4dbba71"
 )
 REVIEWED_WINDOWS_CLOUD_FILTER_SCRIPT_SHA256 = (
     "11fe78e1c8347a546c7632338249d5bd89e907c169f5224736160886721a0e80"
@@ -1081,25 +1081,8 @@ def validate_ci_mutation_topology(ci_workflow: str) -> list[str]:
         flags=re.MULTILINE,
     )
     expected_rows = [
-        ("ubuntu-latest", "linux-0-of-3", "0/3"),
-        ("ubuntu-latest", "linux-1-of-3", "1/3"),
-        ("ubuntu-latest", "linux-2-of-3", "2/3"),
-        ("windows-latest", "windows-0-of-16", "0/16"),
-        ("windows-latest", "windows-1-of-16", "1/16"),
-        ("windows-latest", "windows-2-of-16", "2/16"),
-        ("windows-latest", "windows-3-of-16", "3/16"),
-        ("windows-latest", "windows-4-of-16", "4/16"),
-        ("windows-latest", "windows-5-of-16", "5/16"),
-        ("windows-latest", "windows-6-of-16", "6/16"),
-        ("windows-latest", "windows-7-of-16", "7/16"),
-        ("windows-latest", "windows-8-of-16", "8/16"),
-        ("windows-latest", "windows-9-of-16", "9/16"),
-        ("windows-latest", "windows-10-of-16", "10/16"),
-        ("windows-latest", "windows-11-of-16", "11/16"),
-        ("windows-latest", "windows-12-of-16", "12/16"),
-        ("windows-latest", "windows-13-of-16", "13/16"),
-        ("windows-latest", "windows-14-of-16", "14/16"),
-        ("windows-latest", "windows-15-of-16", "15/16"),
+        *(("ubuntu-latest", f"linux-{i}-of-5", f"{i}/5") for i in range(5)),
+        *(("windows-latest", f"windows-{i}-of-24", f"{i}/24") for i in range(24)),
         ("macos-latest", "macos", ""),
     ]
     if matrix_rows != expected_rows:

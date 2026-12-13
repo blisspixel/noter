@@ -85,6 +85,10 @@ local pass does not replace exact-commit CI evidence. Commands and thresholds
 for the complete gate are maintained in
 [CODE-QUALITY-STANDARDS.md](CODE-QUALITY-STANDARDS.md).
 
+CI splits mutation testing across five Linux jobs and 24 Windows jobs. macOS
+runs its scope in one job. Each job has a 90-minute limit, and every partition
+must pass the mutation gate.
+
 When the locked runtime dependency graph changes, install the cargo-about
 version pinned in CI and regenerate the tracked notices with:
 
@@ -109,9 +113,9 @@ cargo-about. Commit the regenerated inventory with the dependency change.
 
 The tracked screenshots are generated from Noter's real native renderer and the
 non-sensitive demo file at [`assets/noter-demo.md`](assets/noter-demo.md). The
-five-capture contract pairs the identical document in Light Text and Markdown
-modes, then records Dark, Green Screen, and Amber Screen Markdown. The
-approval covers every source file, so any source change requires a fresh set.
+four-capture contract pairs the identical document in Light Text and Markdown
+modes, then records Dark and Green Screen Markdown. The
+approval covers the lockfile and native build inputs listed in `scripts/check_readme_assets.py`. Regenerate after dependency updates too.
 Regenerate the complete set on Windows:
 
 ```powershell
@@ -128,7 +132,7 @@ DISPLAY=:97 python3 scripts/update_readme_screenshots.py
 python3 scripts/check_readme_assets.py
 ```
 
-Review all five images at full size before committing them. Confirm Text and
+Review all four images at full size before committing them. Confirm Text and
 Markdown gutter parity, text alignment, focus and selection state, theme
 contrast, demo content, dimensions, and the absence of private data. The manual
 release expectations are in
