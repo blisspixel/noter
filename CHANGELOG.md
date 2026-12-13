@@ -6,7 +6,7 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
-No unreleased changes yet.
+- Update Unicode segmentation to 1.14.0 and Serde to 1.0.230. Windows mutation jobs check for unzip before installing cargo-mutants.
 
 ## 0.1.0-beta.2.4 - 2026-12-08
 

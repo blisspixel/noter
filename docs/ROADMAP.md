@@ -1,8 +1,12 @@
 # Noter Roadmap
 
-**Updated:** 2026-12-07
+**Updated:** 2026-12-13
 
-**Current checkpoint:** published `0.1.0-beta.2.2` on 2026-10-13 from
+**Current checkpoint:** [0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
+was published on 2026-12-08 from `07d40c88576932c1e43b72fd6bd784cafee7685b`.
+See the [changelog](../CHANGELOG.md) for the changes in beta.2.3 and beta.2.4.
+
+**Earlier evidence:** published `0.1.0-beta.2.2` on 2026-10-13 from
 `e835efb9a7efd2f3d417d6e8558d90c59bed8259`.
 The [publication record](evidence/beta2.2-publication-2026-10-13.md) binds that
 tag. It does not complete M4-H1, the M5 gate, or continuous Markdown. The
