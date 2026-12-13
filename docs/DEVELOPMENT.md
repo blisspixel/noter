@@ -85,6 +85,10 @@ local pass does not replace exact-commit CI evidence. Commands and thresholds
 for the complete gate are maintained in
 [CODE-QUALITY-STANDARDS.md](CODE-QUALITY-STANDARDS.md).
 
+CI splits mutation testing across five Linux jobs and 24 Windows jobs. macOS
+runs its scope in one job. Each job has a 90-minute limit, and every partition
+must pass the mutation gate.
+
 When the locked runtime dependency graph changes, install the cargo-about
 version pinned in CI and regenerate the tracked notices with:
 

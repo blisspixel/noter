@@ -408,7 +408,7 @@ class ReleaseConfigurationTests(unittest.TestCase):
         mutations = {
             "mixed denominator": (
                 self.ci_workflow.replace(
-                    "            shard: 15/16", "            shard: 15/15"
+                    "            shard: 23/24", "            shard: 23/23"
                 ),
                 "CI mutation partitions are incomplete, reordered, or inconsistent",
             ),

@@ -209,70 +209,95 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Three Linux shards retain the complete deterministic candidate
-          # partition with margin beneath the 90-minute fail-closed ceiling.
+          # Run 49141589437 hit 90 minutes with 3 Linux and 16 Windows
+          # shards. Keep every partition and the same per-job time limit.
           - os: ubuntu-latest
-            scope: linux-0-of-3
-            shard: 0/3
+            scope: linux-0-of-5
+            shard: 0/5
           - os: ubuntu-latest
-            scope: linux-1-of-3
-            shard: 1/3
+            scope: linux-1-of-5
+            shard: 1/5
           - os: ubuntu-latest
-            scope: linux-2-of-3
-            shard: 2/3
-          # Sixteen Windows shards retain the complete deterministic candidate
-          # partition beneath the unchanged 90-minute fail-closed ceiling.
-          # Twelve shards no longer fit: main run 41408493226 cancelled
-          # partition 4 at that ceiling while the other partitions passed.
-          # More partitions preserve the scope and restore runtime margin.
+            scope: linux-2-of-5
+            shard: 2/5
+          - os: ubuntu-latest
+            scope: linux-3-of-5
+            shard: 3/5
+          - os: ubuntu-latest
+            scope: linux-4-of-5
+            shard: 4/5
           - os: windows-latest
-            scope: windows-0-of-16
-            shard: 0/16
+            scope: windows-0-of-24
+            shard: 0/24
           - os: windows-latest
-            scope: windows-1-of-16
-            shard: 1/16
+            scope: windows-1-of-24
+            shard: 1/24
           - os: windows-latest
-            scope: windows-2-of-16
-            shard: 2/16
+            scope: windows-2-of-24
+            shard: 2/24
           - os: windows-latest
-            scope: windows-3-of-16
-            shard: 3/16
+            scope: windows-3-of-24
+            shard: 3/24
           - os: windows-latest
-            scope: windows-4-of-16
-            shard: 4/16
+            scope: windows-4-of-24
+            shard: 4/24
           - os: windows-latest
-            scope: windows-5-of-16
-            shard: 5/16
+            scope: windows-5-of-24
+            shard: 5/24
           - os: windows-latest
-            scope: windows-6-of-16
-            shard: 6/16
+            scope: windows-6-of-24
+            shard: 6/24
           - os: windows-latest
-            scope: windows-7-of-16
-            shard: 7/16
+            scope: windows-7-of-24
+            shard: 7/24
           - os: windows-latest
-            scope: windows-8-of-16
-            shard: 8/16
+            scope: windows-8-of-24
+            shard: 8/24
           - os: windows-latest
-            scope: windows-9-of-16
-            shard: 9/16
+            scope: windows-9-of-24
+            shard: 9/24
           - os: windows-latest
-            scope: windows-10-of-16
-            shard: 10/16
+            scope: windows-10-of-24
+            shard: 10/24
           - os: windows-latest
-            scope: windows-11-of-16
-            shard: 11/16
+            scope: windows-11-of-24
+            shard: 11/24
           - os: windows-latest
-            scope: windows-12-of-16
-            shard: 12/16
+            scope: windows-12-of-24
+            shard: 12/24
           - os: windows-latest
-            scope: windows-13-of-16
-            shard: 13/16
+            scope: windows-13-of-24
+            shard: 13/24
           - os: windows-latest
-            scope: windows-14-of-16
-            shard: 14/16
+            scope: windows-14-of-24
+            shard: 14/24
           - os: windows-latest
-            scope: windows-15-of-16
-            shard: 15/16
+            scope: windows-15-of-24
+            shard: 15/24
+          - os: windows-latest
+            scope: windows-16-of-24
+            shard: 16/24
+          - os: windows-latest
+            scope: windows-17-of-24
+            shard: 17/24
+          - os: windows-latest
+            scope: windows-18-of-24
+            shard: 18/24
+          - os: windows-latest
+            scope: windows-19-of-24
+            shard: 19/24
+          - os: windows-latest
+            scope: windows-20-of-24
+            shard: 20/24
+          - os: windows-latest
+            scope: windows-21-of-24
+            shard: 21/24
+          - os: windows-latest
+            scope: windows-22-of-24
+            shard: 22/24
+          - os: windows-latest
+            scope: windows-23-of-24
+            shard: 23/24
           - os: macos-latest
             scope: macos
     runs-on: ${{ matrix.os }}
