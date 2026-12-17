@@ -69,6 +69,13 @@ Run on native Windows with the pinned toolchain:
 cargo test --locked --lib process_interruption -- --nocapture
 ```
 
+On 2026-12-17 the command above passed on Windows 11 Pro build 26300,
+fixed NTFS, with library source at
+`6bc25606974c54463535b1b828f1690f63b445d2` in [PR #139](https://github.com/blisspixel/noter/pull/139).
+All eight before/after checks reported exact restart candidates and unchanged
+unrelated bytes. The fixture used temporary synthetic data and retained no
+working files. This rerun covers the same interruption points only.
+
 The ordinary workspace test gate and every native Windows mutation shard also
 execute the fixture. It adds no runtime switch, dependency, or production
 protocol change. This is process-interruption evidence at the named boundaries,

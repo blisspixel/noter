@@ -25,12 +25,47 @@ Options:
 EOF
 }
 
+# Only filter display text. Paths passed to the filesystem keep their bytes.
+display_line() {
+    message=$(printf "$@" | LC_ALL=C tr '[:cntrl:]' '?')
+    # Keep UTF-8 names readable when the system can validate them. The
+    # remaining patterns match C1, bidi controls and line separators from
+    # noter-platform's terminal_text.rs, encoded as UTF-8 in the C locale.
+    if command -v iconv >/dev/null 2>&1 &&
+        validated=$(printf '%s' "$message" | iconv -f UTF-8 -t UTF-8 2>/dev/null); then
+        printf '%s\n' "$validated" | LC_ALL=C sed \
+            -e "$(printf 's/\302[\200-\237]/?/g')" \
+            -e "$(printf 's/\330\234/?/g')" \
+            -e "$(printf 's/\342\200[\216\217\250-\256]/?/g')" \
+            -e "$(printf 's/\342\201[\246-\257]/?/g')"
+    else
+        printf '%s' "$message" | LC_ALL=C tr -c '[:print:]' '?'
+        printf '\n'
+    fi
+}
+
 fail() {
-    echo "noter installer: $*" >&2
+    display_line 'noter installer: %s' "$*" >&2
     exit 1
 }
 
+# Command substitution strips trailing newlines and could silently select
+# a different directory. Check the raw argument and the physical path first.
+check_path_spelling() {
+    case "$1" in
+        *'
+'*) fail "Paths cannot contain line breaks. Linux launcher paths cannot contain control characters or '='." ;;
+    esac
+}
+
+physical_directory() (
+    CDPATH='' cd -P -- "$1" 2>/dev/null || exit 1
+    check_path_spelling "$PWD" || exit 1
+    printf '%s\n' "$PWD"
+)
+
 absolute() {
+    check_path_spelling "$1"
     case "$1" in
         /*) printf '%s\n' "$1" ;;
         *) printf '%s/%s\n' "$invocation_dir" "$1" ;;
@@ -66,9 +101,9 @@ newest_release_tag() {
 
 download_to_stdout() {
     if command -v curl >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -fsSL "$1"
+        curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only -qO- "$1"
+        wget --no-config --https-only -qO- "$1"
     else
         fail "curl or wget is required to download Noter."
     fi
@@ -91,63 +126,106 @@ sha256_of() {
 path_hint() {
     case ":${PATH:-}:" in
         *":$1:"*) ;;
-        *) printf "Add %s to PATH to run noter by name.\n" "$1" ;;
+        *) display_line "Add %s to PATH to run noter by name." "$1" ;;
     esac
 }
 
 # A private stage is only private if no other user can replace its directory
 # or an ancestor while the installer copies and executes it. Check the
 # requested spelling before resolving links as well as the resolved path.
-trusted_install_directory() {
+refuse_directory() {
+    fail "install directory '$1' $2. Choose a private $3."
+}
+
+trusted_install_directory() (
+    hint=$2
     current_uid=$(id -u)
     platform=$(uname -s)
     directory=$1
     while :; do
         case "$platform" in
-            Darwin) metadata=$(stat -L -f '%u %Lp' "$directory" 2>/dev/null) || fail "cannot inspect install directory permissions." ;;
-            *) metadata=$(stat -L -c '%u %a' "$directory" 2>/dev/null) || fail "cannot inspect install directory permissions." ;;
+            Darwin) metadata=$(stat -L -f '%u %Lp' "$directory" 2>/dev/null) || refuse_directory "$directory" "cannot be inspected" "$hint" ;;
+            *) metadata=$(stat -L -c '%u %a' "$directory" 2>/dev/null) || refuse_directory "$directory" "cannot be inspected" "$hint" ;;
         esac
         set -- $metadata
         owner=$1
         mode=$2
         case "$owner:$mode" in
-            *[!0-9:]* | :* | *:) fail "cannot inspect install directory permissions." ;;
+            *[!0-9:]* | :* | *:) refuse_directory "$directory" "cannot be inspected" "$hint" ;;
         esac
         [ "$owner" = "$current_uid" ] || [ "$owner" = 0 ] ||
-            fail "install directory is owned by another user."
+            refuse_directory "$directory" "is owned by another user" "$hint"
         if [ "$platform" = Darwin ]; then
             listing=$(LC_ALL=C ls -Llde "$directory" 2>/dev/null) ||
-                fail "cannot inspect install directory permissions."
+                refuse_directory "$directory" "cannot be inspected" "$hint"
             acl_entries=$(printf '%s\n' "$listing" | sed '1d')
             if [ -n "$acl_entries" ] &&
                 printf '%s\n' "$acl_entries" | grep -v ' deny ' >/dev/null; then
-                fail "install directory has an unsupported access control list."
+                refuse_directory "$directory" "has an unsupported access control list" "$hint"
             fi
         fi
         # On Linux the stat group bits are the ACL mask, so a named ACL
         # cannot grant write when the group write bit is clear.
         permissions=$((0$mode))
         if [ "$((permissions & 022))" -ne 0 ]; then
-            fail "install directory is writable by another user."
+            refuse_directory "$directory" "is writable by another user" "$hint"
         fi
         [ "$directory" = / ] && break
         directory=$(dirname -- "$directory")
     done
+)
+
+# Check both spellings of the nearest existing ancestor before creating
+# anything. The write path repeats this check after a build or download.
+check_install_directory() {
+    check_path_spelling "$1"
+    existing_dir=$1
+    case "$existing_dir" in
+        /*) ;;
+        *) fail "install directories must be absolute. Check HOME or pass --root." ;;
+    esac
+    while [ ! -e "$existing_dir" ]; do
+        [ ! -L "$existing_dir" ] || refuse_directory "$existing_dir" "is a broken symbolic link" "$2"
+        existing_dir=$(dirname -- "$existing_dir")
+    done
+    [ -d "$existing_dir" ] || refuse_directory "$existing_dir" "is not a directory" "$2"
+    trusted_install_directory "$existing_dir" "$2"
+    physical=$(physical_directory "$existing_dir") ||
+        refuse_directory "$existing_dir" "cannot be resolved" "$2"
+    if [ "$physical" != "$existing_dir" ]; then
+        trusted_install_directory "$physical" "$2"
+    fi
+    [ -w "$physical" ] && [ -x "$physical" ] ||
+        refuse_directory "$physical" "does not allow installation by this user" "$2"
+    # Resolve the existing prefix physically, including any parent components
+    # after symlinks. Only append ordinary descendants that do not yet exist.
+    remaining=${1#"$existing_dir"}
+    case "/$remaining/" in
+        */../*) refuse_directory "$1" "traverses a missing directory" "$2" ;;
+    esac
+    resolved_dir=$physical
+    if [ -n "$remaining" ]; then
+        resolved_dir=${physical%/}/${remaining#/}
+    fi
+}
+
+check_bin_dir() {
+    check_install_directory "$install_root/bin" --root
+    bin_dir=$resolved_dir
+    assert_regular_destination "$bin_dir/noter" binary
+    if [ "$(uname -s)" = Linux ]; then
+        desktop_quote "$bin_dir/noter" >/dev/null ||
+            fail "Linux launcher executable paths cannot contain control characters or '='. Choose another install root."
+    fi
 }
 
 prepare_trusted_bin_dir() {
-    bin_dir=$install_root/bin
-    existing_dir=$bin_dir
-    while [ ! -e "$existing_dir" ]; do
-        [ ! -L "$existing_dir" ] || fail "install path contains a broken symbolic link."
-        existing_dir=$(dirname -- "$existing_dir")
-    done
-    [ -d "$existing_dir" ] || fail "install path contains a non-directory entry."
-    trusted_install_directory "$existing_dir"
+    check_bin_dir
     mkdir -p "$bin_dir"
-    bin_dir=$(CDPATH='' cd -- "$bin_dir" 2>/dev/null && pwd -P) ||
+    bin_dir=$(physical_directory "$bin_dir") ||
         fail "cannot resolve the install directory."
-    trusted_install_directory "$bin_dir"
+    trusted_install_directory "$bin_dir" --root
+    assert_regular_destination "$bin_dir/noter" binary
 }
 
 # Reviewable copies live in packaging/linux. These heredocs are the bytes a
@@ -197,17 +275,15 @@ resolve_linux_data_home() {
 
 prepare_trusted_data_dir() {
     requested=$1
-    existing_dir=$requested
-    while [ ! -e "$existing_dir" ]; do
-        [ ! -L "$existing_dir" ] || fail "desktop install path contains a broken symbolic link."
-        existing_dir=$(dirname -- "$existing_dir")
-    done
-    [ -d "$existing_dir" ] || fail "desktop install path contains a non-directory entry."
-    trusted_install_directory "$existing_dir"
-    mkdir -p -- "$requested"
-    resolved_data_dir=$(CDPATH='' cd -- "$requested" 2>/dev/null && pwd -P) ||
+    check_install_directory "$requested" XDG_DATA_HOME
+    if [ "$check_only" = true ]; then
+        resolved_data_dir=$resolved_dir
+        return
+    fi
+    mkdir -p -- "$resolved_dir"
+    resolved_data_dir=$(physical_directory "$resolved_dir") ||
         fail "cannot resolve the desktop install directory."
-    trusted_install_directory "$resolved_data_dir"
+    trusted_install_directory "$resolved_data_dir" XDG_DATA_HOME
 }
 
 # Apply Desktop Entry string escaping after Exec argument escaping. env keeps
@@ -226,8 +302,8 @@ desktop_quote() {
 
 canonical_installed_binary() {
     bin_dir=$install_root/bin
-    if [ -d "$bin_dir" ] && [ ! -L "$bin_dir" ]; then
-        resolved=$(CDPATH='' cd -- "$bin_dir" 2>/dev/null && pwd -P) || resolved=
+    if [ -d "$bin_dir" ]; then
+        resolved=$(physical_directory "$bin_dir") || resolved=
         if [ -n "$resolved" ]; then
             printf '%s\n' "$resolved/noter"
             return 0
@@ -240,7 +316,7 @@ assert_regular_destination() {
     path=$1
     label=$2
     if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
-        fail "the $label destination is not a regular file."
+        fail "the $label destination is not a regular file: '$path'."
     fi
 }
 
@@ -283,14 +359,6 @@ install_linux_desktop() {
     resolve_linux_data_home
     apps_dir=$data_home/applications
     icon_dir=$data_home/icons/hicolor/scalable/apps
-    desktop_path=$apps_dir/noter.desktop
-    icon_path=$icon_dir/noter.svg
-    if [ "$check_only" = true ]; then
-        printf "Would install desktop entry '%s'.\n" "$desktop_path"
-        printf "Would install icon '%s'.\n" "$icon_path"
-        return 0
-    fi
-
     prepare_trusted_data_dir "$apps_dir"
     apps_dir=$resolved_data_dir
     prepare_trusted_data_dir "$icon_dir"
@@ -301,6 +369,11 @@ install_linux_desktop() {
     assert_regular_destination "$icon_path" "icon"
 
     quoted=$(desktop_quote "$binary") || fail "Linux launcher executable paths cannot contain control characters or '='. Choose another install root."
+    if [ "$check_only" = true ]; then
+        display_line "Would install desktop entry '%s'." "$desktop_path"
+        display_line "Would install icon '%s'." "$icon_path"
+        return 0
+    fi
     stage=$(mktemp "$apps_dir/.noter.desktop.XXXXXXXX") ||
         fail "cannot reserve a desktop entry stage."
     if ! write_desktop_entry "$stage" "$quoted"; then
@@ -337,8 +410,8 @@ install_linux_desktop() {
     }
     mv -f "$icon_stage" "$icon_path" || fail "cannot install the icon."
     refresh_desktop_database "$apps_dir"
-    printf "Installed icon '%s'.\n" "$icon_path"
-    printf "Installed desktop entry '%s'.\n" "$desktop_path"
+    display_line "Installed icon '%s'." "$icon_path"
+    display_line "Installed desktop entry '%s'." "$desktop_path"
 }
 
 # Removes the desktop entry only when it is a regular file, carries the
@@ -351,8 +424,8 @@ remove_linux_desktop() {
     icon_path=$data_home/icons/hicolor/scalable/apps/noter.svg
     expected=$(canonical_installed_binary)
     if [ "$check_only" = true ]; then
-        printf "Would remove desktop entry '%s' when it belongs to '%s'.\n" "$desktop_path" "$expected"
-        printf "Would remove icon '%s' when it belongs to this install.\n" "$icon_path"
+        display_line "Would remove desktop entry '%s' when it belongs to '%s'." "$desktop_path" "$expected"
+        display_line "Would remove icon '%s' when it belongs to this install." "$icon_path"
         return 0
     fi
     owned_launcher=false
@@ -365,14 +438,14 @@ remove_linux_desktop() {
             grep -Fxq -- "Exec=$legacy_quoted" "$desktop_path"; then
             rm -f -- "$desktop_path"
             owned_launcher=true
-            printf "Removed desktop entry '%s'.\n" "$desktop_path"
+            display_line "Removed desktop entry '%s'." "$desktop_path"
             refresh_desktop_database "$(dirname -- "$desktop_path")"
         fi
     fi
     if [ "$owned_launcher" = true ] && [ ! -L "$icon_path" ] && [ -f "$icon_path" ] &&
         grep -q 'noter-installer' "$icon_path"; then
         rm -f -- "$icon_path"
-        printf "Removed icon '%s'.\n" "$icon_path"
+        display_line "Removed icon '%s'." "$icon_path"
     fi
 }
 
@@ -391,8 +464,8 @@ install_from_source() {
     [ -n "$expected_version" ] || fail "Cargo metadata did not contain the Noter package version."
 
     if [ "$check_only" = true ]; then
-        printf "Validated Noter %s at '%s'.\n" "$expected_version" "$source_dir"
-        install_linux_desktop "$install_root/bin/noter"
+        display_line "Validated Noter %s at '%s'." "$expected_version" "$source_dir"
+        install_linux_desktop "$bin_dir/noter"
         return
     fi
 
@@ -428,7 +501,7 @@ install_from_source() {
     [ ! -d "$bin_dir/noter" ] || fail "the install destination is a directory."
     mv -f "$stage_dir/noter" "$bin_dir/noter"
     installed_binary=$bin_dir/noter
-    printf "Installed Noter %s at '%s'.\n" "$expected_version" "$installed_binary"
+    display_line "Installed Noter %s at '%s'." "$expected_version" "$installed_binary"
     path_hint "$bin_dir"
     install_linux_desktop "$installed_binary"
 }
@@ -468,14 +541,13 @@ install_from_release() {
 
     if [ "$check_only" = true ]; then
         printf "Validated release %s for %s from %s.\n" "$tag" "$target" "$archive_url"
-        install_linux_desktop "$install_root/bin/noter"
+        install_linux_desktop "$bin_dir/noter"
         return
     fi
 
     command -v tar >/dev/null 2>&1 || fail "tar is required to unpack the release."
     command -v xz >/dev/null 2>&1 || fail "xz is required to unpack the release; install xz-utils or xz."
 
-    bin_dir=$install_root/bin
     cli_temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/noter-install.XXXXXX")
     stage_dir=
     trap 'rm -rf "$cli_temp_dir"; if [ -n "$stage_dir" ]; then rm -rf "$stage_dir"; fi' EXIT HUP INT TERM
@@ -516,14 +588,14 @@ install_from_release() {
     }
     [ ! -d "$bin_dir/noter" ] || fail "the install destination is a directory."
     mv -f "$staged" "$bin_dir/noter"
-    printf "Installed %s at '%s'.\n" "$staged_version" "$bin_dir/noter"
+    display_line "Installed %s at '%s'." "$staged_version" "$bin_dir/noter"
     path_hint "$bin_dir"
     install_linux_desktop "$bin_dir/noter"
 }
 
 main() {
     repo=blisspixel/noter
-    invocation_dir=$(pwd -P)
+    invocation_dir=$(physical_directory .)
     install_root=
     check_only=false
     mode=auto
@@ -535,7 +607,7 @@ main() {
         case "$1" in
             --source)
                 [ "$#" -ge 2 ] || fail "--source requires a path"
-                source_dir=$(CDPATH='' cd -- "$2" 2>/dev/null && pwd -P) ||
+                source_dir=$(physical_directory "$2") ||
                     fail "--source path '$2' is not a directory."
                 mode=source
                 shift 2
@@ -562,7 +634,8 @@ main() {
     # This script lives in scripts/ of a checkout only when it runs from a
     # file there. Piped into sh, $0 is the shell, and no checkout is assumed.
     if [ -z "$source_dir" ] && [ -f "$0" ]; then
-        candidate=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+        check_path_spelling "$0"
+        candidate=$(physical_directory "$(dirname -- "$0")/..")
         if grep -q '^name = "noter"$' "$candidate/Cargo.toml" 2>/dev/null; then
             source_dir=$candidate
         fi
@@ -585,6 +658,10 @@ main() {
         elif [ "$mode" = source ] && [ -n "${CARGO_HOME:-}" ]; then
             install_root=$CARGO_HOME
         elif [ -n "${HOME:-}" ]; then
+            case "$HOME" in
+                /*) ;;
+                *) fail "HOME must be an absolute path. Pass --root to choose an install directory." ;;
+            esac
             if [ "$mode" = source ]; then
                 install_root=$HOME/.cargo
             else
@@ -598,18 +675,22 @@ main() {
     if [ "$uninstall" = true ]; then
         target_binary=$install_root/bin/noter
         if [ "$check_only" = true ]; then
-            printf "Would remove '%s'.\n" "$target_binary"
+            display_line "Would remove '%s'." "$target_binary"
         elif [ -e "$target_binary" ]; then
             rm -f "$target_binary"
-            printf "Removed '%s'. Documents, settings, and private recovery records were not touched.\n" "$target_binary"
+            display_line "Removed '%s'. Documents, settings, and private recovery records were not touched." "$target_binary"
         else
-            printf "No Noter binary at '%s'.\n" "$target_binary"
+            display_line "No Noter binary at '%s'." "$target_binary"
         fi
         printf "Recovery locations and removal guidance: https://github.com/blisspixel/noter/blob/main/docs/INSTALLATION.md#uninstall-a-source-build\n"
         remove_linux_desktop
         return
     fi
 
+    check_bin_dir
+    if [ "$check_only" = true ]; then
+        display_line "Would install binary '%s'." "$bin_dir/noter"
+    fi
     if [ "$mode" = source ]; then
         install_from_source
     else

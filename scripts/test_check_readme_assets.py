@@ -12,6 +12,7 @@ from check_readme_assets import (
     MAX_DECODED_BYTES,
     PNG_SIGNATURE,
     png_dimensions,
+    screenshot_reference_errors,
     screenshot_source_digest,
 )
 from readme_screenshot_contract import SCREENSHOTS, SCREENSHOT_SPECS
@@ -108,6 +109,18 @@ class GeneratedScreenshotTests(unittest.TestCase):
 
 
 class ScreenshotSourceDigestTests(unittest.TestCase):
+    def test_screenshot_gallery_requires_images_and_a_link(self) -> None:
+        readme = (
+            "![Dark](docs/assets/noter-dark.png) [More](docs/THEMES.md#screenshots)"
+        )
+        gallery = "## Screenshots\n" + "\n".join(
+            f"![View](assets/{path.name})" for path in SCREENSHOTS
+        )
+        self.assertEqual(screenshot_reference_errors(readme, gallery), [])
+        self.assertTrue(screenshot_reference_errors(readme.split()[0], gallery))
+        self.assertTrue(screenshot_reference_errors(readme, gallery.replace("!", "")))
+        self.assertTrue(screenshot_reference_errors(readme * 3, gallery))
+
     def test_capture_matrix_proves_dual_view_and_specialty_themes(self) -> None:
         expected = {
             ("dark", "markdown", Path("docs/assets/noter-dark.png")),

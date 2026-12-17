@@ -56,6 +56,22 @@ try {
         throw 'An intact install or its backup changed during retry recovery.'
     }
 
+    $candidate = Join-Path $fixture 'candidate.exe'
+    Set-Content -LiteralPath $candidate -Value 'candidate' -NoNewline
+    try {
+        Install-VerifiedBinary -VerifiedBinary $candidate -BinDir $binDir
+        throw 'Replacement overwrote an existing backup.'
+    } catch {
+        if (-not $_.Exception.Message.Contains("Check the existing backup at '$previous'")) {
+            throw
+        }
+    }
+    if ((Get-Content -LiteralPath $installed -Raw) -ne 'last working binary' -or
+        (Get-Content -LiteralPath $previous -Raw) -ne 'older backup' -or
+        (Get-ChildItem -LiteralPath $binDir -Filter 'noter.exe.new.*')) {
+        throw 'Backup collision changed installed files or left a stage.'
+    }
+
     Remove-Item -LiteralPath $installed, $previous
     Set-Content -LiteralPath $previous -Value 'last working binary' -NoNewline
     function Get-NewestReleaseTag {

@@ -307,7 +307,13 @@ impl FindBar {
             *action = Some(FindBarAction::Next);
         }
         let mut case_sensitive = self.match_case == MatchCase::Sensitive;
-        if ui.checkbox(&mut case_sensitive, "Match case").changed() {
+        if ui
+            .checkbox(&mut case_sensitive, "Match case")
+            .on_hover_text(
+                "When off, Find ignores simple case differences. It does not match ß to ss or combine separately typed accents.",
+            )
+            .changed()
+        {
             self.match_case = if case_sensitive {
                 MatchCase::Sensitive
             } else {

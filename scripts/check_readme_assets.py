@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import struct
 import zlib
@@ -34,21 +35,21 @@ SCREENSHOT_SOURCE_GLOBS = (
     "src/**/*.rs",
 )
 EXPECTED_SCREENSHOT_SOURCE_SHA256 = (
-    "e5b25d5d0d7662e55565b5816b563190797f988754a0ac3563982a5f04ab27f7"
+    "c1616e4aae6f4f0fd6cfe97f2e74813e23e8b728054fa358fc47034f5ea4883b"
 )
 EXPECTED_SHA256 = {
     Path(
         "docs/assets/noter-dark.png"
-    ): "266fdc987380fd15f9ef986a5ee0911281c5329d951c358bc7698717124ce114",
+    ): "c148e9a2cdc3523830e270d11aad7dd31862ae8c2f06781f879018769eae41cf",
     Path(
         "docs/assets/noter-light.png"
-    ): "8bc8798e21269fd7f0d7f28d078154189f819e63f60fe9fc97a9d197ea46f382",
+    ): "f09bce1637883de76f5e2c7fbf96360141ceedff17be026a0a295c21f827c097",
     Path(
         "docs/assets/noter-light-text.png"
-    ): "998ffed16c64753492dbe93788e6960799640728d08e197d84ba160dd9bd22ef",
+    ): "a13bc77f5ccd081d151e5a00b656fdeb29dabb6d16fe3730b4e708eb6eebf0be",
     Path(
         "docs/assets/noter-green-screen.png"
-    ): "039bce588b6c9c2171d12667fcde12181462f386bbd79e7ff5fe2125861dbf4b",
+    ): "dfc2fe16b4b5146bf01c0a46a799a4b04510cf25b6fe7abcf75b0df1d9e42060",
 }
 
 
@@ -188,11 +189,32 @@ def png_dimensions(path: Path) -> tuple[int, int]:
     return dimensions
 
 
+def screenshot_reference_errors(readme: str, themes: str) -> list[str]:
+    """Keep the default view in the README and the complete set within one click."""
+
+    errors = []
+    images = re.findall(r"!\[[^\]\n]+\]\(([^)\n]+)\)", readme)
+    local_images = [path for path in images if not path.startswith("https://")]
+    if "docs/assets/noter-dark.png" not in local_images or len(local_images) > 2:
+        errors.append("README.md must show Dark and at most one other screenshot")
+    if "](docs/THEMES.md#screenshots)" not in readme or "## Screenshots" not in themes:
+        errors.append("README.md must link to the theme screenshots")
+    gallery = re.findall(r"!\[[^\]\n]+\]\(([^)\n]+)\)", themes)
+    for path in SCREENSHOTS:
+        if (
+            path.as_posix() not in local_images
+            and path.relative_to("docs").as_posix() not in gallery
+        ):
+            errors.append(f"missing screenshot reference: {path.as_posix()}")
+    return errors
+
+
 def validate(*, check_hashes: bool = True, check_source_freshness: bool = True) -> None:
-    """Require complete approved screenshots, dimensions, and README references."""
+    """Require complete approved screenshots, dimensions, and document references."""
 
     readme = (REPOSITORY_ROOT / "README.md").read_text(encoding="utf-8")
-    failures: list[str] = []
+    themes = (REPOSITORY_ROOT / "docs/THEMES.md").read_text(encoding="utf-8")
+    failures = screenshot_reference_errors(readme, themes)
     if check_source_freshness:
         try:
             source_digest = screenshot_source_digest()
@@ -226,8 +248,6 @@ def validate(*, check_hashes: bool = True, check_source_freshness: bool = True) 
                 failures.append(
                     f"{relative_path.as_posix()} does not match its approved SHA-256"
                 )
-        if relative_path.as_posix() not in readme:
-            failures.append(f"README.md does not reference {relative_path.as_posix()}")
 
     if failures:
         raise SystemExit("\n".join(failures))

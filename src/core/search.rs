@@ -616,6 +616,21 @@ mod tests {
     }
 
     #[test]
+    fn insensitive_find_preserves_normalization_and_uses_simple_folding() {
+        let source = "界\tCAFÉ cafe\u{301} Straße STRASSE";
+        for (query, expected) in [
+            ("café", "CAFÉ"),
+            ("cafe\u{301}", "cafe\u{301}"),
+            ("strasse", "STRASSE"),
+        ] {
+            let search = LiteralSearch::new(query, MatchCase::Insensitive).expect("compile");
+            assert_eq!(search.match_count(source), 1);
+            let start = source.find(expected).expect("fixture");
+            assert!(search.matches_range(source, TextRange::new(start, start + expected.len())));
+        }
+    }
+
+    #[test]
     fn exact_match_check_rejects_partial_and_invalid_ranges() {
         let search =
             LiteralSearch::new("é", MatchCase::Insensitive).expect("fixture query should compile");

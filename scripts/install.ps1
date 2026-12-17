@@ -148,7 +148,7 @@ function Restore-InterruptedBinaryInstall {
         return
     }
     if (-not (Test-Path -LiteralPath $installedBinary)) {
-        Move-Item -LiteralPath $previousBinary -Destination $installedBinary
+        [System.IO.File]::Move($previousBinary, $installedBinary)
     }
 }
 
@@ -185,19 +185,28 @@ function Install-VerifiedBinary {
             throw 'The install stage changed while copying the verified executable.'
         }
         $hadPrevious = Test-Path -LiteralPath $installedBinary
+        if ($null -ne (Get-InterruptedBinaryBackup -PreviousBinary $previousBinary)) {
+            throw "Check the existing backup at '$previousBinary' before retrying."
+        }
         if ($hadPrevious) {
-            Remove-Item -LiteralPath $previousBinary -Force -ErrorAction SilentlyContinue
-            Move-Item -LiteralPath $installedBinary -Destination $previousBinary -Force
+            [System.IO.File]::Move($installedBinary, $previousBinary)
         }
         try {
-            Move-Item -LiteralPath $stagedBinary -Destination $installedBinary -Force
+            [System.IO.File]::Move($stagedBinary, $installedBinary)
         } catch {
+            $installFailure = $_
             if ($hadPrevious) {
-                Move-Item -LiteralPath $previousBinary -Destination $installedBinary -Force
+                try {
+                    [System.IO.File]::Move($previousBinary, $installedBinary)
+                } catch {
+                    throw "Update failed ($installFailure). Restore failed ($_). Check the previous version at '$previousBinary'."
+                }
             }
-            throw
+            throw $installFailure
         }
-        Remove-Item -LiteralPath $previousBinary -Force -ErrorAction SilentlyContinue
+        if ($hadPrevious) {
+            Remove-Item -LiteralPath $previousBinary -Force -ErrorAction SilentlyContinue
+        }
     } finally {
         Remove-Item -LiteralPath $stagedBinary -Force -ErrorAction SilentlyContinue
     }

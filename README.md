@@ -11,16 +11,11 @@ window while plain text and `noter --tui` stay exact to the byte, backed by
 verified atomic saves and private crash recovery. Compiled native Rust, one
 document per window, with no AI, no accounts, no telemetry, and no WebView.
 
-| Dark (default) - Markdown Mode | Light - Markdown Mode |
-| --- | --- |
-| ![Noter editing Markdown in the default Dark theme](docs/assets/noter-dark.png) | ![Noter editing Markdown in the Light theme](docs/assets/noter-light.png) |
-| **Light - Text Mode (exact source)** | **Green Screen (CRT) - Markdown Mode** |
-| ![Noter showing exact Markdown source in Text Mode](docs/assets/noter-light-text.png) | ![Noter editing Markdown in the Green Screen CRT theme](docs/assets/noter-green-screen.png) |
+![Noter editing Markdown in the default Dark theme](docs/assets/noter-dark.png)
 
-Switching views never alters a single byte unless you edit. Noter opens in Dark
-by default, supports paired Dark and Light slots, includes Amber Screen and
-Linux Omarchy adaptation, and loads declarative local user themes; see
-[docs/THEMES.md](docs/THEMES.md).
+[Compare Light, Text Mode, and Green Screen](docs/THEMES.md#screenshots)
+using the same file. Switching views preserves every byte. Noter also supports
+Amber Screen, Omarchy colors on Linux, and local theme files.
 
 ## Highlights
 
@@ -45,6 +40,10 @@ Linux Omarchy adaptation, and loads declarative local user themes; see
 
 Download [v0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
 for Windows, macOS, or Linux, or verify and install with the release script:
+
+Before updating on Windows, move any existing `noter.exe.old` backup to a
+private location if `noter.exe` is also present. The tagged installer can
+replace that backup. See the [installation guide](docs/INSTALLATION.md#standalone-binary-install).
 
 Windows (PowerShell):
 

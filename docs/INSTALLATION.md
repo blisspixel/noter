@@ -1,33 +1,23 @@
 # Installation and Updates
 
-**Reviewed:** 2026-10-13
+**Reviewed:** 2026-12-17
 
 **Guide version:** `0.1.0-beta.2.4`
 
-This guide describes beta.2.2 source and its
-[prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4).
-Beta.2.2 is a scoped follow-up to the published
-[beta.2.1](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.1)
-prerelease. It bounds retained save siblings and removes one only after a
-fresh identity and single-link check. Unix keeps that file. On Linux and macOS
-each in-place save keeps the displaced previous version beside the destination,
-and pauses after eight until removed. It does not
-complete the recovery matrix, the measured editor gate, or continuous Markdown
-editing. Keep backups during evaluation.
-Windows and macOS artifacts are not yet platform-signed, and no self-updating
-release channel exists. Source installation remains supported. See the
-[release process](RELEASING.md).
+The current [prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
+is beta.2.4. Its [publication record](evidence/beta2.4-publication-2026-12-08.md)
+identifies the verified downloads and source commit. Changes in the
+[Unreleased section](../CHANGELOG.md#unreleased) apply to the current
+checkout only. Both builds report the same version until the next release.
 
-Beta.1's terminal preview has known save-failure, recovery, and terminal-control
-defects fixed in beta.2. Use beta.2.2 from an identified source checkout or a
-matching verified release artifact. The beta.2.2
-[publication record](evidence/beta2.2-publication-2026-10-13.md) verifies that
-tag. The beta.2.1
-[publication record](evidence/beta2.1-publication-2026-10-13.md) verifies that
-earlier tag. The beta.2
-[publication record](evidence/beta2-publication-2026-10-11.md) remains the
-verification for that earlier tag. The [readiness record](RELEASE_READINESS.md)
-separates source observations from publication and native verification.
+Keep backups during evaluation. On Linux and macOS, each in-place save
+retains the displaced previous version beside the destination. Saving
+pauses after eight copies for that file until you inspect and remove
+unneeded copies or choose Save As. See the [readiness record](RELEASE_READINESS.md)
+for open recovery, editor and platform checks.
+
+Windows and macOS artifacts lack platform signatures. Updates require an
+explicit request. See the [release process](RELEASING.md).
 
 ## Prerelease artifacts
 
@@ -46,10 +36,14 @@ not a supported stable installer.
 
 ## Standalone binary install
 
-The examples below select the beta.2.2 tag and artifacts. You can also
-build the source checkout. The version-matched installer scripts
-install a binary without build tools. Download the script, read it, then run it;
-do not pipe a remote script into a shell.
+The commands below download the scripts from the beta.2.4 tag. Inspect
+the downloaded script before running it. You can also build the checkout.
+
+**Before updating on Windows**, close Noter and check the installation
+directory. If both `noter.exe` and `noter.exe.old` exist, move the older
+copy somewhere private first. The published beta.2.4 script and built-in
+updater can delete an existing backup during replacement. Uninstall also
+removes the retained executable.
 
 Windows (PowerShell):
 
@@ -89,20 +83,34 @@ The binary installer:
 On macOS and Linux, a binary install refuses a requested or resolved
 destination with an ancestor owned by neither the installer nor root, writable
 by other users, or bearing an unsupported access-control list. A link
-inside a private directory may point to another private location. Use a private
-install root rather than a shared writable directory.
+inside a private directory may point to another private location. Choose a
+location under your private home directory with `--root`. Even a private
+folder under a shared writable `/tmp` fails this check. The tagged beta.2.4
+script checks the directory after downloading. Its `--check` can succeed
+for an unsafe destination.
 
-On Windows, retrying after an interrupted binary replacement restores
+On Windows, retrying the installer after an interrupted replacement restores
 `noter.exe.old` if `noter.exe` is missing before another download or build.
-Uninstall also removes this retained executable.
-Source installs on all platforms build and verify a staged executable before
-replacing the installed binary. A failed build or verification leaves the
-previous executable in place.
+Source installs build and verify a staged executable before replacing
+the installed binary. A failed build or verification leaves the previous
+executable in place.
 
 `--uninstall` (`-Uninstall`) removes the binary, and on Windows its `PATH`
-entry when the directory is otherwise empty. Documents, settings, and recovery
-records are not touched. `--check` (`-Check`) validates the plan without
-installing.
+entry when the directory is otherwise empty. Documents, settings and recovery
+records are untouched.
+
+### Unreleased installer changes in the checkout
+
+- On macOS and Linux, both source and binary installs check the nearest
+  existing directory and its ancestors before building or downloading,
+  then recheck at staging. A refusal names the directory to fix.
+  `--check` prints the physical binary destination without creating folders.
+  Linux also checks desktop entry and icon paths. Permission changes and
+  a full disk can still prevent installation. Use `--binary` with a specific
+  `--version` to preview a release without a network request.
+- On Windows, the checkout installer and an updater built from this checkout
+  refuse to overwrite an existing backup. If an update fails to restore the
+  old version, inspect the reported backup path before making further changes.
 
 The checksum sidecar comes from the same release as the archive, so it proves
 the download arrived intact, not who built it. To verify provenance as well,
@@ -449,7 +457,7 @@ future terminals.
 
 ### A custom installation root behaves unexpectedly
 
-Run the installer with `-Check` or `--check`, then pass an explicit absolute
+Use the checkout installer with `-Check` or `--check`, then pass an explicit absolute
 root. Use that same root for future updates and uninstallation.
 
 ## Current update actions
@@ -467,8 +475,10 @@ terminal). Installation is blocked in the window while a document has unsaved
 changes, and defers to Homebrew, the system package manager, or the Windows MSI
 when running from a managed install location. Confirmed installs download the
 matching archive and its `.sha256` sidecar over HTTPS TLS 1.2+, verify the
-SHA-256 digest before extraction, verify the staged binary's `--version`, and
-replace the executable atomically. Any cancellation or verification failure
+SHA-256 digest before extraction, and verify the staged binary's `--version`.
+Unix replaces the executable by rename. Windows moves the previous executable
+to a backup first and attempts to restore it if installation fails.
+Any cancellation or verification failure
 leaves the current installation unchanged. When a graphical display cannot open,
 `noter update` (without `--check` or `--install`) prints the local update status
 and exits without making any network request.
