@@ -263,14 +263,31 @@ class ReleaseInstallerTests(unittest.TestCase):
                 self.assertFalse((self.root / "downloaded").exists())
 
     def test_preview_keeps_terminal_controls_out_of_displayed_paths(self) -> None:
-        for name in ("literal\\033", "escape\x1b[2J", "name\u202e"):
+        for name in (
+            "literal\\033",
+            "escape\x1b[2J",
+            "name\u202e\u061c\u2066\u0085\u2028",
+        ):
             with self.subTest(name=name):
                 result = self.install(self.root / name, check=True)
                 text = result.stdout + result.stderr
-                self.assertNotIn("\x1b", text)
-                self.assertNotIn("\u202e", text)
+                for control in "\x1b\u202e\u061c\u2066\u0085\u2028":
+                    self.assertNotIn(control, text)
                 self.assertFalse((self.root / name).exists())
                 self.assertFalse((self.root / "downloaded").exists())
+
+    def test_unicode_paths_remain_identifiable_in_plans_and_refusals(self) -> None:
+        root = self.root / "Café 界"
+        plan = self.install(root, check=True)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        root.mkdir()
+        root.chmod(0o777)
+        refused = self.install(root, check=True)
+        self.assertNotEqual(refused.returncode, 0)
+        if shutil.which("iconv"):
+            self.assertIn(str(root), plan.stdout)
+            self.assertIn(str(root), refused.stderr)
+        self.assertFalse((self.root / "downloaded").exists())
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS ACL semantics")
     def test_macos_acl_hidden_by_extended_attributes_is_refused(self) -> None:

@@ -27,8 +27,21 @@ EOF
 
 # Only filter display text. Paths passed to the filesystem keep their bytes.
 display_line() {
-    printf "$@" | LC_ALL=C tr -c '[:print:]' '?'
-    printf '\n'
+    message=$(printf "$@" | LC_ALL=C tr '[:cntrl:]' '?')
+    # Keep UTF-8 names readable when the system can validate them. The
+    # remaining patterns match C1, bidi controls and line separators from
+    # noter-platform's terminal_text.rs, encoded as UTF-8 in the C locale.
+    if command -v iconv >/dev/null 2>&1 &&
+        validated=$(printf '%s' "$message" | iconv -f UTF-8 -t UTF-8 2>/dev/null); then
+        printf '%s\n' "$validated" | LC_ALL=C sed \
+            -e "$(printf 's/\302[\200-\237]/?/g')" \
+            -e "$(printf 's/\330\234/?/g')" \
+            -e "$(printf 's/\342\200[\216\217\250-\256]/?/g')" \
+            -e "$(printf 's/\342\201[\246-\257]/?/g')"
+    else
+        printf '%s' "$message" | LC_ALL=C tr -c '[:print:]' '?'
+        printf '\n'
+    fi
 }
 
 fail() {
