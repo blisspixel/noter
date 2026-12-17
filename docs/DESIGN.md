@@ -223,8 +223,11 @@ and the terminal share `core::word_count`: contiguous runs of alphanumeric
 characters (`char::is_alphanumeric`) separated by non-alphanumeric characters
 each count as one word, and each Unicode CJK ideograph counts as one word on
 its own. Markdown Mode counts the exact source text. Documents and selections
-up to 64 KiB update synchronously; larger inputs defer recounting until typing
-pauses for 200 ms so keystrokes stay off the scan path. When terminal width is
+up to 64 KiB update synchronously. A cached total also advances immediately
+for a single edit with at most 64 KiB of removed and inserted bytes combined.
+Larger scans wait for 200 ms of idle time. During a pending total recount,
+the previous total is labeled "Previously" and the selection count stays
+hidden until both counts describe the same revision. When terminal width is
 tight, the word count drops first so the 80-column status bar keeps position,
 size, encoding, and line endings visible. Pure caret policy for character,
 classic word token, logical line step, line
@@ -343,8 +346,10 @@ UTF-8 byte ceiling at every mutation, including Enter, Tab, and replacements
 after navigation changes the selection. Queries and replacements are each
 capped at 16 KiB. Match counting retains no document-sized range vector, and
 the UI cache is keyed by document revision, query, and case policy.
-Unicode-insensitive matching uses the engine's simple case folding and returns
-source byte ranges. Replace and Replace All use literal replacement text,
+Unicode-insensitive matching uses simple case folding and returns source byte
+ranges. A search for `café` finds `CAFÉ` but skips `cafe` followed by a
+separate combining acute accent. A search for `strasse` skips `Straße`.
+Replace and Replace All use literal replacement text,
 reject invalid UTF-8 scopes, calculate the result length before allocation,
 enforce the BOM-aware 64 MiB serialized-document ceiling, and enter the same
 transaction history with explicit Replace intent.
@@ -1638,17 +1643,17 @@ Current state:
   horizontally, and columns are measured in terminal cells.
 - **Input:** `src/tui/input.rs` holds back an incomplete UTF-8 character,
   control sequence, or bracketed paste until the next read completes it, and
-  drops unbound control bytes instead of inserting them. On Unix, a lone ESC
-  waits 100 ms for a continuation before becoming Escape. Only a lone ESC
-  expires; UTF-8 tails, recognized sequence prefixes, and bracketed paste
+  drops unbound control bytes. On Unix and Windows, a lone ESC or a bare
+  control-string opener waits 100 ms for a continuation. UTF-8 tails,
+  recognized sequence prefixes, and bracketed paste
   remain buffered. An interrupted or shorter recovery wait does not expire
   Escape early. The loop resolves expiry at wait completion, before recovery
   I/O can block while more terminal bytes arrive. Input already ready at the
   deadline is decoded first.
-  Windows retains immediate Escape because its wait adapter cannot time out
-  a console read; split-after-ESC input there remains an open part of #104.
-  A paste is one edit
-  whose line endings follow the document, through the core insertion policy.
+  A paste is one edit whose line endings follow the document. Find accepts
+  up to 16 KiB, Save As up to 128 KiB, and Go to Line up to the decimal
+  digit count of the largest platform index. Excess input or a control
+  character in a pasted path blocks submission until Ctrl+U or Escape.
 - **Terminal restoration:** the document loads before the terminal changes
   mode. A guard leaves the alternate screen, mouse reporting, and bracketed
   paste on every return path, and because release builds abort on panic, a
@@ -1656,11 +1661,12 @@ Current state:
   crate provides. `SIGTERM` does not unwind, so on Unix a signal handler
   restores those same modes and the cooked settings, then ends the process.
   On Unix the loop waits for input with `poll` so it can redraw after a
-  resize; on Windows reads block until input arrives.
-- **Lines and search:** line and column decisions use the core logical-line
-  split rather than rope line indexing, which also breaks at Unicode
-  separators. Find uses the core literal search with Unicode case folding and
-  highlights the engine's exact source ranges.
+  resize. Windows waits on the console input handle with the same deadline.
+- **Lines and search:** the terminal shares the rope's line index, configured
+  for CR, LF and CRLF. Unicode separators stay within a logical line.
+  Rendering walks ordered literal matches as it draws visible clusters,
+  with one range of lookahead. A match takes precedence over Markdown color.
+  A visible line spanning rope chunks can still require a contiguous copy.
 - **Color:** the host terminal supplies the colors. Headings, Markdown markers,
   and the current mode are cyan. Line numbers and shortcut labels are dim.
   Find matches, the position line, prompts, and the shortcut bars use reverse

@@ -56,7 +56,7 @@ use noter::core::save_recovery::{
     MAX_SAVE_RECOVERY_RECORDS, bounded_destination_label, recovery_path_clipboard_text,
     write_save_recovery_message,
 };
-use noter::core::search::{LiteralSearch, MatchCase, SearchDirection};
+use noter::core::search::{LiteralSearch, MAX_LITERAL_QUERY_BYTES, MatchCase, SearchDirection};
 use noter::core::terminal_text::{
     cell_width, cluster_width, column_of, display_width, escaped_cli_path, fit_line,
     for_each_display_cluster, offset_at_column, push_display_cluster,
@@ -231,6 +231,8 @@ pub struct TuiSession {
     pub clipboard: String,
     pub prompt: PromptMode,
     pub prompt_input: String,
+    /// A rejected input must never submit a prefix or spill into the document.
+    prompt_rejection: Option<&'static str>,
     pub status_message: Option<(String, std::time::Instant)>,
     status_tone: StatusTone,
     /// Set once from `NO_COLOR` when the session starts. Tests set it directly.
@@ -317,6 +319,7 @@ impl TuiSession {
             clipboard: String::new(),
             prompt: PromptMode::None,
             prompt_input: String::new(),
+            prompt_rejection: None,
             status_message: None,
             status_tone: StatusTone::Plain,
             terminal_color: TerminalColor::from_env(),
@@ -359,8 +362,7 @@ impl TuiSession {
         Ok(session)
     }
 
-    /// Returns a revision-cached line table built directly from rope chunks
-    /// without materializing a contiguous full-document `String`.
+    /// Shares the current revision's rope and its existing line index.
     fn line_table(&self) -> std::rc::Rc<LineTable> {
         let key = (self.document_serial, self.document.revision());
         if let Some((serial, rev, table)) = self.line_table_cache.borrow().as_ref()
@@ -573,12 +575,12 @@ impl TuiSession {
             MoveUnit::Character => self.character_step(direction),
             MoveUnit::LineHome => {
                 let table = self.line_table();
-                let (row, _) = table.caret_in_rope(rope, caret);
+                let row = table.line_of(caret);
                 table.line(row).start
             }
             MoveUnit::LineEnd => {
                 let table = self.line_table();
-                let (row, _) = table.caret_in_rope(rope, caret);
+                let row = table.line_of(caret);
                 table.line(row).end
             }
             MoveUnit::Line => {
@@ -666,7 +668,7 @@ impl TuiSession {
     fn line_step(&self, caret: usize, delta: isize) -> usize {
         let rope = self.document.rope();
         let table = self.line_table();
-        let (row, display_col) = table.caret_in_rope(rope, caret);
+        let (row, display_col) = table.caret(caret);
         let steps = delta.unsigned_abs();
         let target_row = if delta < 0 {
             if row < steps {
@@ -680,7 +682,7 @@ impl TuiSession {
             row + steps
         };
         let target = table.line(target_row);
-        let target_text = rope.byte_slice(target.start..target.end).to_string();
+        let target_text = std::borrow::Cow::from(rope.byte_slice(target.start..target.end));
         target.start + offset_at_column(&target_text, display_col)
     }
 
@@ -896,6 +898,9 @@ impl TuiSession {
 
     /// Resolves the name typed into the Save As prompt.
     pub fn submit_save_as(&mut self) -> SaveStep {
+        if self.prompt_rejection.is_some() {
+            return SaveStep::AwaitingInput;
+        }
         if self.save_is_blocked() {
             self.prompt = PromptMode::None;
             self.set_uncertain_guidance();
@@ -1579,7 +1584,7 @@ impl TuiSession {
         }
         let rope = self.document.rope();
         let table = self.line_table();
-        let (line, column) = table.caret_in_rope(rope, self.caret_byte.min(rope.len_bytes()));
+        let (line, column) = table.caret(self.caret_byte.min(rope.len_bytes()));
         let height = viewport_height(rows);
         let width = (cols as usize)
             .saturating_sub(text_offset(table.len()))
@@ -1632,103 +1637,39 @@ struct LineSpan {
     next: usize,
 }
 
-/// The document's logical lines, split exactly as the core splits them.
-///
-/// Rope line indexing also breaks at Unicode separators such as U+2028, which
-/// the core navigation does not, so the terminal interface uses this table
-/// for every line and column decision.
+/// Ropey is configured with `cr_lines` and without `unicode_lines`, matching
+/// the core's LF, CRLF and CR definition. A clone shares the indexed tree.
 struct LineTable {
-    spans: Vec<LineSpan>,
+    rope: ropey::Rope,
 }
 
 impl LineTable {
-    #[cfg(test)]
-    fn new(text: &str) -> Self {
-        let mut spans = Vec::new();
-        let mut start = 0;
-        // Empty text, or text ending in a terminator, has a final empty line.
-        let mut open_final_line = true;
-        for segment in logical_lines(text) {
-            let end = start + segment.content().len();
-            let next = end + segment.ending().map_or(0, |ending| ending.as_str().len());
-            spans.push(LineSpan { start, end, next });
-            open_final_line = segment.ending().is_some();
-            start = next;
-        }
-        if open_final_line {
-            spans.push(LineSpan {
-                start: text.len(),
-                end: text.len(),
-                next: text.len(),
-            });
-        }
-        Self { spans }
-    }
-
-    /// Builds a line table directly over `rope` bytes (splitting strictly on
-    /// LF, CRLF, and CR) without allocating a contiguous full-document `String`.
     fn from_rope(rope: &ropey::Rope) -> Self {
-        let total = rope.len_bytes();
-        let mut spans = Vec::new();
-        let mut start = 0_usize;
-        let mut open_final_line = true;
-        let mut bytes = rope.bytes().enumerate().peekable();
-        while let Some((index, byte)) = bytes.next() {
-            let next = match byte {
-                b'\r' if matches!(bytes.peek(), Some((_, b'\n'))) => {
-                    let _ = bytes.next();
-                    index + 2
-                }
-                b'\r' | b'\n' => index + 1,
-                _ => continue,
-            };
-            spans.push(LineSpan {
-                start,
-                end: index,
-                next,
-            });
-            start = next;
-            open_final_line = true;
-        }
-        if start < total {
-            spans.push(LineSpan {
-                start,
-                end: total,
-                next: total,
-            });
-            open_final_line = false;
-        }
-        if open_final_line {
-            spans.push(LineSpan {
-                start: total,
-                end: total,
-                next: total,
-            });
-        }
-        Self { spans }
+        Self { rope: rope.clone() }
     }
 
-    const fn len(&self) -> usize {
-        self.spans.len()
+    fn len(&self) -> usize {
+        self.rope.len_lines()
     }
 
     /// Returns the line at `index`, or the last line when past the end.
     fn line(&self, index: usize) -> LineSpan {
-        self.spans[index.min(self.spans.len() - 1)]
+        let index = index.min(self.len() - 1);
+        let start = self.rope.line_to_byte(index);
+        let next = self.rope.line_to_byte(index + 1);
+        let end = noter::core::viewport::line_col_to_source_byte(&self.rope, index, usize::MAX)
+            .expect("the clamped line exists");
+        LineSpan { start, end, next }
     }
 
-    /// Returns the index of the line containing `offset`.
     fn line_of(&self, offset: usize) -> usize {
-        self.spans
-            .partition_point(|span| span.start <= offset)
-            .saturating_sub(1)
+        self.rope.byte_to_line(offset.min(self.rope.len_bytes()))
     }
 
-    /// Returns the caret's line index and display column without copying the whole rope.
-    fn caret_in_rope(&self, rope: &ropey::Rope, offset: usize) -> (usize, usize) {
+    fn caret(&self, offset: usize) -> (usize, usize) {
         let index = self.line_of(offset);
-        let span = self.spans[index];
-        let line_text = rope.byte_slice(span.start..span.end).to_string();
+        let span = self.line(index);
+        let line_text = std::borrow::Cow::from(self.rope.byte_slice(span.start..span.end));
         let column = column_of(&line_text, offset.min(span.end) - span.start);
         (index, column)
     }
@@ -1823,8 +1764,10 @@ fn push_line_window(
     first_column: usize,
     width: usize,
     spans: &[(std::ops::Range<usize>, Style)],
+    matches: impl Iterator<Item = TextRange>,
     paint: Paint,
 ) {
+    let mut matches = matches.peekable();
     let last_column = first_column + width;
     let mut column = 0;
     let mut drawn = 0;
@@ -1844,11 +1787,18 @@ fn push_line_window(
         let visible_start = column.max(first_column);
         let visible_end = (column + cells).min(last_column);
         if visible_end > visible_start {
-            let style = spans
-                .iter()
-                .rev()
-                .find(|(range, _)| range.contains(&offset))
-                .map_or(Style::Text, |(_, style)| *style);
+            // Literal matches are ordered and disjoint. Consume only the
+            // ranges that end before this cluster, keeping one lookahead.
+            while matches.next_if(|hit| hit.end() <= offset).is_some() {}
+            let style = if matches.peek().is_some_and(|hit| hit.start() <= offset) {
+                Style::Match
+            } else {
+                spans
+                    .iter()
+                    .rev()
+                    .find(|(range, _)| range.contains(&offset))
+                    .map_or(Style::Text, |(_, style)| *style)
+            };
             if current != Some(style) {
                 push_style(out, paint, style);
                 current = Some(style);
@@ -1871,6 +1821,9 @@ fn push_line_window(
 
 /// Returns the status-line prompt as a label, the typed input, and a hint.
 fn prompt_parts(session: &TuiSession) -> Option<(String, &str, &'static str)> {
+    if let Some(reason) = session.prompt_rejection {
+        return Some((format!("{reason}. ^U to clear, Esc to cancel"), "", ""));
+    }
     let (label, input, hint) = match &session.prompt {
         PromptMode::SaveAs => (
             "Save As: ",
@@ -1952,8 +1905,7 @@ impl<'a> Frame<'a> {
     fn new(session: &'a TuiSession) -> Self {
         let rope = session.document.rope();
         let table = session.line_table();
-        let (caret_line, caret_column) =
-            table.caret_in_rope(rope, session.caret_byte.min(rope.len_bytes()));
+        let (caret_line, caret_column) = table.caret(session.caret_byte.min(rope.len_bytes()));
         Self {
             session,
             table,
@@ -1981,22 +1933,24 @@ fn push_viewport(out: &mut String, frame: &Frame<'_>, columns: usize, height: us
         let index = session.scroll_row + row;
         if index < table.len() {
             let span = table.line(index);
-            let line = rope.byte_slice(span.start..span.end).to_string();
+            let line = std::borrow::Cow::from(rope.byte_slice(span.start..span.end));
             paint.open(out, Role::Muted);
             let _ = write!(out, " {:>digits$} │ ", index + 1);
-            let mut spans = if session.view == DocumentView::Markdown {
+            let spans = if session.view == DocumentView::Markdown {
                 markdown_spans(&line)
             } else {
                 Vec::new()
             };
-            if let Some(search) = &search {
-                spans.extend(
-                    search
-                        .ranges(&line)
-                        .map(|range| (range.start()..range.end(), Style::Match)),
-                );
-            }
-            push_line_window(out, &line, session.scroll_col, text_width, &spans, paint);
+            let matches = search.iter().flat_map(|query| query.ranges(&line));
+            push_line_window(
+                out,
+                &line,
+                session.scroll_col,
+                text_width,
+                &spans,
+                matches,
+                paint,
+            );
         } else {
             paint.open(out, Role::Muted);
             out.push_str(&fit_line(&format!(" {:>digits$} ", "~"), columns));
@@ -2481,6 +2435,7 @@ const HELP_PARAGRAPHS: &[&str] = &[
     "^R Review warnings.",
     "Disk change: r reloads, k keeps, o overwrites after confirm.",
     "A disk change keeps this text until reload, save, or discard.",
+    "Find ignores simple case differences. It does not normalize accents or match ß to ss.",
 ];
 
 /// Breaks `text` on spaces so every returned line is at most `width` cells.
@@ -2815,6 +2770,17 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
         return;
     }
 
+    if session.prompt_rejection.is_some() {
+        match event {
+            TuiEvent::Key(TuiKey::Ctrl('u')) => {
+                session.prompt_rejection = None;
+                session.prompt_input.clear();
+                return;
+            }
+            TuiEvent::Key(TuiKey::Escape) => session.prompt_rejection = None,
+            _ => return,
+        }
+    }
     match &session.prompt {
         PromptMode::SaveWarnings => {
             if let TuiEvent::Key(key) = event {
@@ -2963,7 +2929,7 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                     session.prompt_input.clear();
                 }
                 TuiEvent::Key(TuiKey::Char(c)) => {
-                    session.prompt_input.push(c);
+                    extend_prompt(session, [c], MAX_SAVE_RECOVERY_DESTINATION_BYTES);
                 }
                 TuiEvent::Paste(text) => handle_paste(session, &text),
                 _ => {}
@@ -2988,7 +2954,7 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                     session.prompt_input.clear();
                 }
                 TuiEvent::Key(TuiKey::Char(c)) => {
-                    session.prompt_input.push(c);
+                    extend_prompt(session, [c], MAX_LITERAL_QUERY_BYTES);
                 }
                 TuiEvent::Paste(text) => handle_paste(session, &text),
                 _ => {}
@@ -3013,7 +2979,7 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
                     session.prompt_input.pop();
                 }
                 TuiEvent::Key(TuiKey::Char(c)) if c.is_ascii_digit() => {
-                    session.prompt_input.push(c);
+                    extend_prompt(session, [c], MAX_LINE_NUMBER_DIGITS);
                 }
                 TuiEvent::Paste(text) => handle_paste(session, &text),
                 _ => {}
@@ -3163,6 +3129,19 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
     }
 }
 
+const MAX_LINE_NUMBER_DIGITS: usize = usize::MAX.ilog10() as usize + 1;
+
+fn extend_prompt(session: &mut TuiSession, chars: impl IntoIterator<Item = char>, limit: usize) {
+    for ch in chars {
+        if session.prompt_input.len() + ch.len_utf8() > limit {
+            session.prompt_rejection = Some("Input too long");
+            session.prompt_input.clear();
+            break;
+        }
+        session.prompt_input.push(ch);
+    }
+}
+
 /// Delivers a bracketed paste to the prompt that is open, or to the text.
 fn handle_paste(session: &mut TuiSession, pasted: &str) {
     if session.show_help {
@@ -3176,14 +3155,29 @@ fn handle_paste(session: &mut TuiSession, pasted: &str) {
             session.follow_caret = true;
             session.paste_text(pasted);
         }
-        PromptMode::SaveAs | PromptMode::Find => session.prompt_input.extend(
+        PromptMode::SaveAs => {
+            if first_line.chars().any(char::is_control) {
+                session.prompt_rejection = Some("Control character in path");
+            } else {
+                extend_prompt(
+                    session,
+                    first_line.chars(),
+                    MAX_SAVE_RECOVERY_DESTINATION_BYTES,
+                );
+            }
+        }
+        PromptMode::Find => extend_prompt(
+            session,
             first_line
                 .chars()
                 .filter(|character| !character.is_control()),
+            MAX_LITERAL_QUERY_BYTES,
         ),
-        PromptMode::GoToLine => session
-            .prompt_input
-            .extend(first_line.chars().filter(char::is_ascii_digit)),
+        PromptMode::GoToLine => extend_prompt(
+            session,
+            first_line.chars().filter(char::is_ascii_digit),
+            MAX_LINE_NUMBER_DIGITS,
+        ),
         PromptMode::ConfirmReplace
         | PromptMode::ConfirmHardLink(_)
         | PromptMode::ExitConfirm
@@ -3543,6 +3537,7 @@ mod tests {
             "^O Save As",
             "^X, ^C, or ^Q Exit",
             "^W or ^F Find",
+            "Find ignores simple case differences",
             "^K Cut line",
             "^U Paste",
             "^Z Undo",
@@ -5506,6 +5501,50 @@ mod tests {
     }
 
     #[test]
+    fn rejected_prompt_input_cannot_submit_a_prefix_or_edit_the_document() {
+        for (binding, limit) in [
+            ('o', MAX_SAVE_RECOVERY_DESTINATION_BYTES),
+            ('f', MAX_LITERAL_QUERY_BYTES),
+            ('j', MAX_LINE_NUMBER_DIGITS),
+        ] {
+            let mut session = untitled();
+            key(&mut session, TuiKey::Ctrl(binding));
+            let prompt = session.prompt.clone();
+            handle_paste(&mut session, &"1".repeat(limit));
+            assert_eq!(session.prompt_input.len(), limit);
+            key(
+                &mut session,
+                TuiKey::Char(if binding == 'j' { '2' } else { '界' }),
+            );
+            key(&mut session, TuiKey::Enter);
+            assert_eq!(session.prompt, prompt);
+            assert_eq!(session.prompt_input, "");
+            assert!(render_frame(&session, 80, 24).contains("Input too long"));
+            key(&mut session, TuiKey::Ctrl('u'));
+            assert!(session.prompt_rejection.is_none());
+            key(&mut session, TuiKey::Char('3'));
+            handle_paste(&mut session, &"4".repeat(limit));
+            assert_eq!(session.prompt_rejection, Some("Input too long"));
+            key(&mut session, TuiKey::Char('5'));
+            key(&mut session, TuiKey::Escape);
+            assert_eq!(session.prompt, PromptMode::None);
+            assert!(session.prompt_rejection.is_none());
+            assert_eq!(session.text(), "");
+            assert!(session.document.path().is_none());
+        }
+    }
+
+    #[test]
+    fn pasted_path_with_a_control_cannot_silently_change_destination() {
+        let mut session = untitled();
+        key(&mut session, TuiKey::Ctrl('o'));
+        handle_paste(&mut session, "name\u{1b}界.txt");
+        assert_eq!(session.prompt_rejection, Some("Control character in path"));
+        assert_eq!(session.submit_save_as(), SaveStep::AwaitingInput);
+        assert!(session.document.path().is_none());
+    }
+
+    #[test]
     fn a_paste_into_a_prompt_takes_the_first_line_only() {
         let mut session = untitled();
         key(&mut session, TuiKey::Ctrl('f'));
@@ -5887,7 +5926,7 @@ mod tests {
     #[test]
     fn line_table_matches_core_line_splitting() {
         let text = "a\r\nb\rc\u{2028}d\n";
-        let table = LineTable::new(text);
+        let table = LineTable::from_rope(&ropey::Rope::from_str(text));
         assert_eq!(table.len(), 4);
         assert_eq!(
             table.line(1),
@@ -5907,8 +5946,8 @@ mod tests {
             }
         );
         assert_eq!(table.line_of(4), 1);
-        assert_eq!(LineTable::new("").len(), 1);
-        assert_eq!(LineTable::new("x").len(), 1);
+        assert_eq!(LineTable::from_rope(&ropey::Rope::new()).len(), 1);
+        assert_eq!(LineTable::from_rope(&ropey::Rope::from_str("x")).len(), 1);
     }
 
     proptest::proptest! {
@@ -6291,6 +6330,46 @@ mod tests {
     }
 
     #[test]
+    fn dense_lines_share_the_rope_and_keep_exact_line_endings_at_chunk_boundaries() {
+        let source = "界\r\n\rA\u{2028}B\n".repeat(16_384);
+        let rope = ropey::Rope::from_str(&source);
+        let table = LineTable::from_rope(&rope);
+        assert!(table.rope.is_instance(&rope));
+        assert_eq!(table.len(), 3 * 16_384 + 1);
+        let mut start = 0;
+        for (index, segment) in logical_lines(&source).enumerate() {
+            let end = start + segment.content().len();
+            let next = end + segment.ending().map_or(0, |ending| ending.as_str().len());
+            assert_eq!(table.line(index), LineSpan { start, end, next });
+            assert_eq!(table.line_of(start), index);
+            start = next;
+        }
+        assert_eq!(table.line(usize::MAX).start, source.len());
+        assert_eq!(table.line_of(usize::MAX), table.len() - 1);
+    }
+
+    #[test]
+    fn search_highlights_consume_only_visible_hits_and_override_heading_style() {
+        let line = "# 界aaaaa";
+        let paint = TerminalColor::Host.paint();
+        let mut out = String::new();
+        let mut consumed = 0;
+        let hits = (5..line.len()).map(|start| {
+            consumed += 1;
+            TextRange::new(start, start + 1)
+        });
+        push_line_window(&mut out, line, 2, 4, &markdown_spans(line), hits, paint);
+        assert_eq!(consumed, 2);
+        let mut expected = String::new();
+        paint.open(&mut expected, Role::AccentStrong);
+        expected.push('界');
+        paint.open(&mut expected, Role::Match);
+        expected.push_str("aa");
+        paint.open(&mut expected, Role::Text);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
     fn rope_line_table_matches_string_table_and_caches_per_revision() {
         for sample in [
             "",
@@ -6298,10 +6377,25 @@ mod tests {
             "a\nb\n",
             "a\r\nb\r\nc",
             "mixed\r\nline\rthree\nfour\r",
+            "界\u{2028}e\u{301}\u{85}x\r\n\t\u{2029}z",
             "café\n世界\r\nemoji\r",
             "\n\r\n\r",
         ] {
-            let from_str = LineTable::new(sample);
+            let mut from_str = Vec::new();
+            let mut start = 0;
+            for segment in logical_lines(sample) {
+                let end = start + segment.content().len();
+                let next = end + segment.ending().map_or(0, |ending| ending.as_str().len());
+                from_str.push(LineSpan { start, end, next });
+                start = next;
+            }
+            if sample.is_empty() || sample.ends_with(['\r', '\n']) {
+                from_str.push(LineSpan {
+                    start,
+                    end: start,
+                    next: start,
+                });
+            }
             let rope = ropey::Rope::from_str(sample);
             let from_rope = LineTable::from_rope(&rope);
             assert_eq!(
@@ -6309,10 +6403,13 @@ mod tests {
                 from_str.len(),
                 "len mismatch for {sample:?}"
             );
-            for idx in 0..from_str.len() {
+            for (idx, expected) in from_str.iter().enumerate() {
+                for offset in expected.start..expected.next {
+                    assert_eq!(from_rope.line_of(offset), idx, "{sample:?} byte {offset}");
+                }
                 assert_eq!(
                     from_rope.line(idx),
-                    from_str.line(idx),
+                    *expected,
                     "span {idx} mismatch for {sample:?}"
                 );
             }
@@ -6321,6 +6418,7 @@ mod tests {
         let mut session = untitled();
         session.insert_str("first\nsecond\n");
         let first_rc = session.line_table();
+        assert!(first_rc.rope.is_instance(session.document.rope()));
         let second_rc = session.line_table();
         assert!(
             std::rc::Rc::ptr_eq(&first_rc, &second_rc),

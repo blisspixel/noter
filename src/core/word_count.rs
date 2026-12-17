@@ -333,9 +333,13 @@ impl WordCountTracker {
         let selection_delay =
             self.observe_selection(document_serial, revision, rope, selection, now);
 
-        let total_words = self.total.as_ref().map(|cached| cached.words);
-        let selected_words = self.selection_words_for(document_serial, revision, rope, selection);
-        let label = total_words.map(|total| format_word_count(total, selected_words));
+        let label = self.total.as_ref().map(|cached| {
+            if cached.revision != revision {
+                return format!("Previously {}", format_word_count(cached.words, None));
+            }
+            let selected = self.selection_words_for(document_serial, revision, rope, selection);
+            format_word_count(cached.words, selected)
+        });
         let retry_after = total_delay.or(selection_delay);
 
         WordCountSnapshot { label, retry_after }
@@ -686,7 +690,7 @@ mod tests {
         let rev2 = Revision::new(1);
         let edit_time = start + Duration::from_millis(300);
         let editing = tracker.observe(1, rev2, &rope, Selection::caret(0), edit_time);
-        assert_eq!(editing.label.as_deref(), Some("32771 words"));
+        assert_eq!(editing.label.as_deref(), Some("Previously 32771 words"));
         assert_eq!(editing.retry_after, Some(WORD_COUNT_IDLE_DELAY));
 
         // Large partial selection (> 64 KiB) also defers until idle and computes at its deadline.
@@ -698,7 +702,7 @@ mod tests {
             large_sel,
             edit_time + Duration::from_millis(50),
         );
-        assert_eq!(sel_pending.label.as_deref(), Some("32771 words"));
+        assert_eq!(sel_pending.label.as_deref(), Some("Previously 32771 words"));
         assert_eq!(
             sel_pending.retry_after,
             Some(WORD_COUNT_IDLE_DELAY.saturating_sub(Duration::from_millis(50)))
@@ -880,7 +884,10 @@ mod tests {
             range_a,
             start + WORD_COUNT_IDLE_DELAY + Duration::from_millis(20),
         );
-        assert_eq!(different_rev.label.as_deref(), Some("32771 words"));
+        assert_eq!(
+            different_rev.label.as_deref(),
+            Some("Previously 32771 words")
+        );
         assert_eq!(different_rev.retry_after, Some(WORD_COUNT_IDLE_DELAY));
     }
 
@@ -943,6 +950,92 @@ mod tests {
                 count_words_str(&text),
                 "incremental word count mismatch at step {step} for text={text:?}"
             );
+        }
+    }
+
+    #[test]
+    fn scoped_replace_and_undo_never_mix_word_count_revisions() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+        use super::super::undo::UndoHistory;
+
+        let source = format!("aa aa\n{}", " ".repeat(70 * 1024));
+        let mut doc = Document::from_bytes(source.as_bytes()).expect("load");
+        let mut history = UndoHistory::default();
+        let mut tracker = WordCountTracker::default();
+        let before = Selection::new(0, 5);
+        let after = Selection::new(0, 17);
+        let start = Instant::now();
+        let ready = start + WORD_COUNT_IDLE_DELAY;
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), before, start);
+        assert_eq!(
+            tracker
+                .observe(1, doc.revision(), doc.rope(), before, ready)
+                .label
+                .as_deref(),
+            Some("2 of 2 words")
+        );
+
+        for undo_early in [true, false] {
+            let tx = EditTransaction::new(
+                doc.revision(),
+                vec![
+                    TextEdit::replace(TextRange::new(0, 2), "red blue", "aa"),
+                    TextEdit::replace(TextRange::new(3, 5), "red blue", "aa"),
+                ],
+                before,
+                after,
+                EditOrigin::Replace,
+                EditTimestamp::default(),
+            );
+            history.record(doc.apply_transaction(&tx).expect("replace both matches"));
+            tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx);
+            let edited = if undo_early {
+                ready
+            } else {
+                ready + WORD_COUNT_IDLE_DELAY * 2
+            };
+            let pending = tracker.observe(1, doc.revision(), doc.rope(), after, edited);
+            assert_eq!(pending.label.as_deref(), Some("Previously 2 words"));
+            assert_eq!(pending.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+            let all = Selection::new(doc.rope().len_bytes(), 0);
+            let observe = |tracker: &mut WordCountTracker, selection, at| {
+                tracker
+                    .observe(1, doc.revision(), doc.rope(), selection, at)
+                    .label
+            };
+            assert_eq!(
+                observe(&mut tracker, all, edited).as_deref(),
+                Some("Previously 2 words")
+            );
+            let deadline = edited + WORD_COUNT_IDLE_DELAY;
+            if undo_early {
+                let restored = history.undo(&mut doc).expect("undo").expect("entry");
+                assert_eq!(restored.selection(), before);
+                assert_eq!(doc.rope().to_string(), source);
+                let undo_time = edited + WORD_COUNT_IDLE_DELAY / 2;
+                let _ = tracker.observe(1, doc.revision(), doc.rope(), before, undo_time);
+                let old_deadline = tracker.observe(1, doc.revision(), doc.rope(), before, deadline);
+                assert_eq!(old_deadline.label.as_deref(), Some("Previously 2 words"));
+                assert_eq!(old_deadline.retry_after, Some(WORD_COUNT_IDLE_DELAY / 2));
+                let settled = tracker.observe(
+                    1,
+                    doc.revision(),
+                    doc.rope(),
+                    before,
+                    undo_time + WORD_COUNT_IDLE_DELAY,
+                );
+                assert_eq!(settled.label.as_deref(), Some("2 of 2 words"));
+            } else {
+                assert_eq!(
+                    observe(&mut tracker, after, deadline).as_deref(),
+                    Some("4 of 4 words")
+                );
+                assert_eq!(
+                    observe(&mut tracker, all, deadline).as_deref(),
+                    Some("4 of 4 words")
+                );
+            }
         }
     }
 
