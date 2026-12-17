@@ -3835,7 +3835,7 @@ impl NoterApp {
                 Ok(Err(error)) => self.update_action = UpdateActionState::Failed(error),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.update_action = UpdateActionState::Failed(
-                        "Update install stopped unexpectedly. Current installation was left unchanged."
+                        "Update stopped unexpectedly. Check the installed version before retrying."
                             .to_owned(),
                     );
                 }
@@ -14471,6 +14471,15 @@ selection = \"#2b4f7a\"
         assert!(matches!(
             app.update_action,
             UpdateActionState::Failed(ref msg) if msg == "checksum mismatch"
+        ));
+
+        let (install_tx, install_rx) = std::sync::mpsc::channel();
+        app.update_action = UpdateActionState::Installing(install_rx);
+        drop(install_tx);
+        app.poll_update_action();
+        assert!(matches!(
+            app.update_action,
+            UpdateActionState::Failed(ref msg) if msg.contains("Check the installed version")
         ));
     }
 

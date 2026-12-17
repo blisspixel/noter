@@ -799,7 +799,8 @@ pub fn format_check_report(report: &UpdateCheckReport) -> String {
 /// Downloads, SHA-256-verifies, extracts, version-checks, and installs the
 /// release described by `report` onto `target_exe`.
 ///
-/// Any failure leaves `target_exe` untouched.
+/// Verification precedes replacement. A failed Windows rollback reports the
+/// backup location so the previous binary can be recovered.
 ///
 /// # Errors
 ///
@@ -867,8 +868,8 @@ pub fn install_verified_update_with(
 ///
 /// # Errors
 ///
-/// Returns a concise error if verification or replacement fails; the existing
-/// installation remains unchanged.
+/// Returns a concise error if verification or replacement fails, including
+/// the recovery path if Windows cannot restore the previous executable.
 pub fn install_verified_update(report: &UpdateCheckReport) -> Result<String, String> {
     let raw_exe = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running Noter executable: {error}"))?;
@@ -997,31 +998,47 @@ fn verify_extracted_binary_version(binary: &Path, expected_version: &str) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
+fn move_executable_new(from: &Path, to: &Path) -> io::Result<()> {
+    // The Windows adapter moves without replacement or cross-volume copying.
+    // Its directory barrier is explicitly unsupported.
+    let (_, parent) = noter_platform::install_new(from, to)?.into_parts();
+    parent.sync().map(|_| ())
+}
+
+#[cfg(windows)]
 fn replace_executable(staged_binary: &Path, target_exe: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let backup = target_exe.with_extension("exe.old");
-        let _ = fs::remove_file(&backup);
-        if target_exe.exists() {
-            fs::rename(target_exe, &backup).map_err(|error| {
-                format!("Could not stage current executable for replacement: {error}")
-            })?;
-        }
-        if let Err(error) = fs::rename(staged_binary, target_exe) {
-            let _ = fs::rename(&backup, target_exe);
-            return Err(format!(
-                "Could not move updated executable into place (previous version restored): {error}"
-            ));
-        }
-        let _ = fs::remove_file(&backup);
-        Ok(())
+    let backup = target_exe.with_extension("exe.old");
+    move_executable_new(target_exe, &backup).map_err(|error| {
+        let path = escape_terminal_text(&backup.display().to_string());
+        format!("Could not back up the running executable. Check '{path}' before retrying. {error}")
+    })?;
+    if let Err(error) = move_executable_new(staged_binary, target_exe) {
+        return Err(restore_after_failed_update(&backup, target_exe, &error));
     }
-    #[cfg(not(windows))]
-    {
-        fs::rename(staged_binary, target_exe).map_err(|error| {
-            format!("Could not replace executable (current installation unchanged): {error}")
-        })
+    // A running Windows image may remain locked until exit.
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn restore_after_failed_update(backup: &Path, target: &Path, error: &io::Error) -> String {
+    match move_executable_new(backup, target) {
+        Ok(()) => format!("Could not install update (previous version restored): {error}"),
+        Err(rollback) => {
+            let path = escape_terminal_text(&backup.display().to_string());
+            format!(
+                "Could not install update: {error}. Restore failed: {rollback}. Check the previous version at '{path}'."
+            )
+        }
     }
+}
+
+#[cfg(not(windows))]
+fn replace_executable(staged_binary: &Path, target_exe: &Path) -> Result<(), String> {
+    fs::rename(staged_binary, target_exe).map_err(|error| {
+        format!("Could not replace executable (current installation unchanged): {error}")
+    })
 }
 
 /// Computes lowercase hex FIPS 180-4 SHA-256 of a file without external crates.
@@ -1458,6 +1475,36 @@ mod tests {
         )
         .expect_err("AlreadyCurrent must be refused");
         assert!(refused.contains("No newer release"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_update_never_overwrites_a_backup_or_a_competing_destination() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("noter.exe");
+        let backup = dir.path().join("noter.exe.old");
+        let stage = dir.path().join("stage.exe");
+        fs::write(&target, b"current").unwrap();
+        fs::write(&backup, b"earlier").unwrap();
+        fs::write(&stage, b"new").unwrap();
+        let error = replace_executable(&stage, &target).unwrap_err();
+        assert!(error.contains("noter.exe.old"));
+        assert_eq!(fs::read(&target).unwrap(), b"current");
+        assert_eq!(fs::read(&backup).unwrap(), b"earlier");
+        assert_eq!(fs::read(&stage).unwrap(), b"new");
+
+        let error = restore_after_failed_update(&backup, &target, &io::Error::other("busy"));
+        assert!(error.contains("Restore failed") && error.contains("noter.exe.old"));
+        assert!(!error.contains("previous version restored"));
+        assert_eq!(fs::read(&target).unwrap(), b"current");
+        assert_eq!(fs::read(&backup).unwrap(), b"earlier");
+
+        fs::remove_file(&backup).unwrap();
+        fs::remove_file(&stage).unwrap();
+        let error = replace_executable(&stage, &target).unwrap_err();
+        assert!(error.contains("previous version restored"));
+        assert_eq!(fs::read(&target).unwrap(), b"current");
+        assert!(!backup.exists());
     }
 
     #[test]
