@@ -1,10 +1,11 @@
 # Noter Roadmap
 
-**Updated:** 2026-12-13
+**Updated:** 2026-12-17
 
 **Current checkpoint:** [0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
 was published on 2026-12-08 from `07d40c88576932c1e43b72fd6bd784cafee7685b`.
-See the [changelog](../CHANGELOG.md) for the changes in beta.2.3 and beta.2.4.
+See the [publication checks](evidence/beta2.4-publication-2026-12-08.md)
+and [changelog](../CHANGELOG.md).
 
 **Earlier evidence:** published `0.1.0-beta.2.2` on 2026-10-13 from
 `e835efb9a7efd2f3d417d6e8558d90c59bed8259`.
@@ -44,7 +45,7 @@ criteria and evidence land on one immutable green commit.
 | `0.1.0-beta.2.1` | **Scoped follow-up:** name retained save warnings, guard invalid word deletion, refuse known volatile Linux recovery roots, and record current-adapter and RTL evidence | No M4-H1, M5, or continuous-Markdown exit | **Published 2026-10-13**; [verification](evidence/beta2.1-publication-2026-10-13.md) |
 | `0.1.0-beta.2.2` | **Scoped follow-up:** bound retained save siblings and delete only a verified handle | No M4-H1, M5, or continuous-Markdown exit. #59 stays open on Unix | **Published 2026-10-13**; [verification](evidence/beta2.2-publication-2026-10-13.md) |
 | `0.1.0-beta.2.3` | **Scoped follow-up:** `eframe` 0.38 / Rust 1.100.1, per-file retained copies, Windows ESC wait, word count, themes overhaul + user theme files, explicit GitHub updater | No M4-H1, M5, or continuous-Markdown exit | **Published 2026-12-08**; [verification](evidence/beta2.3-publication-2026-12-08.md) |
-| `0.1.0-beta.2.4` | **Scoped follow-up:** M6 Markdown quality engine + Format Markdown, M5 50 MiB viewport slice, FR-117 sticky formatting, quantitative core algorithmic upgrades, grapheme TUI widths, two security/QA audit rounds, `blake3` 1.8.9 + `windows-sys` 0.101 | No M4-H1, M5 widget swap, or continuous-Markdown exit | Candidate in tree (MSI sequence `0.0.8`) |
+| `0.1.0-beta.2.4` | Scoped follow-up with Markdown diagnostics and formatting, M5 viewport prototype, sticky formatting and terminal grapheme widths | No M4-H1, M5 widget swap, or continuous-Markdown exit | **Published 2026-12-08** with [verification](evidence/beta2.4-publication-2026-12-08.md) |
 | `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.4 |
 | `0.1.0-rc.1` | Release candidate: install, update, full Markdown quality, matrices | M6 quality engine; M7 distribution; full platform matrices; dogfood window starts | After beta.3 |
 | `0.1.0` | First public-quality release | Every v0.1 requirement in REQUIREMENTS has evidence | After successful RC dogfood |
@@ -175,7 +176,7 @@ does not expand unsafe UI surface.
 
 ### Toward `0.1.0-beta.2.4`
 
-8f. **Candidate in tree (MSI sequence `0.0.8`).** Lands the M6 Markdown quality
+8f. **Published 2026-12-08 (MSI sequence `0.0.8`).** Includes the M6 Markdown quality
     engine and Format Markdown (#54), M5 rope-backed 50 MiB viewport slice
     (#51), FR-117 sticky formatting (#52), ADR-0007 (#59), quantitative core
     algorithmic upgrades (touched-span dirty check, early-exit EOL tie-break,
@@ -186,6 +187,23 @@ does not expand unsafe UI surface.
     updates (`blake3` 1.8.9 removing `arrayref`, `windows-sys` 0.101, `regex`
     1.13.2, `thiserror` 2.0.21, `unicode-width` 0.2.3, `proptest` 1.12.0,
     `libc` 0.2.191, `xattr` 1.7.0). No beta.3 exit criterion is marked Verified.
+
+### Maintenance after beta.2.4
+
+- The shared status tracker labels the previous total while a recount is
+  pending and pairs selection counts only with a current total (#134).
+  Find help explains simple case folding and separate combining accents.
+  The shared word-boundary policy, differential tests and worst-case rescan
+  measurements for [#125](https://github.com/blisspixel/noter/issues/125) remain open.
+- Terminal line lookup uses the rope index. Search highlighting consumes
+  ordered matches as the viewport draws. Oversized prompt input requires
+  a reset or cancellation before submission.
+- The source installers check POSIX destinations before staging (#137) and
+  preserve competing Windows backups. The README links to the other three
+  native captures in the [theme gallery](THEMES.md#screenshots) (#138).
+- A Windows retest with egui 0.38.1 and the identified Arial fixture still
+  exposed 59 characters for 52 source characters (#60). The word deletion
+  and Undo fixture passed. Visible caret placement (#69) remains open.
 
 ### Toward `0.1.0-beta.3`
 
@@ -1104,7 +1122,9 @@ restore so toolbar formatting and unfinished typing are not discarded. A link ta
 caret leaves it. Text Mode always exposes exact source. Shared bounded Undo and
 Redo use the deterministic intent and coalescing policy. Continuous
 whole-document editing, complete complex-block layout, full syntax conformance,
-accessibility, asynchronous parsing, and the quality engine remain open.
+accessibility, asynchronous parsing, and full quality-engine conformance
+remain open. Bounded synchronous diagnostics and explicit Format Markdown
+with preview and Undo shipped in beta.2.4.
 To achieve rich-editor fluidity while preserving exact source files, M6 adopts
 two key architectural models:
 1. Caret-aware delimiter unfurl: delimiters (such as `**` or `` ` ``) are

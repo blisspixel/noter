@@ -6,6 +6,19 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Keep selection and total word counts on one revision after Replace All
+  and Undo. Label an older total until the idle recount finishes (#134).
+- Share the rope line index in the terminal, stream search highlights and
+  reject oversized prompt input. Explain Unicode Find limits in both views.
+- Check macOS and Linux install roots before downloads or builds. The
+  `--check` preview now checks the same existing directories, identifies
+  refused ancestors and prints the binary destination (#137).
+- Ignore local downloader defaults during POSIX release installs. Preserve
+  existing Windows update backups and report failed restoration accurately.
+- Keep the default Dark view in the README and move the other three views
+  to the [theme gallery](docs/THEMES.md#screenshots) (#138).
+- Refresh locked dependencies including egui 0.38.1, the license inventory,
+  and the pinned CI tool installer to 2.91.3.
 - Update Unicode segmentation to 1.14.0 and Serde to 1.0.230. Windows mutation jobs check for unzip before installing cargo-mutants.
 
 ## 0.1.0-beta.2.4 - 2026-12-08

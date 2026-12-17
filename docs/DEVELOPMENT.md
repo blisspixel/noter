@@ -111,7 +111,8 @@ cargo-about. Commit the regenerated inventory with the dependency change.
 
 ## README screenshots
 
-The tracked screenshots are generated from Noter's real native renderer and the
+The README shows Dark Markdown. The [theme gallery](THEMES.md#screenshots)
+shows the other three views. The tracked screenshots come from the native renderer and the
 non-sensitive demo file at [`assets/noter-demo.md`](assets/noter-demo.md). The
 four-capture contract pairs the identical document in Light Text and Markdown
 modes, then records Dark and Green Screen Markdown. The

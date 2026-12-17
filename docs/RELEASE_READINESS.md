@@ -1,6 +1,6 @@
 # Beta.2 Hardening Readiness
 
-**Updated:** 2026-12-08
+**Updated:** 2026-12-17
 
 **Published checkpoint:** focused beta.2 prerelease, approved and published on
 2026-10-11 from `9cdaa3b8cef9a85259236302654cbf40c34e7339`.
@@ -11,7 +11,7 @@ retains preparation history and deferred checks. The later scoped publications a
 [0.1.0-beta.2.1](evidence/beta2.1-publication-2026-10-13.md),
 [0.1.0-beta.2.2](evidence/beta2.2-publication-2026-10-13.md), and
 [0.1.0-beta.2.3](evidence/beta2.3-publication-2026-12-08.md).
-Source version `0.1.0-beta.2.4` is the candidate follow-up carrying the M6
+The [published beta.2.4](evidence/beta2.4-publication-2026-12-08.md) carries the M6
 Markdown quality engine and Format Markdown (#54), M5 rope-backed viewport
 slice (#51), FR-117 sticky formatting (#52), quantitative core algorithmic
 upgrades (#123, #124, #125), extended grapheme cluster terminal widths (#123),
@@ -20,6 +20,23 @@ native screenshots, and `blake3` 1.8.9 / `windows-sys` 0.101 dependency updates
 (MSI sequence `0.0.8`). It does not close issues #44, #50, #51, #52, #53, #54,
 #59, #60, #69, or #112. First-release requirements remain in
 [REQUIREMENTS.md](REQUIREMENTS.md) and sequence in [ROADMAP.md](ROADMAP.md).
+
+## Maintenance evidence after beta.2.4
+
+The [main run on `0e843ab`](https://github.com/blisspixel/noter/actions/runs/49156983989)
+passed the three platform suites, coverage and mutation gates. Its
+[Linux test job](https://github.com/blisspixel/noter/actions/runs/49156983989/job/151216716455)
+also ran the distinct-user recovery fixture. Remaining native cases are
+tracked in the [M4 inventory](M4_RECOVERY_EVIDENCE.md).
+
+The December 17 Windows retest used
+`cargo test --locked --bin noter --all-features local_font_rtl -- --ignored --nocapture`
+with `NOTER_M5_RTL_FONT` set to local Arial (1,045,956 bytes, BLAKE3
+`8fdac611298dd9c412d02299e9c4b5620d541b5bd0137c91ff558f1d542cd502`).
+On egui 0.38.1 the word-deletion and Undo test passed. The accessible
+text assertion still failed with 59 characters for a 52-character source.
+The release stays at beta.2.4. M4-H1, the measured M5 gate and continuous
+Markdown remain prerequisites for beta.3.
 
 ## Scope and issue audit
 
