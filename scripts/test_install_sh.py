@@ -219,6 +219,59 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.bin_dir / "noter").is_file())
 
+    def test_symlink_parent_uses_the_checked_directory_for_staging(self) -> None:
+        physical = self.root / "selected"
+        (physical / "nested").mkdir(parents=True)
+        (physical / "bin").mkdir()
+        link = self.root / "link"
+        link.symlink_to(physical / "nested", target_is_directory=True)
+        other = self.root / "bin" / "noter"
+        other.parent.mkdir()
+        other.write_text("unrelated")
+        plan = self.install(link / "..", check=True)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(str(physical / "bin" / "noter"), plan.stdout)
+        result = self.install(link / "..")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(other.read_text(), "unrelated")
+        self.assertTrue((physical / "bin" / "noter").is_file())
+
+    def test_read_only_install_directory_is_refused_before_download(self) -> None:
+        self.bin_dir.chmod(0o555)
+        self.addCleanup(self.bin_dir.chmod, 0o755)
+        if os.access(self.bin_dir, os.W_OK):
+            self.skipTest("this identity can write to the read-only directory")
+        for check in (True, False):
+            result = self.install(check=check)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(self.bin_dir), result.stderr)
+            self.assertFalse((self.root / "downloaded").exists())
+
+    def test_newline_must_not_select_a_different_directory(self) -> None:
+        sibling = self.root / "sibling"
+        sibling.mkdir()
+        unusual = self.root / "sibling\n"
+        unusual.mkdir()
+        link = self.root / "link"
+        link.symlink_to(unusual, target_is_directory=True)
+        for requested in (unusual, link):
+            for check in (True, False):
+                result = self.install(requested, check=check)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((sibling / "bin").exists())
+                self.assertFalse((unusual / "bin").exists())
+                self.assertFalse((self.root / "downloaded").exists())
+
+    def test_preview_keeps_terminal_controls_out_of_displayed_paths(self) -> None:
+        for name in ("literal\\033", "escape\x1b[2J", "name\u202e"):
+            with self.subTest(name=name):
+                result = self.install(self.root / name, check=True)
+                text = result.stdout + result.stderr
+                self.assertNotIn("\x1b", text)
+                self.assertNotIn("\u202e", text)
+                self.assertFalse((self.root / name).exists())
+                self.assertFalse((self.root / "downloaded").exists())
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS ACL semantics")
     def test_macos_acl_hidden_by_extended_attributes_is_refused(self) -> None:
         subprocess.run(
@@ -399,6 +452,18 @@ class DesktopAssetTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop integration")
 class LinuxDesktopInstallerTests(ReleaseInstallerTests):
+    def test_invalid_physical_launcher_path_is_refused_before_install(self) -> None:
+        physical = self.root / "a=b"
+        physical.mkdir()
+        link = self.root / "valid"
+        link.symlink_to(physical, target_is_directory=True)
+        for check in (True, False):
+            result = self.install(link, check=check)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("cannot contain control characters or '='", result.stderr)
+            self.assertFalse((physical / "bin").exists())
+            self.assertFalse((self.root / "downloaded").exists())
+
     def desktop_path(self) -> Path:
         return self.data_home / "applications" / "noter.desktop"
 

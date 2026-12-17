@@ -41,6 +41,10 @@ Amber Screen, Omarchy colors on Linux, and local theme files.
 Download [v0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
 for Windows, macOS, or Linux, or verify and install with the release script:
 
+Before updating on Windows, move any existing `noter.exe.old` backup to a
+private location if `noter.exe` is also present. The tagged installer can
+replace that backup. See the [installation guide](docs/INSTALLATION.md#standalone-binary-install).
+
 Windows (PowerShell):
 
 ```powershell

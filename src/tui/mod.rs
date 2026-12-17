@@ -3147,8 +3147,8 @@ fn handle_paste(session: &mut TuiSession, pasted: &str) {
     if session.show_help {
         return;
     }
-    // A prompt takes one line; its Enter key must stay a deliberate press.
-    // Terminals send pasted line breaks as CR, LF, or both.
+    // Find and Go to Line take the first line. Save As must reject the
+    // entire paste when splitting it would change the requested destination.
     let first_line = pasted.split(['\r', '\n']).next().unwrap_or_default();
     match session.prompt {
         PromptMode::None => {
@@ -3156,14 +3156,10 @@ fn handle_paste(session: &mut TuiSession, pasted: &str) {
             session.paste_text(pasted);
         }
         PromptMode::SaveAs => {
-            if first_line.chars().any(char::is_control) {
+            if pasted.chars().any(char::is_control) {
                 session.prompt_rejection = Some("Control character in path");
             } else {
-                extend_prompt(
-                    session,
-                    first_line.chars(),
-                    MAX_SAVE_RECOVERY_DESTINATION_BYTES,
-                );
+                extend_prompt(session, pasted.chars(), MAX_SAVE_RECOVERY_DESTINATION_BYTES);
             }
         }
         PromptMode::Find => extend_prompt(
@@ -5538,10 +5534,22 @@ mod tests {
     fn pasted_path_with_a_control_cannot_silently_change_destination() {
         let mut session = untitled();
         key(&mut session, TuiKey::Ctrl('o'));
-        handle_paste(&mut session, "name\u{1b}界.txt");
-        assert_eq!(session.prompt_rejection, Some("Control character in path"));
-        assert_eq!(session.submit_save_as(), SaveStep::AwaitingInput);
-        assert!(session.document.path().is_none());
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let prefix = directory.path().join("name");
+        for control in ["\u{1b}", "\r", "\n", "\r\n", "\t"] {
+            handle_paste(
+                &mut session,
+                &format!("{}{control}界.txt", prefix.display()),
+            );
+            assert_eq!(session.prompt_rejection, Some("Control character in path"));
+            assert_eq!(session.submit_save_as(), SaveStep::AwaitingInput);
+            key(&mut session, TuiKey::Enter);
+            assert_eq!(session.prompt, PromptMode::SaveAs);
+            assert!(session.document.path().is_none());
+            assert!(!prefix.exists());
+            key(&mut session, TuiKey::Ctrl('u'));
+            assert!(session.prompt_rejection.is_none());
+        }
     }
 
     #[test]
