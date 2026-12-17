@@ -26,7 +26,7 @@ EOF
 }
 
 fail() {
-    echo "noter installer: $*" >&2
+    printf 'noter installer: %s\n' "$*" >&2
     exit 1
 }
 
@@ -66,9 +66,9 @@ newest_release_tag() {
 
 download_to_stdout() {
     if command -v curl >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -fsSL "$1"
+        curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget --https-only -qO- "$1"
+        wget --no-config --https-only -qO- "$1"
     else
         fail "curl or wget is required to download Noter."
     fi
@@ -98,56 +98,88 @@ path_hint() {
 # A private stage is only private if no other user can replace its directory
 # or an ancestor while the installer copies and executes it. Check the
 # requested spelling before resolving links as well as the resolved path.
-trusted_install_directory() {
+refuse_directory() {
+    # A path can include terminal controls. Keep diagnostics on one line.
+    shown=$(printf '%s' "$1" | LC_ALL=C tr -c '[:print:]' '?')
+    fail "install directory '$shown' $2. Choose a private $3."
+}
+
+trusted_install_directory() (
+    hint=$2
     current_uid=$(id -u)
     platform=$(uname -s)
     directory=$1
     while :; do
         case "$platform" in
-            Darwin) metadata=$(stat -L -f '%u %Lp' "$directory" 2>/dev/null) || fail "cannot inspect install directory permissions." ;;
-            *) metadata=$(stat -L -c '%u %a' "$directory" 2>/dev/null) || fail "cannot inspect install directory permissions." ;;
+            Darwin) metadata=$(stat -L -f '%u %Lp' "$directory" 2>/dev/null) || refuse_directory "$directory" "cannot be inspected" "$hint" ;;
+            *) metadata=$(stat -L -c '%u %a' "$directory" 2>/dev/null) || refuse_directory "$directory" "cannot be inspected" "$hint" ;;
         esac
         set -- $metadata
         owner=$1
         mode=$2
         case "$owner:$mode" in
-            *[!0-9:]* | :* | *:) fail "cannot inspect install directory permissions." ;;
+            *[!0-9:]* | :* | *:) refuse_directory "$directory" "cannot be inspected" "$hint" ;;
         esac
         [ "$owner" = "$current_uid" ] || [ "$owner" = 0 ] ||
-            fail "install directory is owned by another user."
+            refuse_directory "$directory" "is owned by another user" "$hint"
         if [ "$platform" = Darwin ]; then
             listing=$(LC_ALL=C ls -Llde "$directory" 2>/dev/null) ||
-                fail "cannot inspect install directory permissions."
+                refuse_directory "$directory" "cannot be inspected" "$hint"
             acl_entries=$(printf '%s\n' "$listing" | sed '1d')
             if [ -n "$acl_entries" ] &&
                 printf '%s\n' "$acl_entries" | grep -v ' deny ' >/dev/null; then
-                fail "install directory has an unsupported access control list."
+                refuse_directory "$directory" "has an unsupported access control list" "$hint"
             fi
         fi
         # On Linux the stat group bits are the ACL mask, so a named ACL
         # cannot grant write when the group write bit is clear.
         permissions=$((0$mode))
         if [ "$((permissions & 022))" -ne 0 ]; then
-            fail "install directory is writable by another user."
+            refuse_directory "$directory" "is writable by another user" "$hint"
         fi
         [ "$directory" = / ] && break
         directory=$(dirname -- "$directory")
     done
+)
+
+# Check both spellings of the nearest existing ancestor before creating
+# anything. The write path repeats this check after a build or download.
+check_install_directory() {
+    existing_dir=$1
+    case "$existing_dir" in
+        /*) ;;
+        *) fail "install directories must be absolute. Check HOME or pass --root." ;;
+    esac
+    while [ ! -e "$existing_dir" ]; do
+        [ ! -L "$existing_dir" ] || refuse_directory "$existing_dir" "is a broken symbolic link" "$2"
+        existing_dir=$(dirname -- "$existing_dir")
+    done
+    [ -d "$existing_dir" ] || refuse_directory "$existing_dir" "is not a directory" "$2"
+    trusted_install_directory "$existing_dir" "$2"
+    physical=$(CDPATH='' cd -P -- "$existing_dir" 2>/dev/null && pwd -P) ||
+        refuse_directory "$existing_dir" "cannot be resolved" "$2"
+    if [ "$physical" != "$existing_dir" ]; then
+        trusted_install_directory "$physical" "$2"
+    fi
+}
+
+check_bin_dir() {
+    bin_dir=$install_root/bin
+    check_install_directory "$bin_dir" --root
+    assert_regular_destination "$bin_dir/noter" binary
+    if [ "$(uname -s)" = Linux ]; then
+        desktop_quote "$bin_dir/noter" >/dev/null ||
+            fail "Linux launcher executable paths cannot contain control characters or '='. Choose another install root."
+    fi
 }
 
 prepare_trusted_bin_dir() {
-    bin_dir=$install_root/bin
-    existing_dir=$bin_dir
-    while [ ! -e "$existing_dir" ]; do
-        [ ! -L "$existing_dir" ] || fail "install path contains a broken symbolic link."
-        existing_dir=$(dirname -- "$existing_dir")
-    done
-    [ -d "$existing_dir" ] || fail "install path contains a non-directory entry."
-    trusted_install_directory "$existing_dir"
+    check_bin_dir
     mkdir -p "$bin_dir"
     bin_dir=$(CDPATH='' cd -- "$bin_dir" 2>/dev/null && pwd -P) ||
         fail "cannot resolve the install directory."
-    trusted_install_directory "$bin_dir"
+    trusted_install_directory "$bin_dir" --root
+    assert_regular_destination "$bin_dir/noter" binary
 }
 
 # Reviewable copies live in packaging/linux. These heredocs are the bytes a
@@ -197,17 +229,15 @@ resolve_linux_data_home() {
 
 prepare_trusted_data_dir() {
     requested=$1
-    existing_dir=$requested
-    while [ ! -e "$existing_dir" ]; do
-        [ ! -L "$existing_dir" ] || fail "desktop install path contains a broken symbolic link."
-        existing_dir=$(dirname -- "$existing_dir")
-    done
-    [ -d "$existing_dir" ] || fail "desktop install path contains a non-directory entry."
-    trusted_install_directory "$existing_dir"
+    check_install_directory "$requested" XDG_DATA_HOME
+    if [ "$check_only" = true ]; then
+        resolved_data_dir=$requested
+        return
+    fi
     mkdir -p -- "$requested"
     resolved_data_dir=$(CDPATH='' cd -- "$requested" 2>/dev/null && pwd -P) ||
         fail "cannot resolve the desktop install directory."
-    trusted_install_directory "$resolved_data_dir"
+    trusted_install_directory "$resolved_data_dir" XDG_DATA_HOME
 }
 
 # Apply Desktop Entry string escaping after Exec argument escaping. env keeps
@@ -240,7 +270,8 @@ assert_regular_destination() {
     path=$1
     label=$2
     if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
-        fail "the $label destination is not a regular file."
+        shown=$(printf '%s' "$path" | LC_ALL=C tr -c '[:print:]' '?')
+        fail "the $label destination is not a regular file: '$shown'."
     fi
 }
 
@@ -283,14 +314,6 @@ install_linux_desktop() {
     resolve_linux_data_home
     apps_dir=$data_home/applications
     icon_dir=$data_home/icons/hicolor/scalable/apps
-    desktop_path=$apps_dir/noter.desktop
-    icon_path=$icon_dir/noter.svg
-    if [ "$check_only" = true ]; then
-        printf "Would install desktop entry '%s'.\n" "$desktop_path"
-        printf "Would install icon '%s'.\n" "$icon_path"
-        return 0
-    fi
-
     prepare_trusted_data_dir "$apps_dir"
     apps_dir=$resolved_data_dir
     prepare_trusted_data_dir "$icon_dir"
@@ -301,6 +324,11 @@ install_linux_desktop() {
     assert_regular_destination "$icon_path" "icon"
 
     quoted=$(desktop_quote "$binary") || fail "Linux launcher executable paths cannot contain control characters or '='. Choose another install root."
+    if [ "$check_only" = true ]; then
+        printf "Would install desktop entry '%s'.\n" "$desktop_path"
+        printf "Would install icon '%s'.\n" "$icon_path"
+        return 0
+    fi
     stage=$(mktemp "$apps_dir/.noter.desktop.XXXXXXXX") ||
         fail "cannot reserve a desktop entry stage."
     if ! write_desktop_entry "$stage" "$quoted"; then
@@ -585,6 +613,10 @@ main() {
         elif [ "$mode" = source ] && [ -n "${CARGO_HOME:-}" ]; then
             install_root=$CARGO_HOME
         elif [ -n "${HOME:-}" ]; then
+            case "$HOME" in
+                /*) ;;
+                *) fail "HOME must be an absolute path. Pass --root to choose an install directory." ;;
+            esac
             if [ "$mode" = source ]; then
                 install_root=$HOME/.cargo
             else
@@ -610,6 +642,10 @@ main() {
         return
     fi
 
+    check_bin_dir
+    if [ "$check_only" = true ]; then
+        printf "Would install binary '%s'.\n" "$bin_dir/noter"
+    fi
     if [ "$mode" = source ]; then
         install_from_source
     else

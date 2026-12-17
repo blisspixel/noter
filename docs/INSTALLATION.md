@@ -90,10 +90,19 @@ On macOS and Linux, a binary install refuses a requested or resolved
 destination with an ancestor owned by neither the installer nor root, writable
 by other users, or bearing an unsupported access-control list. A link
 inside a private directory may point to another private location. Use a private
-install root rather than a shared writable directory.
+install root in a private directory. Both source and binary installs check
+the nearest existing directory and its ancestors before building or
+downloading, then recheck at staging. A refusal names the directory to fix.
+For example, even a private folder under a shared writable `/tmp` fails
+this check. Choose a location under your private home directory with
+`--root`.
 
 On Windows, retrying after an interrupted binary replacement restores
 `noter.exe.old` if `noter.exe` is missing before another download or build.
+If both names exist, the installer and in-app updater refuse to overwrite
+the backup. Close Noter, check the installed version and move the backup
+somewhere private before retrying. If an update fails to restore the old
+version, inspect the reported backup path before making further changes.
 Uninstall also removes this retained executable.
 Source installs on all platforms build and verify a staged executable before
 replacing the installed binary. A failed build or verification leaves the
@@ -102,7 +111,11 @@ previous executable in place.
 `--uninstall` (`-Uninstall`) removes the binary, and on Windows its `PATH`
 entry when the directory is otherwise empty. Documents, settings, and recovery
 records are not touched. `--check` (`-Check`) validates the plan without
-installing.
+installing. On macOS and Linux, `--check` prints the binary destination
+and tests the existing path without creating missing folders. Linux also
+checks the desktop entry and icon paths. The preview cannot predict later
+permission changes or a full disk. Pass `--version` with `--binary` to
+preview a specific release without a network request.
 
 The checksum sidecar comes from the same release as the archive, so it proves
 the download arrived intact, not who built it. To verify provenance as well,
@@ -467,8 +480,10 @@ terminal). Installation is blocked in the window while a document has unsaved
 changes, and defers to Homebrew, the system package manager, or the Windows MSI
 when running from a managed install location. Confirmed installs download the
 matching archive and its `.sha256` sidecar over HTTPS TLS 1.2+, verify the
-SHA-256 digest before extraction, verify the staged binary's `--version`, and
-replace the executable atomically. Any cancellation or verification failure
+SHA-256 digest before extraction, and verify the staged binary's `--version`.
+Unix replaces the executable by rename. Windows moves the previous executable
+to a backup first and attempts to restore it if installation fails.
+Any cancellation or verification failure
 leaves the current installation unchanged. When a graphical display cannot open,
 `noter update` (without `--check` or `--install`) prints the local update status
 and exits without making any network request.

@@ -46,6 +46,8 @@ class ReleaseInstallerTests(unittest.TestCase):
         mock_curl.write_text(
             "#!/usr/bin/env python3\n"
             "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['TEST_DOWNLOAD']).touch()\n"
+            "assert sys.argv[1:6] == ['-q', '--proto', '=https', '--proto-redir', '=https']\n"
             "if os.environ.get('TEST_POISON_STAGE') == '1' and not sys.argv[-1].endswith('.sha256'):\n"
             "    stage = pathlib.Path(os.environ['TEST_BIN_DIR']) / f'.noter.install.{os.getppid()}'\n"
             "    stage.symlink_to(os.environ['TEST_VICTIM'])\n"
@@ -62,10 +64,13 @@ class ReleaseInstallerTests(unittest.TestCase):
             TEST_ARCHIVE=str(archive),
             TEST_SIDECAR=str(sidecar),
             TEST_BIN_DIR=str(self.bin_dir),
+            TEST_DOWNLOAD=str(self.root / "downloaded"),
             XDG_DATA_HOME=str(self.data_home),
         )
 
-    def install(self, root: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def install(
+        self, root: Path | None = None, *, check: bool = False
+    ) -> subprocess.CompletedProcess[str]:
         installer = Path(__file__).with_name("install.sh")
         process = subprocess.Popen(
             [
@@ -76,6 +81,7 @@ class ReleaseInstallerTests(unittest.TestCase):
                 "0.1.0-beta.1",
                 "--root",
                 str(self.bin_dir.parent if root is None else root),
+                *(["--check"] if check else []),
             ],
             cwd=self.root,
             env=self.environment,
@@ -115,6 +121,67 @@ class ReleaseInstallerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("writable by another user", result.stderr)
                 self.assertFalse((self.bin_dir / "noter").exists())
+
+    def test_preflight_rejects_shared_ancestors_before_download_or_creation(
+        self,
+    ) -> None:
+        shared = self.root / "shared space"
+        private = shared / "private"
+        private.mkdir(parents=True)
+        shared.chmod(0o1777)
+        link = self.root / "redirect"
+        link.symlink_to(private, target_is_directory=True)
+        for root in (private / "missing", link / "missing"):
+            with self.subTest(root=root):
+                plan = self.install(root, check=True)
+                actual = self.install(root)
+                self.assertNotEqual(plan.returncode, 0)
+                self.assertEqual(actual.returncode, plan.returncode)
+                self.assertEqual(actual.stderr, plan.stderr)
+                self.assertIn(str(shared), plan.stderr)
+                self.assertIn("writable by another user", plan.stderr)
+                self.assertIn("--root", plan.stderr)
+                self.assertFalse(root.exists())
+                self.assertFalse((self.root / "downloaded").exists())
+
+    def test_check_names_missing_binary_without_writing_or_downloading(self) -> None:
+        root = self.root / "new root"
+        plan = self.install(root, check=True)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(str(root / "bin" / "noter"), plan.stdout)
+        self.assertFalse(root.exists())
+        self.assertFalse((self.root / "downloaded").exists())
+
+    def test_binary_directory_is_refused_before_downloading(self) -> None:
+        destination = self.bin_dir / "noter"
+        destination.mkdir()
+        for check in (True, False):
+            result = self.install(check=check)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(destination), result.stderr)
+            self.assertFalse((self.root / "downloaded").exists())
+
+    def test_relative_home_cannot_loop_while_looking_for_a_trusted_parent(self) -> None:
+        self.environment.pop("CARGO_INSTALL_ROOT", None)
+        result = subprocess.run(
+            [
+                "sh",
+                str(Path(__file__).with_name("install.sh")),
+                "--binary",
+                "--version",
+                "0.1.0-beta.1",
+                "--check",
+            ],
+            cwd=self.root,
+            env={**self.environment, "HOME": "relative"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HOME must be an absolute path", result.stderr)
+        self.assertFalse((self.root / "downloaded").exists())
 
     def test_requested_symlink_in_writable_ancestor_is_refused(self) -> None:
         shared = self.root / "shared"
@@ -198,6 +265,10 @@ class SourceInstallerTests(unittest.TestCase):
         self.cargo_root_log = self.root / "cargo-root"
         mock_bin = self.root / "mock-bin"
         mock_bin.mkdir()
+        # A regression in source/binary selection must never contact GitHub.
+        curl = mock_bin / "curl"
+        curl.write_text("#!/bin/sh\nexit 1\n")
+        curl.chmod(0o755)
         cargo = mock_bin / "cargo"
         cargo.write_text(
             "#!/bin/sh\n"
@@ -227,7 +298,7 @@ class SourceInstallerTests(unittest.TestCase):
             XDG_DATA_HOME=str(self.data_home),
         )
 
-    def install(self) -> subprocess.CompletedProcess[str]:
+    def install(self, *, check: bool = False) -> subprocess.CompletedProcess[str]:
         installer = Path(__file__).with_name("install.sh")
         return subprocess.run(
             [
@@ -237,6 +308,7 @@ class SourceInstallerTests(unittest.TestCase):
                 str(self.source),
                 "--root",
                 str(self.install_root),
+                *(["--check"] if check else []),
             ],
             cwd=self.root,
             env=self.environment,
@@ -245,6 +317,15 @@ class SourceInstallerTests(unittest.TestCase):
             timeout=30,
             check=False,
         )
+
+    def test_source_preflight_precedes_build_and_keeps_previous_binary(self) -> None:
+        self.bin_dir.chmod(0o777)
+        for check in (True, False):
+            result = self.install(check=check)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(str(self.bin_dir), result.stderr)
+            self.assertFalse(self.cargo_root_log.exists())
+            self.assertEqual(self.installed.read_text(), "last working binary")
 
     def test_bad_staged_version_preserves_previous_executable(self) -> None:
         self.built.write_text("#!/bin/sh\nprintf 'noter wrong-version\\n'\n")
@@ -488,6 +569,10 @@ class LinuxDesktopInstallerTests(ReleaseInstallerTests):
         self,
     ) -> None:
         self.data_home.chmod(0o777)
+        plan = self.install(check=True)
+        self.assertNotEqual(plan.returncode, 0)
+        self.assertIn(str(self.data_home), plan.stderr)
+        self.assertFalse((self.bin_dir / "noter").exists())
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("writable by another user", result.stderr)
