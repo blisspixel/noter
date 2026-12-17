@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import struct
 import zlib
@@ -188,11 +189,32 @@ def png_dimensions(path: Path) -> tuple[int, int]:
     return dimensions
 
 
+def screenshot_reference_errors(readme: str, themes: str) -> list[str]:
+    """Keep the default view in the README and the complete set within one click."""
+
+    errors = []
+    images = re.findall(r"!\[[^\]\n]+\]\(([^)\n]+)\)", readme)
+    local_images = [path for path in images if not path.startswith("https://")]
+    if "docs/assets/noter-dark.png" not in local_images or len(local_images) > 2:
+        errors.append("README.md must show Dark and at most one other screenshot")
+    if "](docs/THEMES.md#screenshots)" not in readme or "## Screenshots" not in themes:
+        errors.append("README.md must link to the theme screenshots")
+    gallery = re.findall(r"!\[[^\]\n]+\]\(([^)\n]+)\)", themes)
+    for path in SCREENSHOTS:
+        if (
+            path.as_posix() not in local_images
+            and path.relative_to("docs").as_posix() not in gallery
+        ):
+            errors.append(f"missing screenshot reference: {path.as_posix()}")
+    return errors
+
+
 def validate(*, check_hashes: bool = True, check_source_freshness: bool = True) -> None:
-    """Require complete approved screenshots, dimensions, and README references."""
+    """Require complete approved screenshots, dimensions, and document references."""
 
     readme = (REPOSITORY_ROOT / "README.md").read_text(encoding="utf-8")
-    failures: list[str] = []
+    themes = (REPOSITORY_ROOT / "docs/THEMES.md").read_text(encoding="utf-8")
+    failures = screenshot_reference_errors(readme, themes)
     if check_source_freshness:
         try:
             source_digest = screenshot_source_digest()
@@ -226,8 +248,6 @@ def validate(*, check_hashes: bool = True, check_source_freshness: bool = True) 
                 failures.append(
                     f"{relative_path.as_posix()} does not match its approved SHA-256"
                 )
-        if relative_path.as_posix() not in readme:
-            failures.append(f"README.md does not reference {relative_path.as_posix()}")
 
     if failures:
         raise SystemExit("\n".join(failures))

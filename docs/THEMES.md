@@ -7,6 +7,24 @@
 theme files (`<config dir>/noter/themes/<slug>.toml`), and the offline
 `noter theme list` / `noter theme check FILE` commands are implemented.
 
+## Screenshots
+
+These views show the [same Markdown file](assets/noter-demo.md) as the
+[default Dark theme](../README.md). Switch to Text Mode to see the exact
+source, including the Markdown delimiters.
+
+### Light in Markdown Mode
+
+![Noter editing Markdown in the Light theme](assets/noter-light.png)
+
+### Light in Text Mode
+
+![Noter showing exact Markdown source in Text Mode](assets/noter-light-text.png)
+
+### Green Screen (CRT) in Markdown Mode
+
+![Noter editing Markdown in the Green Screen CRT theme](assets/noter-green-screen.png)
+
 ## Principles
 
 Themes may change presentation, never document semantics or privacy behavior.
