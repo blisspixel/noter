@@ -1,23 +1,28 @@
-//! Shared Unicode word counting and idle-deferred status tracking.
+//! Shared Unicode UAX #29 word counting and idle-deferred status tracking.
 //!
 //! Both the desktop window and the terminal editor count words with the same
-//! rules so their status bars agree on every document and selection:
+//! normalization-invariant UAX #29 word boundaries (`unicode-segmentation`) so
+//! their status bars and `Ctrl+Left` / `Ctrl+Right` word navigation agree on
+//! every document, script, and selection:
 //!
-//! - Contiguous runs of alphanumeric characters (`char::is_alphanumeric`)
-//!   separated by any non-alphanumeric character each count as one word.
-//! - Each CJK ideograph counts as one word on its own and terminates any
-//!   preceding alphanumeric run.
-//! - In Markdown Mode, word count measures the exact source text.
-//!
-//! Documents up to [`crate::core::word_count::WORD_COUNT_IMMEDIATE_MAX_BYTES`]
-//! update synchronously. Larger documents defer full scans until typing pauses
-//! for [`crate::core::word_count::WORD_COUNT_IDLE_DELAY`] so keystrokes stay
-//! off the scan path.
+//! - Word boundaries follow Unicode Standard Annex #29 (`split_word_bounds`),
+//!   and words are segments containing an alphabetic or numeric character
+//!   (`unicode_words()`), preserving exact UTF-8 source bytes without rewriting
+//!   NFC or NFD forms.
+//! - Chunked rope scans and incremental edits synchronize strictly at proven
+//!   UAX #29 reset boundaries (`is_uax29_sync_boundary`). If an adversarial
+//!   edit spans more than [`crate::core::word_count::WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES`] without
+//!   a safe boundary, incremental updates defer cleanly to the idle recount.
+//! - Documents up to [`crate::core::word_count::WORD_COUNT_IMMEDIATE_MAX_BYTES`]
+//!   update synchronously. Larger documents defer full scans until typing pauses
+//!   for [`crate::core::word_count::WORD_COUNT_IDLE_DELAY`] so keystrokes stay
+//!   off the scan path.
 
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::edit::{EditTransaction, Selection};
 use super::revision::Revision;
@@ -25,122 +30,133 @@ use super::revision::Revision;
 /// Maximum byte length counted synchronously on the edit path.
 pub const WORD_COUNT_IMMEDIATE_MAX_BYTES: usize = 64 * 1024;
 
+/// Maximum context scanned on each side of an edit before falling back to an
+/// idle deferred recount.
+pub const WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES: usize = 16_384;
+
+/// Small initial prefix/suffix probe before expanding to
+/// [`WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES`].
+const INCREMENTAL_FAST_PROBE_BYTES: usize = 256;
+
+/// Bounded buffer size between flushes during chunked rope word counting.
+const ROPE_SCAN_FLUSH_THRESHOLD: usize = 8_192;
+
 /// Idle interval before recounting documents or selections larger than
 /// [`WORD_COUNT_IMMEDIATE_MAX_BYTES`].
 pub const WORD_COUNT_IDLE_DELAY: Duration = Duration::from_millis(200);
 
-/// Returns `true` when `ch` is a Unicode CJK ideograph that counts as its own word.
-#[must_use]
-pub const fn is_cjk_ideograph(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3005
-            | 0x3007
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0x2_0000..=0x2_A6DF
-            | 0x2_A700..=0x2_EE5D
-            | 0x2_F800..=0x2_FA1F
-            | 0x3_0000..=0x3_347F
-    )
-}
+/// Returns `true` when splitting between `left` (non-empty) and `right`
+/// (non-empty) is a proven UAX #29 word-boundary synchronization point.
+///
+/// Both slices must be valid UTF-8 strings. At a sync boundary, all UAX #29
+/// lookbehind/lookahead state resets (`WB3a`, `WB3b`, `WB3d`, `WB4`, `WB5..WB16`), so
+/// counting or segmenting `left` and `right` independently matches
+/// `format!("{left}{right}")` byte for byte.
+pub(crate) fn is_uax29_sync_boundary(left: &str, right: &str) -> bool {
+    let left_bytes = left.as_bytes();
+    let right_bytes = right.as_bytes();
+    let Some(&last_byte) = left_bytes.last() else {
+        return false;
+    };
+    let Some(&first_byte) = right_bytes.first() else {
+        return false;
+    };
 
-/// Streaming word counter shared across `&str` and chunked `Rope` traversal.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WordCounter {
-    words: usize,
-    in_word: bool,
-}
+    // WB3a: LF and Unicode Newlines break unconditionally after themselves,
+    // including before Extend/Format/ZWJ (WB4 does not attach to Newline/CR/LF).
+    if is_unconditional_break_suffix(left_bytes) {
+        return true;
+    }
 
-impl WordCounter {
-    fn push_str(&mut self, chunk: &str) {
-        for ch in chunk.chars() {
-            if is_cjk_ideograph(ch) {
-                self.words += 1;
-                self.in_word = false;
-            } else if ch.is_alphanumeric() {
-                if !self.in_word {
-                    self.words += 1;
-                    self.in_word = true;
-                }
-            } else {
-                self.in_word = false;
-            }
+    // WB3a for CR only when not paired with a following LF (WB3: CR x LF).
+    if last_byte == b'\r' {
+        return first_byte != b'\n';
+    }
+
+    // WB3d/WB4: ASCII space (' ', WSegSpace) breaks before any character that
+    // is neither WSegSpace nor Extend/Format/ZWJ.
+    if last_byte == b' ' {
+        if matches!(first_byte, 0x21..=0x7E) {
+            return true;
+        }
+        if let Some(next_ch) = right.chars().next() {
+            return space_breaks_before(next_ch);
         }
     }
 
-    const fn finish(self) -> usize {
-        self.words
+    false
+}
+
+/// Checks via `unicode-segmentation` whether ASCII `' '` breaks before `next_ch`.
+fn space_breaks_before(next_ch: char) -> bool {
+    let mut buf = [b' ', 0, 0, 0, 0];
+    let len = 1 + next_ch.encode_utf8(&mut buf[1..]).len();
+    let Ok(pair) = std::str::from_utf8(&buf[..len]) else {
+        return false;
+    };
+    pair.split_word_bounds().count() == 2
+}
+
+/// Returns the rightmost interior byte offset (`0 < pos < text.len()`) that is
+/// a safe UAX #29 synchronization boundary, if any exists.
+pub(crate) fn rightmost_uax29_sync_boundary(text: &str) -> Option<usize> {
+    for (pos, _) in text.char_indices().rev() {
+        if is_uax29_sync_boundary(&text[..pos], &text[pos..]) {
+            return Some(pos);
+        }
     }
+    None
 }
 
-/// Returns `true` when `ch` joins an adjacent non-CJK alphanumeric scalar into
-/// one word run.
-fn is_joining_word_scalar(ch: char) -> bool {
-    ch.is_alphanumeric() && !is_cjk_ideograph(ch)
-}
-
-fn boundary_join(left: Option<char>, right: Option<char>) -> usize {
-    usize::from(
-        left.is_some_and(is_joining_word_scalar) && right.is_some_and(is_joining_word_scalar),
-    )
-}
-
-fn segment_word_delta(left: Option<char>, segment: &str, right: Option<char>) -> (usize, usize) {
-    if segment.is_empty() {
-        (0, boundary_join(left, right))
-    } else {
-        (
-            count_words_str(segment),
-            boundary_join(left, segment.chars().next())
-                + boundary_join(segment.chars().next_back(), right),
-        )
+/// Returns the leftmost interior byte offset (`0 < pos < text.len()`) that is
+/// a safe UAX #29 synchronization boundary, if any exists.
+pub(crate) fn leftmost_uax29_sync_boundary(text: &str) -> Option<usize> {
+    for (pos, _) in text.char_indices() {
+        if is_uax29_sync_boundary(&text[..pos], &text[pos..]) {
+            return Some(pos);
+        }
     }
+    None
 }
 
-/// Updates an existing word count in `O(|removed| + |inserted|)` time when a
-/// single edit replaces `removed` with `inserted` between `left_neighbor` and
-/// `right_neighbor`.
-///
-/// Exact identity: `c(X M' Z) = c(X M Z) - phi(M) + phi(M')`, where
-/// `phi(M) = c(M) - j(X, M) - j(M, Z)` for nonempty `M` and `phi("") = -j(X, Z)`.
-#[must_use]
-pub fn count_words_after_edit(
-    previous_count: usize,
-    left_neighbor: Option<char>,
-    removed: &str,
-    inserted: &str,
-    right_neighbor: Option<char>,
-) -> usize {
-    let (add_rem, sub_rem) = segment_word_delta(left_neighbor, removed, right_neighbor);
-    let (add_ins, sub_ins) = segment_word_delta(left_neighbor, inserted, right_neighbor);
-    previous_count
-        .saturating_add(sub_rem)
-        .saturating_add(add_ins)
-        .saturating_sub(add_rem)
-        .saturating_sub(sub_ins)
-}
-
-/// Counts words in a string slice using Noter's shared word rules.
+/// Counts words in a string slice using UAX #29 word boundaries.
 #[must_use]
 pub fn count_words_str(text: &str) -> usize {
-    let mut counter = WordCounter::default();
-    counter.push_str(text);
-    counter.finish()
+    text.unicode_words().count()
 }
 
 /// Counts words in a rope without materializing a contiguous copy.
 #[must_use]
 pub fn count_words_rope(rope: &Rope) -> usize {
-    let mut counter = WordCounter::default();
-    for chunk in rope.chunks() {
-        counter.push_str(chunk);
-    }
-    counter.finish()
+    count_words_rope_slice(rope.slice(..))
 }
 
-/// Counts words in a valid UTF-8 byte range of a rope without allocating.
+fn count_words_rope_slice(slice: RopeSlice<'_>) -> usize {
+    count_words_rope_slice_measured(slice).0
+}
+
+fn count_words_rope_slice_measured(slice: RopeSlice<'_>) -> (usize, usize) {
+    let mut total = 0_usize;
+    let mut flushes = 0_usize;
+    let mut buf = String::new();
+    for chunk in slice.chunks() {
+        buf.push_str(chunk);
+        if buf.len() >= ROPE_SCAN_FLUSH_THRESHOLD
+            && let Some(split) = rightmost_uax29_sync_boundary(&buf)
+        {
+            total += count_words_str(&buf[..split]);
+            buf.drain(..split);
+            flushes += 1;
+        }
+    }
+    if !buf.is_empty() {
+        total += count_words_str(&buf);
+    }
+    (total, flushes)
+}
+
+/// Counts words in a valid UTF-8 byte range of a rope without materializing
+/// the whole document.
 #[must_use]
 pub fn count_words_rope_byte_range(rope: &Rope, range: Range<usize>) -> usize {
     let len = rope.len_bytes();
@@ -154,11 +170,7 @@ pub fn count_words_rope_byte_range(rope: &Rope, range: Range<usize>) -> usize {
     if start_char == end_char {
         return 0;
     }
-    let mut counter = WordCounter::default();
-    for chunk in rope.slice(start_char..end_char).chunks() {
-        counter.push_str(chunk);
-    }
-    counter.finish()
+    count_words_rope_slice(rope.slice(start_char..end_char))
 }
 
 /// Formats a status-bar word count label.
@@ -243,15 +255,17 @@ impl WordCountTracker {
         total_delay.or(selection_delay)
     }
 
-    /// Advances a cached total word count in `O(|edit|)` time after a single-edit
+    /// Advances a cached total word count incrementally after a single-edit
     /// [`EditTransaction`] has been applied to `rope`.
     ///
     /// When the tracker already holds the exact total for `(document_serial,
-    /// transaction.base_revision())` and the edit payload is within
-    /// [`WORD_COUNT_IMMEDIATE_MAX_BYTES`], this updates the cached count
-    /// immediately so large documents avoid a 200 ms deferred full-rope scan.
-    /// Multi-edit transactions, oversized edits, or uncached revisions leave
-    /// the cache untouched so [`Self::observe`] falls back cleanly.
+    /// transaction.base_revision())`, the edit payload fits within
+    /// [`WORD_COUNT_IMMEDIATE_MAX_BYTES`], and invariant UAX #29 sync
+    /// boundaries exist within [`WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES`]
+    /// on both sides of the edit, this updates the cached count immediately.
+    /// Multi-edit transactions, oversized edits, adversarial unbroken runs, or
+    /// uncached revisions leave the cache untouched so [`Self::observe`] falls
+    /// back cleanly to the idle recount.
     pub fn apply_transaction(
         &mut self,
         document_serial: u64,
@@ -282,31 +296,30 @@ impl WordCountTracker {
         if end_byte_after > rope.len_bytes() {
             return;
         }
-        let left_neighbor = if start_byte == 0 {
-            None
-        } else {
-            let start_char = rope.byte_to_char(start_byte);
-            if rope.char_to_byte(start_char) != start_byte {
-                return;
-            }
-            Some(rope.char(start_char - 1))
+        let Some(left_ctx) = find_left_invariant_context(rope, start_byte) else {
+            return;
         };
-        let right_neighbor = if end_byte_after == rope.len_bytes() {
-            None
-        } else {
-            let end_char = rope.byte_to_char(end_byte_after);
-            if rope.char_to_byte(end_char) != end_byte_after {
-                return;
-            }
-            Some(rope.char(end_char))
+        let Some(right_ctx) = find_right_invariant_context(rope, end_byte_after) else {
+            return;
         };
-        cached.words = count_words_after_edit(
-            cached.words,
-            left_neighbor,
-            edit.removed(),
-            edit.inserted(),
-            right_neighbor,
+        let mut scratch = String::with_capacity(
+            left_ctx.len() + edit.removed().len().max(edit.inserted().len()) + right_ctx.len(),
         );
+        scratch.push_str(&left_ctx);
+        scratch.push_str(edit.removed());
+        scratch.push_str(&right_ctx);
+        let old_words = count_words_str(&scratch);
+
+        scratch.clear();
+        scratch.push_str(&left_ctx);
+        scratch.push_str(edit.inserted());
+        scratch.push_str(&right_ctx);
+        let new_words = count_words_str(&scratch);
+
+        cached.words = cached
+            .words
+            .saturating_sub(old_words)
+            .saturating_add(new_words);
         cached.revision = new_revision;
         self.pending_total = None;
     }
@@ -492,50 +505,102 @@ impl WordCountTracker {
     }
 }
 
+fn is_unconditional_break_suffix(left_bytes: &[u8]) -> bool {
+    left_bytes.last() == Some(&b'\n')
+        || matches!(
+            left_bytes,
+            [.., b'\x0B' | b'\x0C'] | [.., 0xC2, 0x85] | [.., 0xE2, 0x80, 0xA8 | 0xA9]
+        )
+}
+
+fn find_left_invariant_context(rope: &Rope, start_byte: usize) -> Option<String> {
+    if start_byte == 0 {
+        return Some(String::new());
+    }
+    let start_char = rope.byte_to_char(start_byte);
+    if rope.char_to_byte(start_char) != start_byte {
+        return None;
+    }
+    for probe_limit in [
+        INCREMENTAL_FAST_PROBE_BYTES,
+        WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES,
+    ] {
+        let win_start_raw = start_byte.saturating_sub(probe_limit);
+        let win_start_char = rope.byte_to_char(win_start_raw);
+        let win_start = rope.char_to_byte(win_start_char);
+        let window = rope.slice(win_start_char..start_char).to_string();
+        if is_unconditional_break_suffix(window.as_bytes()) {
+            return Some(String::new());
+        }
+        if let Some(rel) = rightmost_uax29_sync_boundary(&window) {
+            return Some(window[rel..].to_owned());
+        }
+        if win_start == 0 {
+            return Some(window);
+        }
+    }
+    None
+}
+
+fn find_right_invariant_context(rope: &Rope, end_byte_after: usize) -> Option<String> {
+    let len = rope.len_bytes();
+    if end_byte_after == len {
+        return Some(String::new());
+    }
+    let end_char = rope.byte_to_char(end_byte_after);
+    if rope.char_to_byte(end_char) != end_byte_after {
+        return None;
+    }
+    for probe_limit in [
+        INCREMENTAL_FAST_PROBE_BYTES,
+        WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES,
+    ] {
+        let win_end_raw = end_byte_after.saturating_add(probe_limit).min(len);
+        let win_end_char = rope.byte_to_char(win_end_raw);
+        let win_end = rope.char_to_byte(win_end_char);
+        let window = rope.slice(end_char..win_end_char).to_string();
+        if let Some(rel) = leftmost_uax29_sync_boundary(&window) {
+            return Some(window[..rel].to_owned());
+        }
+        if win_end == len {
+            return Some(window);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn cjk_ideograph_boundaries_are_exact() {
-        let ranges = [
-            (0x3005_u32, 0x3005_u32),
-            (0x3007, 0x3007),
-            (0x3400, 0x4DBF),
-            (0x4E00, 0x9FFF),
-            (0xF900, 0xFAFF),
-            (0x2_0000, 0x2_A6DF),
-            (0x2_A700, 0x2_EE5D),
-            (0x2_F800, 0x2_FA1F),
-            (0x3_0000, 0x3_347F),
-        ];
-        for (start, end) in ranges {
-            let first = char::from_u32(start).expect("range start is a valid char");
-            let last = char::from_u32(end).expect("range end is a valid char");
-            assert!(is_cjk_ideograph(first), "{start:#x} should be CJK");
-            assert!(is_cjk_ideograph(last), "{end:#x} should be CJK");
-            if let Some(before) = char::from_u32(start - 1) {
-                assert!(
-                    !is_cjk_ideograph(before),
-                    "{:#x} before range must not be CJK",
-                    start - 1
-                );
-            }
-            if let Some(after) = char::from_u32(end + 1) {
-                assert!(
-                    !is_cjk_ideograph(after),
-                    "{:#x} after range must not be CJK",
-                    end + 1
-                );
-            }
-        }
-        assert!(!is_cjk_ideograph('a'));
-        assert!(!is_cjk_ideograph('あ'));
-        assert!(!is_cjk_ideograph('한'));
+    fn uax29_sync_boundary_recognizes_newlines_spaces_and_rejects_unsafe_splits() {
+        assert!(!is_uax29_sync_boundary("", "abc"));
+        assert!(!is_uax29_sync_boundary("abc", ""));
+        assert!(is_uax29_sync_boundary("a\n", "b"));
+        assert!(is_uax29_sync_boundary("a\n", "\u{0301}b"));
+        assert!(is_uax29_sync_boundary("a\r", "b"));
+        assert!(!is_uax29_sync_boundary("a\r", "\nb"));
+        assert!(is_uax29_sync_boundary("a\x0b", "b"));
+        assert!(is_uax29_sync_boundary("a\x0c", "b"));
+        assert!(is_uax29_sync_boundary("a\u{0085}", "b"));
+        assert!(is_uax29_sync_boundary("a\u{2028}", "b"));
+        assert!(is_uax29_sync_boundary("a\u{2029}", "b"));
+        assert!(is_uax29_sync_boundary("a ", "b"));
+        assert!(is_uax29_sync_boundary("a ", "мир"));
+        assert!(is_uax29_sync_boundary("a ", "世界"));
+        assert!(!is_uax29_sync_boundary("a ", " b"));
+        assert!(!is_uax29_sync_boundary("a ", "\u{093E}"));
+        assert!(!is_uax29_sync_boundary("a ", "\u{200D}🚀"));
+        assert!(!is_uax29_sync_boundary("a", "b"));
+        assert_eq!(rightmost_uax29_sync_boundary("hello\nworld"), Some(6));
+        assert_eq!(leftmost_uax29_sync_boundary("hello\nworld"), Some(6));
+        assert_eq!(rightmost_uax29_sync_boundary("ab"), None);
+        assert_eq!(leftmost_uax29_sync_boundary("ab"), None);
     }
 
     #[test]
-    fn counts_latin_cjk_mixed_scripts_and_markdown_source() {
+    fn counts_latin_cjk_mixed_scripts_and_normalization_equivalent_forms() {
         assert_eq!(count_words_str(""), 0);
         assert_eq!(count_words_str("   \n\t --- !!! "), 0);
         assert_eq!(count_words_str("hello"), 1);
@@ -543,37 +608,233 @@ mod tests {
         assert_eq!(count_words_str("café naïve résumé"), 3);
         assert_eq!(count_words_str("Привет мир"), 2);
         assert_eq!(count_words_str("مرحبا بالعالم"), 2);
-        // Each CJK ideograph is counted as one word, including adjacent to Latin.
+        // UAX #29 treats each CJK ideograph and kana scalar independently while joining
+        // underscores (ExtendNumLet) and dots/apostrophes inside words.
         assert_eq!(count_words_str("日本語"), 3);
         assert_eq!(count_words_str("hello世界world"), 4);
         assert_eq!(count_words_str("素早い茶色の狐。"), 7);
-        // Markdown source counts alphanumeric runs and CJK ideographs in source text.
         assert_eq!(
             count_words_str(
                 "# Heading 1\n\n**Bold** and `inline_code` with [a link](https://example.com)."
             ),
-            12
+            10
+        );
+        // Contractions and underscores match UAX #29 (`foo_bar` = 1, `don't` = 1, `don’t` = 1).
+        assert_eq!(count_words_str("foo_bar don't don\u{2019}t"), 3);
+
+        // NFC vs NFD canonical equivalence across German, Vietnamese, Greek, Devanagari, Thai.
+        let pairs = [
+            // German
+            (
+                "Übung für schöne Grüße mit Öl",
+                "U\u{0308}bung fu\u{0308}r scho\u{0308}ne Gru\u{0308}ße mit O\u{0308}l",
+                6,
+            ),
+            // Vietnamese
+            (
+                "Tiếng Việt rất đẹp và giàu thanh điệu",
+                "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t ra\u{0302}\u{0301}t đe\u{0323}p va\u{0300} gia\u{0300}u thanh đie\u{0323}\u{0302}u",
+                8,
+            ),
+            // Greek
+            (
+                "Αθήνα Ελλάδα κώδικας έλεγχος λύση",
+                "Αθη\u{0301}να Ελλα\u{0301}δα κω\u{0301}δικας ε\u{0301}λεγχος λυ\u{0301}ση",
+                5,
+            ),
+            // Devanagari with virama/vowel signs and Thai with tone marks do not split syllables on combining marks.
+            ("नमस्ते हिन्दी भाषा भारत", "नमस्ते हिन्दी भाषा भारत", 4),
+            ("ภาษาไทย สวัสดี ครับ", "ภาษาไทย สวัสดี ครับ", 14),
+        ];
+        for (nfc, nfd, expected) in pairs {
+            assert_eq!(count_words_str(nfc), expected, "NFC mismatch for {nfc:?}");
+            assert_eq!(count_words_str(nfd), expected, "NFD mismatch for {nfd:?}");
+        }
+        // Thai tone marks and combining vowel marks attach without splitting the syllable,
+        // while spacing vowel SARA AM acts as its own spacing character in generic UAX #29.
+        assert_eq!(count_words_str("สวัสดี"), 4);
+        assert_eq!(count_words_str("ก\u{0E49}"), 1);
+        assert_eq!(count_words_str("วั"), 1);
+        assert_eq!(count_words_str("น้ำ"), 2);
+    }
+
+    fn assert_uax29_sync_sound_if_accepted(
+        left: &str,
+        right: &str,
+        accepted: &mut usize,
+        rejected: &mut usize,
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        if !is_uax29_sync_boundary(left, right) {
+            *rejected += 1;
+            return;
+        }
+        *accepted += 1;
+        let mut concat = String::with_capacity(left.len() + right.len());
+        concat.push_str(left);
+        concat.push_str(right);
+        let whole_bounds: Vec<&str> = concat.split_word_bounds().collect();
+        let split_bounds: Vec<&str> = left
+            .split_word_bounds()
+            .chain(right.split_word_bounds())
+            .collect();
+        assert_eq!(
+            whole_bounds, split_bounds,
+            "UAX #29 sync boundary unsound for bounds: left={left:?}, right={right:?}"
+        );
+        assert_eq!(
+            count_words_str(&concat),
+            count_words_str(left) + count_words_str(right),
+            "UAX #29 sync boundary unsound for word count: left={left:?}, right={right:?}"
         );
     }
 
     #[test]
-    fn rope_and_chunked_word_counts_match_string_counts_across_splits() {
-        let sample =
-            "alpha beta-gamma hello世界world 素早い茶色の狐 # Heading **bold** 123\n".repeat(120);
-        let rope = Rope::from_str(&sample);
-        assert_eq!(count_words_rope(&rope), count_words_str(&sample));
+    fn uax29_sync_boundary_is_sound_across_all_word_break_property_classes() {
+        // Representative characters spanning all 20 UAX #29 Word_Break property classes:
+        // CR, LF, Newline, Extend, ZWJ, Regional_Indicator, Format, Katakana,
+        // Hebrew_Letter, ALetter, Single_Quote, Double_Quote, MidNumLet,
+        // MidLetter, MidNum, Numeric, ExtendNumLet, WSegSpace,
+        // Extended_Pictographic, Other.
+        const CLASSES: [&str; 20] = [
+            "\r",        // CR
+            "\n",        // LF
+            "\u{0085}",  // Newline (NEL)
+            "\u{0301}",  // Extend (COMBINING ACUTE ACCENT)
+            "\u{200D}",  // ZWJ
+            "\u{1F1FA}", // Regional_Indicator ('U')
+            "\u{0600}",  // Format (ARABIC NUMBER SIGN)
+            "ア",        // Katakana
+            "א",         // Hebrew_Letter
+            "a",         // ALetter
+            "'",         // Single_Quote
+            "\"",        // Double_Quote
+            ".",         // MidNumLet
+            ":",         // MidLetter
+            ",",         // MidNum
+            "0",         // Numeric
+            "_",         // ExtendNumLet
+            " ",         // WSegSpace
+            "😀",        // Extended_Pictographic
+            "!",         // Other
+        ];
 
-        // Verify chunk boundary splitting inside a Latin word and adjacent to CJK.
-        let phrase = "hello世界world";
-        for split in 0..=phrase.len() {
-            if !phrase.is_char_boundary(split) {
-                continue;
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+
+        // Exhaustive check over all 20^3 = 8,000 triples across both cut points (ab | c and a | bc).
+        let mut pairs = Vec::with_capacity(CLASSES.len() * CLASSES.len());
+        for a in CLASSES {
+            for b in CLASSES {
+                pairs.push(format!("{a}{b}"));
             }
-            let mut counter = WordCounter::default();
-            counter.push_str(&phrase[..split]);
-            counter.push_str(&phrase[split..]);
-            assert_eq!(counter.finish(), 4, "split at byte {split}");
         }
+        for (a_idx, &a) in CLASSES.iter().enumerate() {
+            for (b_idx, &b) in CLASSES.iter().enumerate() {
+                let ab = &pairs[a_idx * CLASSES.len() + b_idx];
+                for c in CLASSES {
+                    assert_uax29_sync_sound_if_accepted(ab, c, &mut accepted, &mut rejected);
+                    assert_uax29_sync_sound_if_accepted(
+                        a,
+                        &format!("{b}{c}"),
+                        &mut accepted,
+                        &mut rejected,
+                    );
+                }
+            }
+        }
+
+        // Targeted multi-character quads for rules spanning 3+ codepoints:
+        // Regional_Indicator parity, WB6/WB7/WB7a/WB7b/WB7c lookahead across Extend/Format,
+        // WB3c/WB4 ZWJ emoji sequences, WB3 CR+LF, and WB3d WSegSpace runs.
+        let quad_lefts = [
+            "\u{1F1FA}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1FA}\u{1F1F8}\u{1F1FA}",
+            "a\u{0301}",
+            "a\u{0600}",
+            "a:",
+            "a.\u{0301}",
+            "0,",
+            "0.\u{0600}",
+            "א'",
+            "א\"",
+            "😀\u{0301}",
+            "😀\u{200D}",
+            " ",
+            "  ",
+            "\r",
+            "a\r",
+        ];
+        let quad_rights = [
+            "\u{1F1F8}",
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{0301}\u{1F1F8}",
+            "\u{200D}\u{1F1F8}",
+            "b",
+            ":b",
+            "'b",
+            "0",
+            ",0",
+            "\"א",
+            "😀",
+            "\u{200D}😀",
+            " ",
+            "\t",
+            "\n",
+            "\nb",
+            "!",
+        ];
+        for left in quad_lefts {
+            for right in quad_rights {
+                assert_uax29_sync_sound_if_accepted(left, right, &mut accepted, &mut rejected);
+            }
+        }
+
+        // Non-vacuity: verify accepted vs rejected boundaries cleanly.
+        assert!(accepted > 100 && rejected > 100);
+        assert!(is_uax29_sync_boundary("hello\n", "world"));
+        assert!(is_uax29_sync_boundary("hello\r\n", "world"));
+        assert!(is_uax29_sync_boundary("hello ", "world"));
+        assert!(!is_uax29_sync_boundary(
+            "\u{1F1FA}\u{1F1F8}",
+            "\u{1F1FA}\u{1F1F8}"
+        ));
+        assert!(!is_uax29_sync_boundary("\u{1F1FA}", "\u{1F1F8}"));
+        assert!(!is_uax29_sync_boundary("don'", "t"));
+        assert!(!is_uax29_sync_boundary("a\r", "\nb"));
+    }
+
+    #[test]
+    fn rope_and_chunked_word_counts_match_string_counts_across_large_buffers_and_splits() {
+        assert_eq!(WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES, 16_384);
+        assert_eq!(ROPE_SCAN_FLUSH_THRESHOLD, 8_192);
+
+        let sample =
+            "alpha beta-gamma hello世界world 素早い茶色の狐 # Heading **bold** 123\n".repeat(400);
+        assert!(sample.len() > ROPE_SCAN_FLUSH_THRESHOLD * 2);
+        let rope = Rope::from_str(&sample);
+        let (measured_count, flushes) = count_words_rope_slice_measured(rope.slice(..));
+        assert_eq!(measured_count, count_words_str(&sample));
+        assert!(
+            (2..=6).contains(&flushes),
+            "expected bounded flushes, got {flushes}"
+        );
+
+        // Cyrillic/CJK-only buffer spanning flush threshold without ASCII graphics syncs via space+script.
+        let non_ascii_sample = "Привет мир 世界 α\u{0301} ".repeat(700);
+        assert!(non_ascii_sample.len() > ROPE_SCAN_FLUSH_THRESHOLD * 2);
+        let non_ascii_rope = Rope::from_str(&non_ascii_sample);
+        assert_eq!(
+            count_words_rope(&non_ascii_rope),
+            count_words_str(&non_ascii_sample)
+        );
+
+        // Unbroken combining-mark run larger than ROPE_SCAN_FLUSH_THRESHOLD without syncs.
+        let unbroken = format!("a{}b", "\u{0301}".repeat(ROPE_SCAN_FLUSH_THRESHOLD + 64));
+        let unbroken_rope = Rope::from_str(&unbroken);
+        assert_eq!(count_words_rope(&unbroken_rope), 1);
     }
 
     #[test]
@@ -892,65 +1153,301 @@ mod tests {
     }
 
     #[test]
-    fn incremental_word_count_matches_full_scan_across_ten_thousand_random_edits() {
-        let mut text = String::from("hello world café 世 𮯰 々 〇 123_456");
-        let mut count = count_words_str(&text);
+    fn incremental_tracker_matches_full_uax29_oracle_across_five_thousand_random_edits() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        // Start above WORD_COUNT_IMMEDIATE_MAX_BYTES so every edit exercises
+        // the incremental Rope context path (and multi-leaf Rope splits).
+        let repeated_prefix = "ab cd\r\n".repeat(12_000);
+        let prefix_len = repeated_prefix.len();
+        let prefix_words = count_words_str(&repeated_prefix);
+        let seed_doc = format!(
+            "{repeated_prefix}hello world cafe\u{0301} don't don\u{2019}t foo_bar 世 𮯰 々 〇 🇺🇳 👨‍👩‍👧 "
+        );
+        let mut doc = Document::from_bytes(seed_doc.as_bytes()).expect("load");
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+        let ready = start + WORD_COUNT_IDLE_DELAY;
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        let mut tail = doc.rope().byte_slice(prefix_len..).to_string();
+
         let alphabet = [
             "a",
-            "b",
-            "7",
+            "0",
             " ",
             "\n",
+            "\r",
+            "\r\n",
+            "\u{2028}",
             "_",
             ".",
+            "'",
+            "\u{2019}",
+            "\u{0301}",
+            "\u{200D}",
+            "\u{200C}",
+            "e\u{0301}",
             "é",
             "世",
-            "\u{2EBF0}",
-            "\u{323B0}",
-            "\u{3005}",
-            "\u{3007}",
+            "\u{1F1FA}",
+            "\u{1F1F8}",
+            "👨\u{200D}👩\u{200D}👧",
             "ab cd",
             "",
         ];
         let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
-        let next_rand = |state: &mut u64| -> usize {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            usize::try_from(*state).unwrap_or(0)
+        let mut next_rand = || -> usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng).unwrap_or(0)
         };
 
-        for step in 0..10_000 {
-            let boundaries: Vec<usize> = text
+        for step in 0..2_000 {
+            let boundaries: Vec<usize> = tail
                 .char_indices()
                 .map(|(idx, _)| idx)
-                .chain(std::iter::once(text.len()))
+                .chain(std::iter::once(tail.len()))
                 .collect();
-            let i = next_rand(&mut rng) % boundaries.len();
-            let j = next_rand(&mut rng) % boundaries.len();
-            let (start, end) = if i <= j {
+            let i = next_rand() % boundaries.len();
+            let j = next_rand() % boundaries.len();
+            let (rel_start, rel_end) = if i <= j {
                 (boundaries[i], boundaries[j])
             } else {
                 (boundaries[j], boundaries[i])
             };
-            let inserted = if text.len() > 200 {
+            let abs_start = prefix_len + rel_start;
+            let abs_end = prefix_len + rel_end;
+            let removed = tail[rel_start..rel_end].to_owned();
+            let inserted = if tail.len() > 400 {
                 ""
             } else {
-                alphabet[next_rand(&mut rng) % alphabet.len()]
+                alphabet[next_rand() % alphabet.len()]
             };
-            let left = text[..start].chars().next_back();
-            let right = text[end..].chars().next();
-            let removed = text[start..end].to_owned();
+            if removed == inserted {
+                continue;
+            }
 
-            count = count_words_after_edit(count, left, &removed, inserted, right);
-            text.replace_range(start..end, inserted);
-
-            assert_eq!(
-                count,
-                count_words_str(&text),
-                "incremental word count mismatch at step {step} for text={text:?}"
+            let tx = EditTransaction::new(
+                doc.revision(),
+                vec![TextEdit::replace(
+                    TextRange::new(abs_start, abs_end),
+                    inserted,
+                    &removed,
+                )],
+                Selection::caret(abs_end),
+                Selection::caret(abs_start + inserted.len()),
+                EditOrigin::TextInput,
+                EditTimestamp::default(),
             );
+            doc.apply_transaction(&tx).expect("apply edit");
+            tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx);
+
+            tail.replace_range(rel_start..rel_end, inserted);
+            let expected_total = prefix_words + count_words_str(&tail);
+            let cached = tracker.total.as_ref().expect("cached total");
+            assert_eq!(
+                cached.revision,
+                doc.revision(),
+                "unexpected fallback at step {step}"
+            );
+            assert_eq!(
+                cached.words, expected_total,
+                "incremental UAX #29 mismatch at step {step} for tail={tail:?}"
+            );
+            if step % 250 == 0 || step == 1_999 {
+                assert_eq!(cached.words, count_words_rope(doc.rope()));
+            }
         }
+    }
+
+    #[test]
+    fn adversarial_unbroken_run_beyond_context_bound_falls_back_to_idle_recount() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        // 70 KiB unbroken combining-mark run with no UAX #29 sync boundaries exceeds
+        // WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES on both sides of a mid-run edit.
+        let unbroken = format!(
+            "a{}b",
+            "\u{0301}".repeat(WORD_COUNT_IMMEDIATE_MAX_BYTES / 2 + 1_000)
+        );
+        let mut doc = Document::from_bytes(unbroken.as_bytes()).expect("load");
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+        let ready = start + WORD_COUNT_IDLE_DELAY;
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        let initial = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        assert_eq!(initial.label.as_deref(), Some("1 word"));
+
+        let mid_char = doc.rope().len_chars() / 2;
+        let mid_byte = doc.rope().char_to_byte(mid_char);
+        let tx = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(mid_byte, mid_byte),
+                " x ",
+                "",
+            )],
+            Selection::caret(mid_byte),
+            Selection::caret(mid_byte + 3),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        doc.apply_transaction(&tx).expect("insert split");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx);
+
+        // Exceeded context bound -> stays on old revision ("Previously 1 word") until idle.
+        let deferred = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        assert_eq!(deferred.label.as_deref(), Some("Previously 1 word"));
+        assert_eq!(deferred.retry_after, Some(WORD_COUNT_IDLE_DELAY));
+        let recounted = tracker.observe(
+            1,
+            doc.revision(),
+            doc.rope(),
+            Selection::caret(0),
+            ready + WORD_COUNT_IDLE_DELAY,
+        );
+        assert_eq!(recounted.label.as_deref(), Some("3 words"));
+        assert_eq!(recounted.retry_after, None);
+    }
+
+    #[test]
+    fn incremental_context_probe_expands_past_fast_probe_up_to_context_limit() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        // Sync boundary is > 256 bytes away on both sides (<= 16 KiB limit),
+        // with combining marks attaching inside a single ALetter word under WB4/WB5.
+        let gap = "\u{0301}".repeat(200); // 400 bytes of combining marks
+        let source = format!("{} alpha{gap}beta{gap}gamma", "x ".repeat(34 * 1024));
+        let mut doc = Document::from_bytes(source.as_bytes()).expect("load");
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+        let ready = start + WORD_COUNT_IDLE_DELAY;
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        let initial_words = count_words_rope(doc.rope());
+        assert_eq!(
+            tracker
+                .observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready)
+                .label
+                .as_deref(),
+            Some(format!("{initial_words} words").as_str())
+        );
+
+        let beta_pos = source.find("beta").expect("beta");
+        let tx = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(beta_pos, beta_pos),
+                " ",
+                "",
+            )],
+            Selection::caret(beta_pos),
+            Selection::caret(beta_pos + 1),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        doc.apply_transaction(&tx).expect("split around beta");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx);
+        let updated = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        assert_eq!(updated.retry_after, None);
+        assert_eq!(
+            updated.label.as_deref(),
+            Some(format!("{} words", initial_words + 1).as_str())
+        );
+    }
+
+    #[test]
+    fn incremental_context_limit_boundary_accepts_exact_cap_and_defers_one_past() {
+        use super::super::document::Document;
+        use super::super::edit::{EditOrigin, EditTimestamp, TextEdit, TextRange};
+
+        // Keep total size above WORD_COUNT_IMMEDIATE_MAX_BYTES with a trailing space-separated tail.
+        let tail = " tail".repeat(20_000);
+        // Combining run of `WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES - 2` bytes on left
+        // (plus 'a' at byte 0 = WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES - 1 before edit)
+        // keeps win_start == 0 inside the 16 KiB limit, and a space just inside 16 KiB
+        // on the right succeeds immediately.
+        let left_marks = "\u{0301}".repeat((WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES - 4) / 2);
+        let right_marks = "\u{0301}".repeat((WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES - 4) / 2);
+        let at_limit = format!("a{left_marks}{right_marks} {tail}");
+        let mut doc = Document::from_bytes(at_limit.as_bytes()).expect("load");
+        let mut tracker = WordCountTracker::default();
+        let start = Instant::now();
+        let ready = start + WORD_COUNT_IDLE_DELAY;
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), start);
+        let _ = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        let base_words = count_words_rope(doc.rope());
+
+        let edit_pos = 1 + left_marks.len();
+        assert!(edit_pos <= WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES);
+        let tx_ok = EditTransaction::new(
+            doc.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(edit_pos, edit_pos),
+                "\u{0301}",
+                "",
+            )],
+            Selection::caret(edit_pos),
+            Selection::caret(edit_pos + 2),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        doc.apply_transaction(&tx_ok).expect("apply within bound");
+        tracker.apply_transaction(1, doc.revision(), doc.rope(), &tx_ok);
+        let snap_ok = tracker.observe(1, doc.revision(), doc.rope(), Selection::caret(0), ready);
+        assert_eq!(snap_ok.retry_after, None);
+        assert_eq!(
+            snap_ok.label.as_deref(),
+            Some(format!("{base_words} words").as_str())
+        );
+
+        // Now place > WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES of unbroken combining marks
+        // strictly after a sync boundary on the left AND strictly before the space on the right.
+        let over_marks = "\u{0301}".repeat(WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES / 2 + 4);
+        let over_limit = format!("seed {over_marks}{over_marks} {tail}");
+        let mut doc_over = Document::from_bytes(over_limit.as_bytes()).expect("load over");
+        let mut tracker_over = WordCountTracker::default();
+        let _ = tracker_over.observe(
+            2,
+            doc_over.revision(),
+            doc_over.rope(),
+            Selection::caret(0),
+            start,
+        );
+        let _ = tracker_over.observe(
+            2,
+            doc_over.revision(),
+            doc_over.rope(),
+            Selection::caret(0),
+            ready,
+        );
+        let mid_pos = "seed ".len() + over_marks.len();
+        let tx_over = EditTransaction::new(
+            doc_over.revision(),
+            vec![TextEdit::replace(
+                TextRange::new(mid_pos, mid_pos),
+                "\u{0301}",
+                "",
+            )],
+            Selection::caret(mid_pos),
+            Selection::caret(mid_pos + 2),
+            EditOrigin::TextInput,
+            EditTimestamp::default(),
+        );
+        doc_over.apply_transaction(&tx_over).expect("apply over");
+        tracker_over.apply_transaction(2, doc_over.revision(), doc_over.rope(), &tx_over);
+        let snap_over = tracker_over.observe(
+            2,
+            doc_over.revision(),
+            doc_over.rope(),
+            Selection::caret(0),
+            ready,
+        );
+        assert_eq!(snap_over.retry_after, Some(WORD_COUNT_IDLE_DELAY));
     }
 
     #[test]

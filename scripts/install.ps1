@@ -308,6 +308,39 @@ function Install-FromSource {
     Write-Output "Installed Noter $($noterPackage.version) at '$installedBinary'."
 }
 
+function Resolve-Sha256SidecarDigest {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$RawChecksum,
+        [Parameter(Mandatory)][string]$ArchiveName
+    )
+
+    $lines = @(
+        $RawChecksum -split "`r?`n" |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ -ne '' }
+    )
+    if ($lines.Count -ne 1) {
+        throw "Invalid checksum sidecar for $ArchiveName."
+    }
+
+    $checksumTokens = @($lines[0] -split '\s+' | Where-Object { $_ -ne '' })
+    if ($checksumTokens.Count -lt 1 -or $checksumTokens.Count -gt 2) {
+        throw "Invalid checksum sidecar for $ArchiveName."
+    }
+
+    $expectedHash = $checksumTokens[0].ToLowerInvariant()
+    if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+        throw "Invalid checksum sidecar for $ArchiveName."
+    }
+    if ($checksumTokens.Count -eq 2) {
+        $sidecarFile = $checksumTokens[1].TrimStart('*')
+        if ($sidecarFile -ne $ArchiveName) {
+            throw "Checksum sidecar filename mismatch for ${ArchiveName}: got '$sidecarFile'."
+        }
+    }
+    return $expectedHash
+}
+
 function Install-FromRelease {
     param(
         [Parameter(Mandatory)][string]$RequestedVersion,
@@ -349,17 +382,7 @@ function Install-FromRelease {
         # with a string argument splits on characters in Windows PowerShell 5.1
         # but on the whole string in PowerShell 7.
         $rawChecksum = [string](Get-Content -LiteralPath $tempChecksum -Raw)
-        $checksumTokens = @($rawChecksum.Trim() -split '\s+' | Where-Object { $_ -ne '' })
-        $expectedHash = if ($checksumTokens.Count -ge 1) { $checksumTokens[0].ToLowerInvariant() } else { '' }
-        if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
-            throw "Invalid checksum sidecar for $archiveName."
-        }
-        if ($checksumTokens.Count -ge 2) {
-            $sidecarFile = $checksumTokens[1].TrimStart('*')
-            if ($sidecarFile -ne $archiveName) {
-                throw "Checksum sidecar filename mismatch for ${archiveName}: got '$sidecarFile'."
-            }
-        }
+        $expectedHash = Resolve-Sha256SidecarDigest -RawChecksum $rawChecksum -ArchiveName $archiveName
         $actualHash = (Get-FileHash -LiteralPath $tempArchive -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualHash -ne $expectedHash) {
             throw "Checksum mismatch for ${archiveName}: expected $expectedHash, got $actualHash."

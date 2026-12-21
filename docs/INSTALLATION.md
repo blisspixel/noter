@@ -543,7 +543,15 @@ never fall back to building a mutable branch.
 ## Release verification matrix
 
 Release evidence must cover clean install, reinstall, upgrade, downgrade,
-rollback, and uninstall on Windows, Intel and Apple Silicon macOS, X11, and
-Wayland. It must also cover paths with spaces and non-ASCII characters,
-standard-user operation, interrupted and corrupted downloads, trust failures,
-retained documents and settings, and recovery after installation failure.
+rollback, and uninstall on Windows, Apple Silicon (`aarch64-apple-darwin`,
+including M1-class hardware, intended baseline), Intel macOS
+(`x86_64-apple-darwin`), X11, and Wayland. CI tests, docs, and macOS mutation
+shards run on GitHub `macos-latest` ARM64 runners, while release workflows build
+both `aarch64-apple-darwin` (`macos-15`) and `x86_64-apple-darwin`
+(`macos-15-intel`). The minimum supported macOS OS version floor and physical
+M1 hardware interactive qualification (VoiceOver, ProMotion/Retina scaling,
+native APFS save and recovery, and clean install/uninstall) remain pending
+until natively exercised. It must also cover paths with spaces and non-ASCII
+characters, standard-user operation, interrupted and corrupted downloads, trust
+failures, retained documents and settings, and recovery after installation
+failure.

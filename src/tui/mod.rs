@@ -590,73 +590,12 @@ impl TuiSession {
                 };
                 self.line_step(caret, delta)
             }
-            MoveUnit::Word => self.word_step(caret, direction),
+            MoveUnit::Word => noter::core::navigation::move_caret_rope_word(rope, caret, direction),
             MoveUnit::Document => match direction {
                 MoveDirection::Backward => 0,
                 MoveDirection::Forward => rope.len_bytes(),
             },
         };
-    }
-
-    /// Scans forward or backward by one word directly on the rope without allocating.
-    fn word_step(&self, caret: usize, direction: MoveDirection) -> usize {
-        let rope = self.document.rope();
-        let len = rope.len_bytes();
-        let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
-        match direction {
-            MoveDirection::Forward => {
-                if caret >= len {
-                    return len;
-                }
-                let start_char = rope.byte_to_char(caret);
-                let mut chars = rope.chars_at(start_char);
-                let Some(first) = chars.next() else {
-                    return len;
-                };
-                let mut offset = caret + first.len_utf8();
-                if first.is_whitespace() {
-                    for ch in chars {
-                        if !ch.is_whitespace() {
-                            return offset;
-                        }
-                        offset += ch.len_utf8();
-                    }
-                    return len;
-                }
-                let class = is_word(first);
-                for ch in chars {
-                    if ch.is_whitespace() || is_word(ch) != class {
-                        return offset;
-                    }
-                    offset += ch.len_utf8();
-                }
-                len
-            }
-            MoveDirection::Backward => {
-                if caret == 0 {
-                    return 0;
-                }
-                let mut chars = rope.chars_at(rope.byte_to_char(caret)).reversed();
-                let mut offset = caret;
-                let last = loop {
-                    let Some(ch) = chars.next() else {
-                        return 0;
-                    };
-                    offset -= ch.len_utf8();
-                    if !ch.is_whitespace() {
-                        break ch;
-                    }
-                };
-                let class = is_word(last);
-                for ch in chars {
-                    if ch.is_whitespace() || is_word(ch) != class {
-                        return offset;
-                    }
-                    offset -= ch.len_utf8();
-                }
-                0
-            }
-        }
     }
 
     /// Moves the caret vertically by `delta` logical lines in `O(line length)`.
@@ -6482,5 +6421,36 @@ mod tests {
             4,
         );
         assert_eq!(emoji.caret_byte, before);
+    }
+
+    #[test]
+    fn uax29_word_navigation_and_count_match_across_nfc_and_nfd_preserving_bytes() {
+        for (text, expected_words, first_word_len) in [
+            ("café don't", "2 words", "café".len()),
+            ("cafe\u{0301} don't", "2 words", "cafe\u{0301}".len()),
+        ] {
+            let mut session = untitled();
+            session.insert_str(text);
+            session.sync_word_count(Instant::now());
+            assert_eq!(session.word_count_label.as_deref(), Some(expected_words));
+
+            session.caret_byte = 0;
+            session.move_caret(MoveDirection::Forward, MoveUnit::Word);
+            assert_eq!(session.caret_byte, first_word_len);
+
+            session.move_caret(MoveDirection::Forward, MoveUnit::Word);
+            assert_eq!(session.caret_byte, first_word_len + 1);
+
+            session.move_caret(MoveDirection::Forward, MoveUnit::Word);
+            assert_eq!(session.caret_byte, text.len());
+
+            session.move_caret(MoveDirection::Backward, MoveUnit::Word);
+            assert_eq!(session.caret_byte, first_word_len + 1);
+
+            // Exact source bytes remain untouched without NFC/NFD normalization, and Undo restores empty.
+            assert_eq!(session.text(), text);
+            session.undo();
+            assert_eq!(session.text(), "");
+        }
     }
 }

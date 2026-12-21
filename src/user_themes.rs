@@ -498,24 +498,79 @@ fn parse_toml_string(value: &str) -> Option<String> {
     Some(output)
 }
 
+fn validate_themes_folder_path(dir: &Path) -> Result<(), String> {
+    if dir.as_os_str().is_empty() || !dir.is_absolute() {
+        return Err(format!(
+            "Could not open themes folder `{}`: expected an absolute path",
+            escape_terminal_text(&dir.display().to_string())
+        ));
+    }
+    if dir.to_string_lossy().chars().any(is_terminal_unsafe) {
+        return Err(format!(
+            "Could not open themes folder `{}`: path contains unsafe control characters",
+            escape_terminal_text(&dir.display().to_string())
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn windows_explorer_executable(system_root: Option<std::ffi::OsString>) -> PathBuf {
+    let root = system_root
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("explorer.exe")
+}
+
 /// Opens `dir` in the platform's file manager, creating it if needed.
 ///
 /// # Errors
 ///
-/// Returns a concise error if the directory cannot be created or the file
-/// manager cannot be launched.
+/// Returns a concise error if the directory path is unsafe, cannot be created
+/// as an ordinary directory, or the file manager cannot be launched.
 pub fn open_themes_folder(dir: &Path) -> Result<(), String> {
+    validate_themes_folder_path(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return Err(format!(
+            "Could not open themes folder `{}`: expected an ordinary directory",
+            escape_terminal_text(&dir.display().to_string())
+        ));
+    }
     fs::create_dir_all(dir).map_err(|error| format!("Could not create themes folder: {error}"))?;
-    #[cfg(windows)]
-    let status = std::process::Command::new("explorer").arg(dir).spawn();
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(dir).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open").arg(dir).spawn();
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|error| format!("Could not inspect themes folder: {error}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "Could not open themes folder `{}`: expected an ordinary directory",
+            escape_terminal_text(&dir.display().to_string())
+        ));
+    }
 
-    status
-        .map(|_| ())
-        .map_err(|error| format!("Could not open themes folder: {error}"))
+    #[cfg(windows)]
+    let child =
+        std::process::Command::new(windows_explorer_executable(std::env::var_os("SystemRoot")))
+            .arg(dir)
+            .spawn();
+    #[cfg(target_os = "macos")]
+    let child = std::process::Command::new("/usr/bin/open").arg(dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let child = std::process::Command::new("xdg-open").arg(dir).spawn();
+
+    let child = child.map_err(|error| format!("Could not open themes folder: {error}"))?;
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new()
+            .name("noter-open-themes".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    drop(child);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -673,6 +728,52 @@ selection = \"#2a4a72\"
         assert!(
             !bad_slug_err.chars().any(is_terminal_unsafe),
             "escaped: {bad_slug_err:?}"
+        );
+    }
+
+    #[test]
+    fn open_themes_folder_validates_paths_and_resolves_pinned_explorer() {
+        let empty_err = validate_themes_folder_path(Path::new("")).expect_err("empty path");
+        assert!(empty_err.contains("absolute path"));
+
+        let rel_err =
+            validate_themes_folder_path(Path::new("relative/themes")).expect_err("relative path");
+        assert!(rel_err.contains("absolute path"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unsafe_path = dir.path().join("bad\x1bdir");
+        let unsafe_err = validate_themes_folder_path(&unsafe_path).expect_err("control chars");
+        assert!(!unsafe_err.chars().any(is_terminal_unsafe));
+        assert!(unsafe_err.contains("unsafe control characters"));
+
+        assert!(validate_themes_folder_path(dir.path()).is_ok());
+
+        let file_path = dir.path().join("not-a-dir.txt");
+        fs::write(&file_path, b"x").expect("write file");
+        let file_err = open_themes_folder(&file_path).expect_err("file is not a dir");
+        assert!(file_err.contains("ordinary directory"));
+
+        #[cfg(unix)]
+        {
+            let target_dir = dir.path().join("real-themes");
+            fs::create_dir(&target_dir).expect("create target dir");
+            let link_dir = dir.path().join("linked-themes");
+            std::os::unix::fs::symlink(&target_dir, &link_dir).expect("create symlink");
+            let link_err = open_themes_folder(&link_dir).expect_err("symlink dir must fail");
+            assert!(link_err.contains("ordinary directory"));
+        }
+
+        assert_eq!(
+            windows_explorer_executable(Some(std::ffi::OsString::from(r"D:\WinRoot"))),
+            PathBuf::from(r"D:\WinRoot\explorer.exe")
+        );
+        assert_eq!(
+            windows_explorer_executable(None),
+            PathBuf::from(r"C:\Windows\explorer.exe")
+        );
+        assert_eq!(
+            windows_explorer_executable(Some(std::ffi::OsString::new())),
+            PathBuf::from(r"C:\Windows\explorer.exe")
         );
     }
 }

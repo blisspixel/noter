@@ -4,46 +4,49 @@
 [![Release](https://img.shields.io/github/v/release/blisspixel/noter?include_prereleases)](https://github.com/blisspixel/noter/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**A private, native Notepad replacement for plain text and Markdown.**
+**A fast, private, native Notepad replacement for plain text and Markdown.**
 
-Open any `.txt` or `.md` file and write: Markdown files open formatted in the
-window while plain text and `noter --tui` stay exact to the byte, backed by
-verified atomic saves and private crash recovery. Compiled native Rust, one
-document per window, with no AI, no accounts, no telemetry, and no WebView.
+Open any `.txt` or `.md` file and start writing: Markdown files render cleanly
+in Markdown Mode while Text Mode and `noter --tui` keep source exact to the
+byte, backed by verified atomic saves, BLAKE3 conflict checks, and
+owner-restricted crash recovery. Built in compiled native Rust as one document
+per window, with no AI, no accounts, no telemetry, and no WebView.
 
 ![Noter editing Markdown in the default Dark theme](docs/assets/noter-dark.png)
 
 [Compare Light, Text Mode, and Green Screen](docs/THEMES.md#screenshots)
-using the same file. Switching views preserves every byte. Noter also supports
-Amber Screen, Omarchy colors on Linux, and local theme files.
+using the same file. Switching modes preserves every byte, line ending, BOM,
+and normalization form. Noter also includes Amber Screen, Linux Omarchy
+palette integration, and local color-only TOML themes.
 
-## Highlights
+## Why Noter
 
-- **Private and local:** Zero telemetry, zero activity logging, no background
-  network access, and no proprietary format. Full contract in
-  [docs/PRIVACY.md](docs/PRIVACY.md).
-- **Text, Markdown, and Terminal:** Switch between exact UTF-8 Text Mode and
-  source-backed Markdown Mode (with portable diagnostics and
-  semantic-preserving Format Markdown), or run `noter --tui` with modern and
-  Nano shortcuts, mouse support, host terminal colors, and `NO_COLOR`.
-- **Verified saves and private recovery:** Atomic replacement, BLAKE3 conflict
-  checks, owner-restricted crash recovery, and live word counts in both status
-  bars. Architecture in [docs/DESIGN.md](docs/DESIGN.md).
-- **Native and quiet:** Compiled Rust that sleeps when idle and loads local
-  system fonts on demand for any script. Currently edits files up to 8 MiB in
-  the window; the virtualized 50 MiB editor is tracked in
-  [#51](https://github.com/blisspixel/noter/issues/51).
-- **One document, full focus:** Single-document ergonomics with no tabs, no
-  sidebar workspace, and no platform creep.
+- **Data safety first:** Atomic sibling replacement, BLAKE3 external-change
+  conflict detection, strict UTF-8 and mixed line-ending preservation, and
+  private crash recovery scoped to one owner. Architecture in
+  [docs/DESIGN.md](docs/DESIGN.md).
+- **Text, Markdown, and Terminal parity:** Switch freely between exact Text
+  Mode and source-backed Markdown Mode with CommonMark + GFM diagnostics,
+  Myers SES diff previews, and semantic-verified Format Markdown, or run
+  `noter --tui` with unified Unicode UAX #29 word counting and navigation across
+  all views.
+- **Privacy without caveats:** Zero telemetry, zero analytics, zero logging of
+  document bytes, no remote asset fetches from Markdown, and no background
+  network activity. Full guarantee in [docs/PRIVACY.md](docs/PRIVACY.md).
+- **Native and quiet:** Compiles to a single native binary that sleeps when
+  idle and resolves local system fonts on demand for global scripts. Currently
+  supports interactive files up to 8 MiB in the window while the virtualized
+  50 MiB editor gate advances in [#51](https://github.com/blisspixel/noter/issues/51).
+- **Single-document focus:** No workspace trees, tabs, extension hosts, or
+  proprietary file formats.
 
-## Install
+## Install and quick start
 
-Download [v0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
-for Windows, macOS, or Linux, or verify and install with the release script:
-
-Before updating on Windows, move any existing `noter.exe.old` backup to a
-private location if `noter.exe` is also present. The tagged installer can
-replace that backup. See the [installation guide](docs/INSTALLATION.md#standalone-binary-install).
+Download a binary release for Windows, macOS, or Linux from
+[v0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
+or install with the release script (inspect scripts before running, and back up
+any existing Windows `noter.exe.old` file first if `noter.exe` is present; see
+the [installation guide](docs/INSTALLATION.md#standalone-binary-install)):
 
 Windows (PowerShell):
 
@@ -59,60 +62,63 @@ curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/
 sh install-noter.sh --version 0.1.0-beta.2.4
 ```
 
-To build from source, clone the repository and run `.\scripts\install.ps1`
-(Windows) or `sh scripts/install.sh` (macOS/Linux). Quick start:
+To build from a local checkout, run `.\scripts\install.ps1` on Windows or
+`sh scripts/install.sh` on macOS/Linux.
 
 ```sh
-noter notes.md           # open in the native window (Markdown Mode for .md)
-noter --tui notes.txt    # edit in the terminal
-noter theme list         # list built-in and local user themes
+noter notes.md             # open in native window (Markdown Mode for .md)
+noter --tui notes.txt      # edit directly in the terminal
+noter theme list           # list built-in and local user themes
+noter theme check FILE     # validate contrast and schema of a custom theme
+noter update               # explicit release check (zero background requests)
 ```
 
-See [docs/INSTALLATION.md](docs/INSTALLATION.md) for install locations,
-uninstallation, CLI options, updates, and `noter theme check FILE`.
+Full install destinations, CLI reference, SHA-256 + GitHub attestation
+verification, and clean uninstall steps live in
+[docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ## Status and known issues
 
 **Source version:** `0.1.0-beta.2.4`
 
-Noter is in prerelease; keep backups of important files. Current release
-readiness, verification evidence, and milestone exit criteria live in
+Noter is in prerelease; keep backups of important files. Complete readiness
+criteria, milestone exit evidence, and change history live in
 [docs/RELEASE_READINESS.md](docs/RELEASE_READINESS.md),
 [docs/ROADMAP.md](docs/ROADMAP.md), and [CHANGELOG.md](CHANGELOG.md).
 
-Open data-affecting issues:
+Open platform and data-affecting limitations:
 
 - **Right-to-left editing in the window
   ([#60](https://github.com/blisspixel/noter/issues/60),
-  [#69](https://github.com/blisspixel/noter/issues/69)):** Accessible text runs
-  can duplicate characters under some fallback fonts, and visible RTL caret
-  placement and hit testing can diverge from the edited character. Undo
-  restores unintended edits.
+  [#69](https://github.com/blisspixel/noter/issues/69)):** Under certain
+  fallback fonts in `egui`, accessible text runs can duplicate characters and
+  visible RTL caret hit-testing can diverge from the edited scalar. Undo
+  reverses unintended edits.
 - **Manual cleanup of retained save copies on Unix
   ([#59](https://github.com/blisspixel/noter/issues/59)):** On Linux and
   macOS, each in-place save keeps the displaced `.noter-save-*.tmp` copy for
-  manual inspection and pauses after eight retained copies for that file until
-  unneeded ones are removed. Windows deletes verified single-link siblings by
-  handle.
+  manual inspection and pauses after eight retained copies per destination until
+  you delete unneeded files (Noter lists sanitized basenames with `Copy path`).
+  Windows removes verified single-link siblings safely by open handle.
 
 ## Documentation
 
-Full index in [docs/README.md](docs/README.md).
+Complete documentation map in [docs/README.md](docs/README.md).
 
-| Document | Purpose |
+| Guide | Topics covered |
 | --- | --- |
-| [Installation & CLI](docs/INSTALLATION.md) | Installers, source builds, CLI, and updates |
-| [Native Markdown Mode](docs/MARKDOWN.md) | Source-backed Markdown editing, diagnostics, and formatting |
-| [Themes](docs/THEMES.md) | Dark default, slots, contrast validator, and user theme files |
-| [Privacy Contract](docs/PRIVACY.md) | Offline law, zero-telemetry guarantee, and local bounds |
-| [Technical Design](docs/DESIGN.md) | Architecture, save protocol, recovery, and TUI |
-| [Product Requirements](docs/REQUIREMENTS.md) | Functional contracts, budgets, and non-goals |
-| [Roadmap](docs/ROADMAP.md) | Release milestones, version train, and exit criteria |
-| [Release Readiness](docs/RELEASE_READINESS.md) | Automated, native, and deferred checkpoint gates |
-| [Code Quality Standards](docs/CODE-QUALITY-STANDARDS.md) | CI gates, coverage, and mutation standards |
-| [Changelog](CHANGELOG.md) | Version history and unreleased changes |
-| [Contributing](CONTRIBUTING.md) | Working agreement and pull requests |
-| [Security Policy](SECURITY.md) | Vulnerability disclosure |
+| [Installation & CLI](docs/INSTALLATION.md) | Binary installers, source builds, CLI flags, updates, and uninstall |
+| [Native Markdown Mode](docs/MARKDOWN.md) | Source-backed Markdown editing, CommonMark/GFM diagnostics, and Format |
+| [Themes & Screenshots](docs/THEMES.md) | Light, Dark, Green/Amber CRT screenshots, contrast rules, and custom TOML themes |
+| [Privacy Contract](docs/PRIVACY.md) | Offline guarantees, zero telemetry, and private state bounds |
+| [Technical Design](docs/DESIGN.md) | Trust kernel, save protocol, recovery ledger, M6 engine, and TUI |
+| [Product Requirements](docs/REQUIREMENTS.md) | Functional contracts, resource budgets, platform baselines, and non-goals |
+| [Roadmap](docs/ROADMAP.md) | Milestones, release train, verification gates, and exit criteria |
+| [Release Readiness](docs/RELEASE_READINESS.md) | Automated CI coverage, native verification matrix, and deferred items |
+| [Code Quality Standards](docs/CODE-QUALITY-STANDARDS.md) | Required checks, LCOV thresholds, and mutation testing policy |
+| [Changelog](CHANGELOG.md) | Released versions and unreleased changes |
+| [Contributing](CONTRIBUTING.md) | Working agreements and pull-request checks |
+| [Security Policy](SECURITY.md) | Supported artifacts and vulnerability disclosure |
 
 ## License
 

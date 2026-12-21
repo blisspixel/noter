@@ -6,13 +6,16 @@
 //! semantic equivalence, opaque region preservation, and inert raw HTML.
 
 use noter::core::document::Document;
-use noter::core::edit::Selection;
+use noter::core::edit::{
+    EditOrigin, EditTimestamp, EditTransaction, Selection, TextEdit, TextRange,
+};
 use noter::core::markdown_quality::{
     COMMONMARK_SPEC_VERSION, CancellationFlag, DiagnosticCategory, FormatOutcome, MarkdownProfile,
     QualityDiagnostic, QualityRule, RuleSet, analyze_quality, build_diagnostic_fix_transaction,
     format_markdown_document, split_front_matter,
 };
 use noter::core::revision::Revision;
+use noter::core::save::SaveOutcome;
 use noter::core::undo::UndoHistory;
 use pulldown_cmark::{Event, Parser, Tag};
 
@@ -279,4 +282,130 @@ fn safe_fixes_apply_cleanly_for_all_fixable_rules() {
         let _ = doc.apply_transaction(&tx).expect("apply fix");
         assert_eq!(doc.rope().to_string(), expected, "rule {rule:?}");
     }
+}
+
+fn assert_obsidian_clean_and_idempotent(doc: &Document, saved: &str, cancel: &CancellationFlag) {
+    let analysis = analyze_quality(
+        2,
+        doc.revision(),
+        saved,
+        MarkdownProfile::PortableGfm,
+        RuleSet::all(),
+        cancel,
+    )
+    .expect("clean analysis");
+    assert!(
+        analysis.diagnostics().is_empty(),
+        "unexpected diagnostics on clean Obsidian note: {:?}",
+        analysis.diagnostics()
+    );
+    assert!(matches!(
+        format_markdown_document(
+            2,
+            doc.revision(),
+            saved,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            Selection::caret(0),
+            cancel,
+        )
+        .expect("idempotent re-check"),
+        FormatOutcome::Unchanged
+    ));
+}
+
+#[test]
+fn obsidian_note_fixture_preserves_frontmatter_wikilinks_embeds_callouts_across_edits_and_save() {
+    let cancel = CancellationFlag::new();
+    let frontmatter = "---\ntitle: Project Notes\ntags: [draft, local]\n---\n\n";
+    let callout = concat!(
+        "> [!NOTE]\n",
+        "> Review [[architecture|Architecture Overview]] and ![[diagram.png]].\n\n",
+    );
+    let initial = format!(
+        "{frontmatter}{callout}Ordinary paragraph with trailing spaces   \n\n\nClosing line.\n"
+    );
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let note_path = temp.path().join("project-notes.md");
+
+    let mut doc = Document::from_bytes(initial.as_bytes()).expect("document loads");
+    assert!(matches!(
+        doc.save_as(&note_path).expect("initial save"),
+        SaveOutcome::Committed { .. }
+    ));
+
+    let mut history = UndoHistory::default();
+    let closing_offset = initial.find("Closing line.").expect("closing offset");
+    let edit_tx = EditTransaction::new(
+        doc.revision(),
+        vec![TextEdit::replace(
+            TextRange::new(closing_offset, closing_offset),
+            "Updated ",
+            "",
+        )],
+        Selection::caret(closing_offset),
+        Selection::caret(closing_offset + "Updated ".len()),
+        EditOrigin::TextInput,
+        EditTimestamp::default(),
+    );
+    history.record(
+        doc.apply_transaction(&edit_tx)
+            .expect("apply adjacent edit"),
+    );
+    let pre_format_bytes = doc.to_bytes();
+
+    let source_after_edit = doc.rope().to_string();
+    let FormatOutcome::Proposed(proposal) = format_markdown_document(
+        1,
+        doc.revision(),
+        &source_after_edit,
+        MarkdownProfile::PortableGfm,
+        RuleSet::all(),
+        Selection::caret(closing_offset),
+        &cancel,
+    )
+    .expect("format analysis succeeds") else {
+        panic!("expected formatting proposal");
+    };
+    assert_eq!(proposal.diff().hunks().len(), 2);
+
+    history.record(
+        doc.apply_transaction(proposal.transaction())
+            .expect("apply format"),
+    );
+    assert!(matches!(
+        doc.save().expect("save formatted note"),
+        SaveOutcome::Committed { .. }
+    ));
+
+    let saved = std::fs::read_to_string(&note_path).expect("read saved note");
+    assert!(saved.starts_with(frontmatter));
+    assert!(saved.contains(callout));
+    assert_eq!(
+        saved,
+        format!(
+            "{frontmatter}{callout}Ordinary paragraph with trailing spaces\n\nUpdated Closing line.\n"
+        )
+    );
+    assert_obsidian_clean_and_idempotent(&doc, &saved, &cancel);
+
+    let _ = history
+        .undo(&mut doc)
+        .expect("undo format")
+        .expect("format undone");
+    assert_eq!(doc.to_bytes(), pre_format_bytes);
+    let _ = history
+        .undo(&mut doc)
+        .expect("undo edit")
+        .expect("edit undone");
+    assert_eq!(doc.to_bytes(), initial.as_bytes());
+    assert!(matches!(
+        doc.save().expect("save reverted note"),
+        SaveOutcome::Committed { .. }
+    ));
+    assert_eq!(
+        std::fs::read(&note_path).expect("read reverted note"),
+        initial.as_bytes()
+    );
 }

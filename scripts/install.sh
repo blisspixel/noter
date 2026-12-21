@@ -559,9 +559,21 @@ install_from_release() {
     # The sidecar comes from the same release, so this proves the archive
     # arrived intact, not who built it. INSTALLATION.md shows how to verify
     # the GitHub build attestation as well.
-    expected_hash=$(awk 'NR == 1 {print tolower($1)}' "$cli_temp_dir/$archive.sha256")
+    expected_hash=$(awk '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 ~ /^[[:space:]]*$/) next
+            entries++
+            if (entries > 1 || NF < 1 || NF > 2) exit 2
+            digest = tolower($1)
+        }
+        END {
+            if (entries != 1) exit 2
+            print digest
+        }
+    ' "$cli_temp_dir/$archive.sha256") || fail "invalid checksum sidecar for $archive."
     case "$expected_hash" in
-        *[![:xdigit:]]*) fail "invalid checksum sidecar for $archive." ;;
+        ""|*[![:xdigit:]]*) fail "invalid checksum sidecar for $archive." ;;
     esac
     [ "${#expected_hash}" -eq 64 ] || fail "invalid checksum sidecar for $archive."
     actual_hash=$(sha256_of "$cli_temp_dir/$archive" | tr '[:upper:]' '[:lower:]')

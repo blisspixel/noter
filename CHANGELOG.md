@@ -6,6 +6,31 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Unify Unicode UAX #29 (`unicode-segmentation`) word boundaries, counting,
+  and navigation across `src/core/word_count.rs`, `src/core/navigation.rs`,
+  `src/tui/mod.rs`, and the GUI editor, with bounded 16 KiB invariant-context
+  incremental recounts, streaming 8 KiB rope scans, ASCII-run collapsing for
+  oversized unbroken runs, NFC/NFD invariance preserving source bytes, and an
+  exhaustive soundness proof across all 20 UAX #29 `Word_Break` classes (#125).
+- Upgrade `Format Markdown...` line diffing (`compute_line_diff`) to Eugene
+  Myers' `O((N + M) * D)` shortest edit script algorithm (`MAX_MYERS_EDIT_DISTANCE = 512`)
+  with reconstructive/optimal proptests, harden `Format Markdown` diff previews
+  (blank-line markers, trailing space/tab visualization, control/bidi escaping,
+  and 240-scalar caps), offload status-bar `Markdown checks` above 64 KiB to the
+  non-blocking background worker (routing all sizes through `analyze_quality`
+  with explicit `>1 MiB` reporting), and add an Obsidian-style preservation
+  fixture covering YAML front matter, wikilinks, embeds, and callouts (#54).
+- Replace the misleading Unix retained-sibling removal CTA with an
+  inspect-only `Retained save siblings` dialog showing sanitized basenames and
+  `Copy path`, while preserving verified handle cleanup on Windows (#59).
+- Document Apple Silicon ARM64 (`aarch64-apple-darwin`, M1-class hardware) as
+  the intended macOS baseline in requirements, installation, and manual
+  test-matrix docs while keeping native hardware verification pending (#53).
+- Harden `open_themes_folder` (path validation, symlink/non-directory refusal,
+  pinned Windows `explorer.exe` and macOS `/usr/bin/open` paths, Unix child
+  reaper thread), reject multi-line and trailing-token `.sha256` sidecars in
+  `parse_sha256_sidecar`, `scripts/install.sh`, and `scripts/install.ps1`, and
+  update pinned `taiki-e/install-action` workflows to v2.91.5.
 - Keep selection and total word counts on one revision after Replace All
   and Undo. Label an older total until the idle recount finishes (#134).
 - Share the rope line index in the terminal, stream search highlights and

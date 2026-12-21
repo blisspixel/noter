@@ -35,8 +35,15 @@ with `NOTER_M5_RTL_FONT` set to local Arial (1,045,956 bytes, BLAKE3
 `8fdac611298dd9c412d02299e9c4b5620d541b5bd0137c91ff558f1d542cd502`).
 On egui 0.38.1 the word-deletion and Undo test passed. The accessible
 text assertion still failed with 59 characters for a 52-character source.
-The release stays at beta.2.4. M4-H1, the measured M5 gate and continuous
-Markdown remain prerequisites for beta.3.
+The release stays at beta.2.4 until scoped release verification completes;
+post-beta.2.4 maintenance unifies UAX #29 word counting/navigation (#125)
+with an exhaustive 20-class sync-boundary soundness proof, upgrades Format
+Markdown line diffing to Eugene Myers' `O((N + M) * D)` SES with hardened
+previews and async >64 KiB status-bar `analyze_quality` checks plus Obsidian
+preservation evidence (#54), converts the Unix retained-sibling GUI surface
+to inspect-only with `Copy path` (#59), records the Apple Silicon ARM64 macOS
+baseline (#53), and hardens theme-folder and sidecar validation. M4-H1, the
+measured M5 gate and continuous Markdown remain prerequisites for beta.3.
 
 ## Scope and issue audit
 

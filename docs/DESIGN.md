@@ -495,8 +495,11 @@ access-control list and verifies its absence. Restriction failure is a committed
 cleanup warning, never a false owner-only claim. Portable Unix APIs cannot tie
 deletion atomically to that verified open object, so the artifact is retained
 with a warning that names only the random sibling basename and gives inspection
-and removal guidance. In the terminal, Ctrl+R opens a scrollable view of the
-latest committed save's warnings after its status message expires. Uncertain
+and removal guidance. In the GUI, Unix opens a read-only `Retained save siblings` dialog
+listing sanitized basenames with `Copy path` and manual removal instructions,
+while Windows retains verified open-handle removal alongside the list. In the
+terminal, Ctrl+R opens a scrollable view of the latest committed save's
+warnings after its status message expires. Uncertain
 save records take priority over that view. A later committed save replaces the
 latest warning view; it is not a persistent artifact inventory. Closing the
 view removes no files. A second `x` asks to remove the latest verified
@@ -1252,7 +1255,11 @@ commits its exact source through the shared transaction authority, and then
 falls back to Text Mode with the specific exceeded budget. This prevents an
 adversarial same-frame paste or formatting expansion from reaching the more
 expensive formatted layout path first.
-Diagnostic counts are cached by document generation and revision. These
+Diagnostic counts in `MarkdownIssueCache` are cached by
+`(document_serial, revision, rules)` so rule toggles invalidate immediately
+while reusing completed results from the async worker cache; status-bar
+checks above 64 KiB offload directly to the background worker (`Markdown checks: ...`)
+instead of blocking the UI frame. These
 ceilings are temporary safety boundaries, not evidence that the final 1 MiB
 Markdown latency or 50 MiB text-editing requirements pass.
 
