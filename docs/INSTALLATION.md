@@ -4,10 +4,9 @@
 
 **Guide version:** `0.1.0-beta.2.5`
 
-The [prerelease target](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
-for this checkout is beta.2.5. The published
-[beta.2.4 release](evidence/beta2.4-publication-2026-12-08.md) remains verified
-until beta.2.5 publication checks land. Changes in the
+The current [prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+is beta.2.5. Its [publication record](evidence/beta2.5-publication-2026-12-22.md)
+identifies the verified downloads and source commit. Changes in the
 [Unreleased section](../CHANGELOG.md#unreleased) apply to the current
 checkout only. Both builds report the same version until the next release.
 
@@ -23,8 +22,8 @@ explicit request. See the [release process](RELEASING.md).
 ## Prerelease artifacts
 
 The artifacts are on the
-[beta.2.5 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
-once published. Download an asset before executing it and verify its GitHub
+[beta.2.5 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5).
+Download an asset before executing it and verify its GitHub
 attestation.
 Published SHA-256 sidecars and
 the unified checksum list cover the source archive, platform archives, and

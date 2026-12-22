@@ -48,6 +48,8 @@ each topic.
 - [Roadmap](ROADMAP.md) owns milestone order, status, and exit criteria.
 - [Release readiness](RELEASE_READINESS.md) records the current issue audit,
   automated evidence, native retest plan, and deferred checkpoint gates.
+- [Beta.2.5 publication verification](evidence/beta2.5-publication-2026-12-22.md)
+  records the scoped `v0.1.0-beta.2.5` tag, public download checks, provenance, and Windows binary check.
 - [Beta.2.4 publication verification](evidence/beta2.4-publication-2026-12-08.md)
   records the tag, hosted builds, public downloads, provenance and Windows version check.
 - [Beta.2.3 publication verification](evidence/beta2.3-publication-2026-12-08.md)
