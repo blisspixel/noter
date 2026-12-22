@@ -765,15 +765,15 @@ selection = \"#2a4a72\"
 
         assert_eq!(
             windows_explorer_executable(Some(std::ffi::OsString::from(r"D:\WinRoot"))),
-            PathBuf::from(r"D:\WinRoot\explorer.exe")
+            PathBuf::from(r"D:\WinRoot").join("explorer.exe")
         );
         assert_eq!(
             windows_explorer_executable(None),
-            PathBuf::from(r"C:\Windows\explorer.exe")
+            PathBuf::from(r"C:\Windows").join("explorer.exe")
         );
         assert_eq!(
             windows_explorer_executable(Some(std::ffi::OsString::new())),
-            PathBuf::from(r"C:\Windows\explorer.exe")
+            PathBuf::from(r"C:\Windows").join("explorer.exe")
         );
     }
 }
