@@ -1428,7 +1428,7 @@ fn compute_line_diff(before: &str, after: &str) -> FormatDiff {
             let right = a_mid.get(idx).copied();
             if left != right {
                 hunks.push(FormatDiffHunk {
-                    original_line: prefix + idx + 1,
+                    original_line: prefix + idx.min(b_mid.len()) + 1,
                     before: left.map(str::to_owned),
                     after: right.map(str::to_owned),
                 });
@@ -3044,6 +3044,13 @@ mod tests {
         assert!(!above_limit.hunks.iter().any(|h| {
             h.before.as_deref() == Some("same-idx") || h.after.as_deref() == Some("same-idx")
         }));
+        let before_line_count = before_513.lines().count();
+        assert!(
+            above_limit
+                .hunks
+                .iter()
+                .all(|h| h.original_line <= before_line_count + 1)
+        );
     }
 
     mod line_diff_proptests {

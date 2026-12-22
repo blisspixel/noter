@@ -802,6 +802,7 @@ struct MarkdownQualityUiState {
         RuleSet,
         Result<QualityAnalysis, QualityError>,
     )>,
+    pending_status_refresh: Option<(u64, Revision, RuleSet, Instant)>,
     in_flight: Option<InFlightDiagnostics>,
 }
 
@@ -814,6 +815,7 @@ impl MarkdownQualityUiState {
 
     fn reset_for_document(&mut self) {
         self.cancel_in_flight();
+        self.pending_status_refresh = None;
         self.diagnostics_cache = None;
         self.format_dialog = FormatDialogState::Closed;
     }
@@ -826,6 +828,7 @@ impl Default for MarkdownQualityUiState {
             diagnostics_open: false,
             rules: RuleSet::all(),
             diagnostics_cache: None,
+            pending_status_refresh: None,
             in_flight: None,
         }
     }
@@ -833,6 +836,8 @@ impl Default for MarkdownQualityUiState {
 
 /// Threshold above which Markdown quality analysis runs on a cancellable worker thread.
 const ASYNC_QUALITY_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Idle debounce before spawning a background Markdown quality check for large buffers.
+const MARKDOWN_STATUS_IDLE_DELAY: Duration = Duration::from_millis(200);
 
 fn format_quality_error(error: &QualityError) -> String {
     match error {
@@ -4006,6 +4011,15 @@ impl NoterApp {
     }
 
     fn open_format_markdown_preview(&mut self) {
+        let actual_bytes = self.document.rope().len_bytes();
+        if actual_bytes > MAX_QUALITY_SOURCE_BYTES {
+            self.markdown_quality_ui.format_dialog =
+                FormatDialogState::Failed(format_quality_error(&QualityError::SourceTooLarge {
+                    actual_bytes,
+                    max_bytes: MAX_QUALITY_SOURCE_BYTES,
+                }));
+            return;
+        }
         let cancel = CancellationFlag::new();
         let source = self.document.rope().to_string();
         let outcome = format_markdown_document(
@@ -4061,6 +4075,7 @@ impl NoterApp {
 
     fn refresh_markdown_diagnostics(&mut self, ctx: &egui::Context) {
         self.poll_markdown_diagnostics_worker();
+        self.markdown_quality_ui.pending_status_refresh = None;
         let current_serial = self.document_editor_serial;
         let current_rev = self.document.revision();
         let active_rules = self.markdown_quality_ui.rules;
@@ -4071,6 +4086,19 @@ impl NoterApp {
             && *cached_rules == active_rules
             && !matches!(cached_result, Err(QualityError::Cancelled))
         {
+            return;
+        }
+        let actual_bytes = self.document.rope().len_bytes();
+        if actual_bytes > MAX_QUALITY_SOURCE_BYTES {
+            self.markdown_quality_ui.diagnostics_cache = Some((
+                current_serial,
+                current_rev,
+                active_rules,
+                Err(QualityError::SourceTooLarge {
+                    actual_bytes,
+                    max_bytes: MAX_QUALITY_SOURCE_BYTES,
+                }),
+            ));
             return;
         }
         if self.markdown_quality_ui.in_flight.is_some() {
@@ -4846,19 +4874,41 @@ impl NoterApp {
         }
     }
 
-    fn markdown_status_check_label(&mut self, ctx: &egui::Context) -> String {
+    fn markdown_status_check_label_at(&mut self, ctx: &egui::Context, now: Instant) -> String {
         self.poll_markdown_diagnostics_worker();
         if self.text.len() > MAX_QUALITY_SOURCE_BYTES {
+            self.markdown_quality_ui.pending_status_refresh = None;
             return "Markdown checks: >1 MiB".to_owned();
         }
         let serial = self.document_editor_serial;
         let revision = self.document.revision();
         let rules = self.markdown_quality_ui.rules;
         if let Some(label) = self.cached_markdown_status_check_label(serial, revision, rules) {
+            self.markdown_quality_ui.pending_status_refresh = None;
             return label;
         }
         if self.text.len() > ASYNC_QUALITY_THRESHOLD_BYTES {
-            self.refresh_markdown_diagnostics(ctx);
+            if self.markdown_quality_ui.in_flight.is_some() {
+                return "Markdown checks: ...".to_owned();
+            }
+            if let Some((pending_serial, pending_rev, pending_rules, since)) =
+                self.markdown_quality_ui.pending_status_refresh
+                && pending_serial == serial
+                && pending_rev == revision
+                && pending_rules == rules
+            {
+                let elapsed = now.saturating_duration_since(since);
+                if elapsed >= MARKDOWN_STATUS_IDLE_DELAY {
+                    self.markdown_quality_ui.pending_status_refresh = None;
+                    self.refresh_markdown_diagnostics(ctx);
+                } else {
+                    ctx.request_repaint_after(MARKDOWN_STATUS_IDLE_DELAY.saturating_sub(elapsed));
+                }
+            } else {
+                self.markdown_quality_ui.pending_status_refresh =
+                    Some((serial, revision, rules, now));
+                ctx.request_repaint_after(MARKDOWN_STATUS_IDLE_DELAY);
+            }
             return self
                 .cached_markdown_status_check_label(serial, revision, rules)
                 .unwrap_or_else(|| "Markdown checks: ...".to_owned());
@@ -4867,17 +4917,17 @@ impl NoterApp {
     }
 
     fn show_status(&mut self, ui: &mut egui::Ui) {
+        let now = Instant::now();
         let available_width = ui.available_width();
         let show_extended = available_width >= 680.0;
         let show_markdown_checks = available_width >= 900.0;
         let markdown_checks_label = (self.view == DocumentView::Markdown && show_markdown_checks)
-            .then(|| self.markdown_status_check_label(ui.ctx()));
+            .then(|| self.markdown_status_check_label_at(ui.ctx(), now));
         let StatusSnapshot {
             line,
             column,
             selected_characters,
         } = self.status_snapshot();
-        let now = Instant::now();
         let word_count_label = self.observe_status_word_count(ui.ctx(), now);
         let persistence = self.persistence_text(now);
         egui::Frame::NONE
@@ -15127,9 +15177,17 @@ selection = \"#2b4f7a\"
 
         let ctx = egui::Context::default();
         theme::configure_styles(&ctx);
-        let initial_label = app.markdown_status_check_label(&ctx);
+        let t0 = Instant::now();
+        let debounced_label = app.markdown_status_check_label_at(&ctx, t0);
+        assert_eq!(debounced_label, "Markdown checks: ...");
+        assert!(app.markdown_quality_ui.in_flight.is_none());
+        assert!(app.markdown_quality_ui.pending_status_refresh.is_some());
+
+        let after_debounce = t0 + MARKDOWN_STATUS_IDLE_DELAY + Duration::from_millis(50);
+        let initial_label = app.markdown_status_check_label_at(&ctx, after_debounce);
         assert_eq!(initial_label, "Markdown checks: ...");
         assert!(app.markdown_quality_ui.in_flight.is_some());
+        assert!(app.markdown_quality_ui.pending_status_refresh.is_none());
 
         let mut final_label = initial_label;
         for _ in 0..1_000 {
@@ -15137,16 +15195,32 @@ selection = \"#2b4f7a\"
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
-            final_label = app.markdown_status_check_label(&ctx);
+            final_label = app.markdown_status_check_label_at(&ctx, after_debounce);
         }
         assert!(app.markdown_quality_ui.in_flight.is_none());
         assert_eq!(final_label, "Markdown checks: 1");
 
-        // Above MAX_QUALITY_SOURCE_BYTES reports the size limit directly.
-        app.text = "a".repeat(MAX_QUALITY_SOURCE_BYTES + 16);
+        // Above MAX_QUALITY_SOURCE_BYTES reports the size limit directly without cloning or spawning.
+        let huge = "a".repeat(MAX_QUALITY_SOURCE_BYTES + 16);
+        app.document
+            .replace_text(&huge)
+            .expect("load oversized markdown source");
+        app.text = huge;
         assert_eq!(
-            app.markdown_status_check_label(&ctx),
+            app.markdown_status_check_label_at(&ctx, after_debounce),
             "Markdown checks: >1 MiB"
         );
+        app.markdown_quality_ui.diagnostics_cache = None;
+        app.refresh_markdown_diagnostics(&ctx);
+        assert!(app.markdown_quality_ui.in_flight.is_none());
+        assert!(matches!(
+            app.markdown_quality_ui.diagnostics_cache,
+            Some((_, _, _, Err(QualityError::SourceTooLarge { .. })))
+        ));
+        app.open_format_markdown_preview();
+        assert!(matches!(
+            &app.markdown_quality_ui.format_dialog,
+            FormatDialogState::Failed(msg) if msg.contains("byte Markdown quality limit")
+        ));
     }
 }

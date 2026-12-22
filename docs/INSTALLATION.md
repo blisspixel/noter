@@ -1,12 +1,13 @@
 # Installation and Updates
 
-**Reviewed:** 2026-12-17
+**Reviewed:** 2026-12-22
 
-**Guide version:** `0.1.0-beta.2.4`
+**Guide version:** `0.1.0-beta.2.5`
 
-The current [prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
-is beta.2.4. Its [publication record](evidence/beta2.4-publication-2026-12-08.md)
-identifies the verified downloads and source commit. Changes in the
+The [prerelease target](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+for this checkout is beta.2.5. The published
+[beta.2.4 release](evidence/beta2.4-publication-2026-12-08.md) remains verified
+until beta.2.5 publication checks land. Changes in the
 [Unreleased section](../CHANGELOG.md#unreleased) apply to the current
 checkout only. Both builds report the same version until the next release.
 
@@ -22,8 +23,9 @@ explicit request. See the [release process](RELEASING.md).
 ## Prerelease artifacts
 
 The artifacts are on the
-[beta.2.4 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4).
-Download an asset before executing it and verify its GitHub attestation.
+[beta.2.5 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+once published. Download an asset before executing it and verify its GitHub
+attestation.
 Published SHA-256 sidecars and
 the unified checksum list cover the source archive, platform archives, and
 Windows MSI, but not installer scripts, the Homebrew formula, SBOMs, or the
@@ -36,30 +38,29 @@ not a supported stable installer.
 
 ## Standalone binary install
 
-The commands below download the scripts from the beta.2.4 tag. Inspect
+The commands below download the scripts from the beta.2.5 tag. Inspect
 the downloaded script before running it. You can also build the checkout.
 
 **Before updating on Windows**, close Noter and check the installation
 directory. If both `noter.exe` and `noter.exe.old` exist, move the older
-copy somewhere private first. The published beta.2.4 script and built-in
-updater can delete an existing backup during replacement. Uninstall also
-removes the retained executable.
+copy somewhere private first. The earlier beta.2.4 script and built-in
+updater can delete an existing backup during replacement; beta.2.5 and later
+scripts and updaters refuse to overwrite an existing `noter.exe.old` backup.
+Uninstall also removes the retained executable.
 
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.ps1 -OutFile install-noter.ps1
-powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.4
+Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.ps1 -OutFile install-noter.ps1
+powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.5
 ```
 
-macOS or Linux:
-
-The binary installer needs `curl`, `tar`, and `xz` (`xz-utils` on Debian and
-Ubuntu), plus `sha256sum` or `shasum` for checksum verification.
+macOS or Linux (`curl`, `tar`, and `xz` (`xz-utils` on Debian and Ubuntu),
+plus `sha256sum` or `shasum` for checksum verification):
 
 ```sh
-curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.4/scripts/install.sh
-sh install-noter.sh --version 0.1.0-beta.2.4
+curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.sh
+sh install-noter.sh --version 0.1.0-beta.2.5
 ```
 
 The binary installer:
@@ -85,12 +86,17 @@ destination with an ancestor owned by neither the installer nor root, writable
 by other users, or bearing an unsupported access-control list. A link
 inside a private directory may point to another private location. Choose a
 location under your private home directory with `--root`. Even a private
-folder under a shared writable `/tmp` fails this check. The tagged beta.2.4
-script checks the directory after downloading. Its `--check` can succeed
-for an unsafe destination.
+folder under a shared writable `/tmp` fails this check. Pre-download checks
+refuse unsafe destinations before downloading archives, `--check` inspects the
+same existing ancestors and prints the physical binary destination, and both
+POSIX and Windows installers verify matching `.sha256` filename tokens when
+present.
 
 On Windows, retrying the installer after an interrupted replacement restores
-`noter.exe.old` if `noter.exe` is missing before another download or build.
+`noter.exe.old` if `noter.exe` is missing before another download or build, and
+refuses to overwrite an existing `noter.exe.old` backup when `noter.exe` is
+present. If an update fails to restore the old version, inspect the reported
+backup path before making further changes.
 Source installs build and verify a staged executable before replacing
 the installed binary. A failed build or verification leaves the previous
 executable in place.
@@ -98,19 +104,6 @@ executable in place.
 `--uninstall` (`-Uninstall`) removes the binary, and on Windows its `PATH`
 entry when the directory is otherwise empty. Documents, settings and recovery
 records are untouched.
-
-### Unreleased installer changes in the checkout
-
-- On macOS and Linux, both source and binary installs check the nearest
-  existing directory and its ancestors before building or downloading,
-  then recheck at staging. A refusal names the directory to fix.
-  `--check` prints the physical binary destination without creating folders.
-  Linux also checks desktop entry and icon paths. Permission changes and
-  a full disk can still prevent installation. Use `--binary` with a specific
-  `--version` to preview a release without a network request.
-- On Windows, the checkout installer and an updater built from this checkout
-  refuse to overwrite an existing backup. If an update fails to restore the
-  old version, inspect the reported backup path before making further changes.
 
 The checksum sidecar comes from the same release as the archive, so it proves
 the download arrived intact, not who built it. To verify provenance as well,
@@ -329,12 +322,12 @@ Examples:
 
 ```powershell
 .\scripts\install.ps1 -Check
-.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.4
+.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.5
 ```
 
 ```sh
 sh scripts/install.sh --check
-sh scripts/install.sh --binary --version 0.1.0-beta.2.4
+sh scripts/install.sh --binary --version 0.1.0-beta.2.5
 ```
 
 An explicit install root takes precedence, then `CARGO_INSTALL_ROOT` when set.
