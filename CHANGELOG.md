@@ -6,6 +6,24 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+No unreleased changes yet.
+
+## 0.1.0-beta.2.5 - 2026-12-22
+
+- Candidate `0.1.0-beta.2.5` (Windows MSI package sequence `0.0.9`, upgrade code
+  `04EFB570-9D04-49E1-B908-F5CEBD979E1B` unchanged): regenerate
+  `THIRD-PARTY-LICENSES.html` and release/installer metadata, and address
+  pre-release audit findings by enforcing matching filename tokens in
+  `scripts/install.sh` `.sha256` sidecars, short-circuiting `>1 MiB`
+  Markdown quality passes before copying the rope and debouncing >64 KiB GUI
+  status-bar checks by 200 ms (`src/app.rs`), taking the earliest remaining
+  timer deadline in `WordCountTracker` (`src/core/word_count.rs`), rejecting
+  all terminal-unsafe scalars and clearing prompt input on TUI Save As paste
+  (`src/tui/mod.rs`), validating Windows `SystemRoot` before resolving
+  `explorer.exe` (`src/user_themes.rs`), clamping >512-line Myers fallback hunk
+  line numbers (`src/core/markdown_quality.rs`), and replacing the stale
+  prerelease version hint in `scripts/install.ps1`.
+
 - Unify Unicode UAX #29 (`unicode-segmentation`) word boundaries, counting,
   and navigation across `src/core/word_count.rs`, `src/core/navigation.rs`,
   `src/tui/mod.rs`, and the GUI editor, with bounded 16 KiB invariant-context
@@ -42,8 +60,8 @@ that candidate is frozen for publication.
   existing Windows update backups and report failed restoration accurately.
 - Keep the default Dark view in the README and move the other three views
   to the [theme gallery](docs/THEMES.md#screenshots) (#138).
-- Refresh locked dependencies including egui 0.38.1, the license inventory,
-  and the pinned CI tool installer to 2.91.3.
+- Refresh locked dependencies including egui 0.38.1 and the license
+  inventory.
 - Update Unicode segmentation to 1.14.0 and Serde to 1.0.230. Windows mutation jobs check for unzip before installing cargo-mutants.
 
 ## 0.1.0-beta.2.4 - 2026-12-08

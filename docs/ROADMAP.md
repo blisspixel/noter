@@ -1,11 +1,12 @@
 # Noter Roadmap
 
-**Updated:** 2026-12-17
+**Updated:** 2026-12-22
 
 **Current checkpoint:** [0.1.0-beta.2.4](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.4)
-was published on 2026-12-08 from `07d40c88576932c1e43b72fd6bd784cafee7685b`.
-See the [publication checks](evidence/beta2.4-publication-2026-12-08.md)
-and [changelog](../CHANGELOG.md).
+was published on 2026-12-08 from `07d40c88576932c1e43b72fd6bd784cafee7685b`
+(see [publication checks](evidence/beta2.4-publication-2026-12-08.md)). Candidate
+`0.1.0-beta.2.5` (Windows MSI `0.0.9`) is prepared for publication verification;
+see [changelog](../CHANGELOG.md).
 
 **Earlier evidence:** published `0.1.0-beta.2.2` on 2026-10-13 from
 `e835efb9a7efd2f3d417d6e8558d90c59bed8259`.
@@ -46,7 +47,8 @@ criteria and evidence land on one immutable green commit.
 | `0.1.0-beta.2.2` | **Scoped follow-up:** bound retained save siblings and delete only a verified handle | No M4-H1, M5, or continuous-Markdown exit. #59 stays open on Unix | **Published 2026-10-13**; [verification](evidence/beta2.2-publication-2026-10-13.md) |
 | `0.1.0-beta.2.3` | **Scoped follow-up:** `eframe` 0.38 / Rust 1.100.1, per-file retained copies, Windows ESC wait, word count, themes overhaul + user theme files, explicit GitHub updater | No M4-H1, M5, or continuous-Markdown exit | **Published 2026-12-08**; [verification](evidence/beta2.3-publication-2026-12-08.md) |
 | `0.1.0-beta.2.4` | Scoped follow-up with Markdown diagnostics and formatting, M5 viewport prototype, sticky formatting and terminal grapheme widths | No M4-H1, M5 widget swap, or continuous-Markdown exit | **Published 2026-12-08** with [verification](evidence/beta2.4-publication-2026-12-08.md) |
-| `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.4 |
+| `0.1.0-beta.2.5` | Scoped follow-up with UAX #29 word boundaries/navigation, Myers Format Markdown diff, inspect-only Unix retained siblings, ARM64 macOS baseline, and pre-release audit hardening | No M4-H1, M5 widget swap, or continuous-Markdown exit | **Candidate** prepared for publication |
+| `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.5 |
 | `0.1.0-rc.1` | Release candidate: install, update, full Markdown quality, matrices | M6 quality engine; M7 distribution; full platform matrices; dogfood window starts | After beta.3 |
 | `0.1.0` | First public-quality release | Every v0.1 requirement in REQUIREMENTS has evidence | After successful RC dogfood |
 | `0.2.x` and later | Post-release work only after explicit ratification | Deferred non-goals from REQUIREMENTS become in-scope only by decision | Not planned yet |
@@ -188,7 +190,12 @@ does not expand unsafe UI surface.
     1.13.2, `thiserror` 2.0.21, `unicode-width` 0.2.3, `proptest` 1.12.0,
     `libc` 0.2.191, `xattr` 1.7.0). No beta.3 exit criterion is marked Verified.
 
-### Maintenance after beta.2.4
+### Toward `0.1.0-beta.2.5`
+
+8g. **Candidate `0.1.0-beta.2.5` (MSI sequence `0.0.9`).** Prepares the next
+    scoped prerelease checkpoint with the post-beta.2.4 trust-kernel, M6,
+    retained-sibling, installer, and pre-release audit hardening items below;
+    no beta.3 exit criterion is marked Verified:
 
 - Unified Unicode UAX #29 (`unicode-segmentation`) word counting and word
   navigation across `src/core/word_count.rs`, `src/core/navigation.rs`,

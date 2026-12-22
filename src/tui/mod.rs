@@ -59,7 +59,7 @@ use noter::core::save_recovery::{
 use noter::core::search::{LiteralSearch, MAX_LITERAL_QUERY_BYTES, MatchCase, SearchDirection};
 use noter::core::terminal_text::{
     cell_width, cluster_width, column_of, display_width, escaped_cli_path, fit_line,
-    for_each_display_cluster, offset_at_column, push_display_cluster,
+    for_each_display_cluster, is_terminal_unsafe, offset_at_column, push_display_cluster,
 };
 use noter::core::undo::{
     HistoryApplyOutcome, HistoryError, HistoryLimits, HistoryRecordOutcome, UndoHistory,
@@ -3095,7 +3095,8 @@ fn handle_paste(session: &mut TuiSession, pasted: &str) {
             session.paste_text(pasted);
         }
         PromptMode::SaveAs => {
-            if pasted.chars().any(char::is_control) {
+            if pasted.chars().any(is_terminal_unsafe) {
+                session.prompt_input.clear();
                 session.prompt_rejection = Some("Control character in path");
             } else {
                 extend_prompt(session, pasted.chars(), MAX_SAVE_RECOVERY_DESTINATION_BYTES);
@@ -5475,11 +5476,17 @@ mod tests {
         key(&mut session, TuiKey::Ctrl('o'));
         let directory = tempfile::tempdir().expect("temporary directory");
         let prefix = directory.path().join("name");
-        for control in ["\u{1b}", "\r", "\n", "\r\n", "\t"] {
+        for control in ["\u{1b}", "\r", "\n", "\r\n", "\t", "\u{202e}", "\u{2028}"] {
+            extend_prompt(
+                &mut session,
+                "typed".chars(),
+                MAX_SAVE_RECOVERY_DESTINATION_BYTES,
+            );
             handle_paste(
                 &mut session,
                 &format!("{}{control}界.txt", prefix.display()),
             );
+            assert_eq!(session.prompt_input, "");
             assert_eq!(session.prompt_rejection, Some("Control character in path"));
             assert_eq!(session.submit_save_as(), SaveStep::AwaitingInput);
             key(&mut session, TuiKey::Enter);

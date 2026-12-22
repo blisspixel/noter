@@ -219,20 +219,22 @@ struct Selection {
 
 The status bar reports one-based logical line, Unicode-scalar column, and word
 count (`N words`, or `N of M words` with a selection) in v0.1. Both the window
-and the terminal share `core::word_count`: contiguous runs of alphanumeric
-characters (`char::is_alphanumeric`) separated by non-alphanumeric characters
-each count as one word, and each Unicode CJK ideograph counts as one word on
-its own. Markdown Mode counts the exact source text. Documents and selections
-up to 64 KiB update synchronously. A cached total also advances immediately
-for a single edit with at most 64 KiB of removed and inserted bytes combined.
-Larger scans wait for 200 ms of idle time. During a pending total recount,
-the previous total is labeled "Previously" and the selection count stays
-hidden until both counts describe the same revision. When terminal width is
-tight, the word count drops first so the 80-column status bar keeps position,
-size, encoding, and line endings visible. Pure caret policy for character,
-classic word token, logical line step, line
-home/end, and document endpoints lives in `core::navigation::move_caret` and
-returns validated UTF-8 byte offsets. Text Mode and the Markdown active-block
+and the terminal share `core::word_count`: UAX #29 word boundaries
+(`unicode-segmentation`, skipping whitespace-only and zero-width punctuation
+segments) define word tokens identically across counting and navigation, with
+NFC/NFD normalization invariance preserving source bytes verbatim. Markdown Mode
+counts the exact source text. Documents and selections up to 64 KiB update
+synchronously. A cached total also updates incrementally in bounded 16 KiB
+invariant context for a single edit with at most 64 KiB of removed and inserted
+bytes combined. Larger rope scans stream in 8 KiB chunks after 200 ms of idle
+time. During a pending total recount, the previous total is labeled "Previously"
+and the selection count stays hidden until both counts describe the same
+revision. When terminal width is tight, the word count drops first so the
+80-column status bar keeps position, size, encoding, and line endings visible.
+Pure caret policy for character, UAX #29 word boundary (with bounded ASCII-run
+collapsing for oversized unbroken ASCII runs), logical line step, line home/end,
+and document endpoints lives in `core::navigation::move_caret` and returns
+validated UTF-8 byte offsets. Text Mode and the Markdown active-block
 editor apply word, Home/End, and document gestures through `keyboard_nav`
 before `TextEdit` so Windows-like Ctrl+Arrow / Ctrl+Home-End and macOS
 Option-word / Cmd-line-document policies share one pure path with unit tests.

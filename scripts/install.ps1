@@ -67,7 +67,7 @@ function Get-NewestReleaseTag {
     try {
         $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$NoterRepository/releases?per_page=1" -UseBasicParsing
     } catch {
-        throw "Could not ask GitHub for the newest release ($($_.Exception.Message)). GitHub limits anonymous requests; wait, or pass -Version 0.1.0-beta.1."
+        throw "Could not ask GitHub for the newest release ($($_.Exception.Message)). GitHub limits anonymous requests; wait, or pass -Version VERSION."
     }
     $newest = @($releases) | Select-Object -First 1
     if ($null -eq $newest -or [string]::IsNullOrWhiteSpace($newest.tag_name)) {

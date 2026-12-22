@@ -515,9 +515,27 @@ fn validate_themes_folder_path(dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(any(windows, test))]
+fn is_valid_windows_system_root(raw: &std::ffi::OsStr) -> bool {
+    let Some(text) = raw.to_str() else {
+        return false;
+    };
+    if text.is_empty()
+        || text.chars().any(is_terminal_unsafe)
+        || text.split(['\\', '/']).any(|segment| segment == "..")
+    {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+#[cfg(any(windows, test))]
 fn windows_explorer_executable(system_root: Option<std::ffi::OsString>) -> PathBuf {
     let root = system_root
-        .filter(|value| !value.is_empty())
+        .filter(|value| is_valid_windows_system_root(value))
         .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
     root.join("explorer.exe")
 }
@@ -775,5 +793,17 @@ selection = \"#2a4a72\"
             windows_explorer_executable(Some(std::ffi::OsString::new())),
             PathBuf::from(r"C:\Windows").join("explorer.exe")
         );
+        for invalid_root in [
+            "Windows",
+            r"C:\Windows\..\Evil",
+            "C:Windows",
+            "D:\\Win\x1bRoot",
+        ] {
+            assert_eq!(
+                windows_explorer_executable(Some(std::ffi::OsString::from(invalid_root))),
+                PathBuf::from(r"C:\Windows").join("explorer.exe"),
+                "invalid SystemRoot {invalid_root:?} must fall back"
+            );
+        }
     }
 }

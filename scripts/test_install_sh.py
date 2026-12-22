@@ -28,17 +28,28 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.bin_dir = self.root / "install" / "bin"
         self.bin_dir.mkdir(parents=True)
 
-        archive = self.root / "release.tar.xz"
+        machine = os.uname().machine
+        system = os.uname().sysname
+        if system == "Darwin":
+            target = (
+                "aarch64-apple-darwin"
+                if machine in ("arm64", "aarch64")
+                else "x86_64-apple-darwin"
+            )
+        else:
+            target = "x86_64-unknown-linux-gnu"
+        self.archive_name = f"noter-{target}.tar.xz"
+
+        archive = self.root / self.archive_name
         executable = b"#!/bin/sh\nprintf 'noter 0.1.0-beta.1\\n'\n"
         entry = tarfile.TarInfo("noter")
         entry.mode = 0o755
         entry.size = len(executable)
         with tarfile.open(archive, "w:xz") as bundle:
             bundle.addfile(entry, io.BytesIO(executable))
-        sidecar = self.root / "release.tar.xz.sha256"
-        sidecar.write_text(
-            f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  release.tar.xz\n"
-        )
+        self.digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sidecar = self.root / f"{self.archive_name}.sha256"
+        sidecar.write_text(f"{self.digest}  {self.archive_name}\n")
 
         mock_bin = self.root / "mock-bin"
         mock_bin.mkdir()
@@ -184,10 +195,12 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.assertFalse((self.root / "downloaded").exists())
 
     def test_multi_line_and_trailing_token_checksum_sidecars_are_refused(self) -> None:
-        digest = Path(self.environment["TEST_SIDECAR"]).read_text().split()[0]
+        digest = self.digest
         for bad_sidecar in (
-            f"{digest}  release.tar.xz\n{'b' * 64}  other.tar.xz\n",
-            f"{digest}  release.tar.xz trailing\n",
+            f"{digest}  {self.archive_name}\n{'b' * 64}  other.tar.xz\n",
+            f"{digest}  {self.archive_name} trailing\n",
+            f"{digest}  other.tar.xz\n",
+            f"{digest}  *other.tar.xz\n",
             "   \n\n",
         ):
             bad_path = self.root / "bad.sha256"
@@ -212,6 +225,37 @@ class ReleaseInstallerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("invalid checksum sidecar", result.stderr)
             self.assertFalse((self.bin_dir / "noter").exists())
+
+    def test_bare_and_star_prefixed_matching_sidecars_are_accepted(self) -> None:
+        for sidecar_text in (
+            f"{self.digest}\n",
+            f"{self.digest}  *{self.archive_name}\n",
+        ):
+            with self.subTest(sidecar=sidecar_text.strip()):
+                good_path = self.root / "good.sha256"
+                good_path.write_text(sidecar_text, encoding="utf-8")
+                binary = self.bin_dir / "noter"
+                if binary.exists():
+                    binary.unlink()
+                result = subprocess.run(
+                    [
+                        "sh",
+                        str(Path(__file__).with_name("install.sh")),
+                        "--binary",
+                        "--version",
+                        "0.1.0-beta.1",
+                        "--root",
+                        str(self.bin_dir.parent),
+                    ],
+                    cwd=self.root,
+                    env={**self.environment, "TEST_SIDECAR": str(good_path)},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(binary.is_file())
 
     def test_requested_symlink_in_writable_ancestor_is_refused(self) -> None:
         shared = self.root / "shared"

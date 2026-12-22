@@ -234,6 +234,13 @@ pub struct WordCountTracker {
     pending_selection: Option<PendingSelection>,
 }
 
+fn shortest_delay(first: Option<Duration>, second: Option<Duration>) -> Option<Duration> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 impl WordCountTracker {
     /// Clears all cached counts and pending timers.
     pub const fn reset(&mut self) {
@@ -252,7 +259,7 @@ impl WordCountTracker {
         let selection_delay = self.pending_selection.as_ref().map(|pending| {
             WORD_COUNT_IDLE_DELAY.saturating_sub(now.saturating_duration_since(pending.since))
         });
-        total_delay.or(selection_delay)
+        shortest_delay(total_delay, selection_delay)
     }
 
     /// Advances a cached total word count incrementally after a single-edit
@@ -353,7 +360,7 @@ impl WordCountTracker {
             let selected = self.selection_words_for(document_serial, revision, rope, selection);
             format_word_count(cached.words, selected)
         });
-        let retry_after = total_delay.or(selection_delay);
+        let retry_after = shortest_delay(total_delay, selection_delay);
 
         WordCountSnapshot { label, retry_after }
     }
@@ -1777,6 +1784,91 @@ mod tests {
         assert_eq!(
             tracker.total.as_ref().map(|c| c.revision),
             Some(Revision::INITIAL)
+        );
+    }
+
+    #[test]
+    fn shortest_delay_and_pending_timers_pick_earliest_deadline() {
+        assert_eq!(shortest_delay(None, None), None);
+        assert_eq!(
+            shortest_delay(Some(Duration::from_millis(50)), None),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            shortest_delay(None, Some(Duration::from_millis(80))),
+            Some(Duration::from_millis(80))
+        );
+        assert_eq!(
+            shortest_delay(
+                Some(Duration::from_millis(150)),
+                Some(Duration::from_millis(40))
+            ),
+            Some(Duration::from_millis(40))
+        );
+        assert_eq!(
+            shortest_delay(
+                Some(Duration::from_millis(30)),
+                Some(Duration::from_millis(140))
+            ),
+            Some(Duration::from_millis(30))
+        );
+
+        let large_text = "alpha beta gamma delta ".repeat(4000);
+        let rope = Rope::from_str(&large_text);
+        let selection = Selection::new(0, rope.len_bytes() - 8);
+        let t0 = Instant::now();
+        let rev1 = Revision::new(1);
+
+        // Selection starts 60 ms later than total -> total expires first (140 ms remaining).
+        let mut tracker = WordCountTracker {
+            pending_total: Some(PendingTotal {
+                document_serial: 1,
+                revision: rev1,
+                since: t0,
+            }),
+            pending_selection: Some(PendingSelection {
+                document_serial: 1,
+                revision: rev1,
+                range: selection.ordered_range().start()..selection.ordered_range().end(),
+                since: t0 + Duration::from_millis(60),
+            }),
+            ..WordCountTracker::default()
+        };
+        let observe_at = t0 + Duration::from_millis(60);
+        assert_eq!(
+            tracker.pending_delay(observe_at),
+            Some(WORD_COUNT_IDLE_DELAY.saturating_sub(Duration::from_millis(60)))
+        );
+        let snapshot = tracker.observe(1, rev1, &rope, selection, observe_at);
+        assert_eq!(
+            snapshot.retry_after,
+            Some(WORD_COUNT_IDLE_DELAY.saturating_sub(Duration::from_millis(60)))
+        );
+
+        // Swap so selection started earlier -> selection expires first (120 ms remaining).
+        let mut selection_first = WordCountTracker {
+            pending_total: Some(PendingTotal {
+                document_serial: 1,
+                revision: rev1,
+                since: t0 + Duration::from_millis(80),
+            }),
+            pending_selection: Some(PendingSelection {
+                document_serial: 1,
+                revision: rev1,
+                range: selection.ordered_range().start()..selection.ordered_range().end(),
+                since: t0,
+            }),
+            ..WordCountTracker::default()
+        };
+        assert_eq!(
+            selection_first.pending_delay(t0 + Duration::from_millis(80)),
+            Some(WORD_COUNT_IDLE_DELAY.saturating_sub(Duration::from_millis(80)))
+        );
+        let snap2 =
+            selection_first.observe(1, rev1, &rope, selection, t0 + Duration::from_millis(80));
+        assert_eq!(
+            snap2.retry_after,
+            Some(WORD_COUNT_IDLE_DELAY.saturating_sub(Duration::from_millis(80)))
         );
     }
 }

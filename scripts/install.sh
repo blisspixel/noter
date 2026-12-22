@@ -559,12 +559,17 @@ install_from_release() {
     # The sidecar comes from the same release, so this proves the archive
     # arrived intact, not who built it. INSTALLATION.md shows how to verify
     # the GitHub build attestation as well.
-    expected_hash=$(awk '
+    expected_hash=$(awk -v expected="$archive" '
         {
             sub(/\r$/, "", $0)
             if ($0 ~ /^[[:space:]]*$/) next
             entries++
             if (entries > 1 || NF < 1 || NF > 2) exit 2
+            if (NF == 2) {
+                file = $2
+                sub(/^\*/, "", file)
+                if (file != expected) exit 2
+            }
             digest = tolower($1)
         }
         END {
