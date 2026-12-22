@@ -19,11 +19,10 @@ use noter::core::lifecycle::{
     LifecycleState, SaveContinuation,
 };
 use noter::core::line_endings::LineEndingProfile;
-use noter::core::markdown::count_markdown_diagnostics;
 use noter::core::markdown_quality::{
-    CancellationFlag, DiagnosticCategory, FormatOutcome, FormatProposal, MarkdownProfile,
-    QualityAnalysis, QualityDiagnostic, QualityError, QualityRule, RuleSet, analyze_quality,
-    build_diagnostic_fix_transaction, format_markdown_document,
+    CancellationFlag, DiagnosticCategory, FormatOutcome, FormatProposal, MAX_QUALITY_SOURCE_BYTES,
+    MarkdownProfile, QualityAnalysis, QualityDiagnostic, QualityError, QualityRule, RuleSet,
+    analyze_quality, build_diagnostic_fix_transaction, format_markdown_document,
 };
 use noter::core::revision::Revision;
 use noter::core::save::{
@@ -37,6 +36,7 @@ use noter::core::save_recovery::{
     write_save_recovery_message,
 };
 use noter::core::search::SearchDirection;
+use noter::core::terminal_text::escape_terminal_text;
 use noter::core::undo::{HistoryApplyOutcome, HistoryRecordOutcome, UndoHistory};
 use noter::core::word_count::WordCountTracker;
 use noter::error::NoterError;
@@ -495,7 +495,8 @@ impl ViewCommand {
 struct MarkdownIssueCache {
     document_serial: u64,
     revision: Revision,
-    issue_count: usize,
+    rules: RuleSet,
+    issue_count: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -856,6 +857,33 @@ enum DiagnosticRowAction {
     ApplyFix(QualityDiagnostic),
 }
 
+const MAX_FORMAT_DIFF_PREVIEW_CHARS: usize = 240;
+
+fn format_diff_preview_line(line: &str) -> String {
+    if line.is_empty() {
+        return "(blank line)".to_owned();
+    }
+    let trimmed_len = line.trim_end_matches([' ', '\t']).len();
+    let (head, tail) = line.split_at(trimmed_len);
+    let mut preview = escape_terminal_text(head);
+    for ch in tail.chars() {
+        match ch {
+            ' ' => preview.push('\u{00B7}'),
+            '\t' => preview.push('\u{2192}'),
+            _ => preview.push(ch),
+        }
+    }
+    if preview.chars().count() > MAX_FORMAT_DIFF_PREVIEW_CHARS {
+        let cutoff = preview
+            .char_indices()
+            .nth(MAX_FORMAT_DIFF_PREVIEW_CHARS - 3)
+            .map_or(preview.len(), |(idx, _)| idx);
+        preview.truncate(cutoff);
+        preview.push_str("...");
+    }
+    preview
+}
+
 fn show_format_diff_preview(
     ui: &mut egui::Ui,
     proposal: &FormatProposal,
@@ -869,15 +897,17 @@ fn show_format_diff_preview(
                     .color(ui.visuals().weak_text_color()),
             );
             if let Some(before) = &hunk.before {
+                let preview = format_diff_preview_line(before);
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    egui::RichText::new(format!("  - {before}")).monospace(),
+                    egui::RichText::new(format!("  - {preview}")).monospace(),
                 );
             }
             if let Some(after) = &hunk.after {
+                let preview = format_diff_preview_line(after);
                 ui.colored_label(
                     added_color,
-                    egui::RichText::new(format!("  + {after}")).monospace(),
+                    egui::RichText::new(format!("  + {preview}")).monospace(),
                 );
             }
         }
@@ -4393,7 +4423,56 @@ impl NoterApp {
         }
     }
 
+    fn retained_siblings_status_label(count: usize, inspection_only: bool) -> String {
+        if inspection_only {
+            if count == 1 {
+                "Retained sibling (1)".to_owned()
+            } else {
+                format!("Retained siblings ({count})")
+            }
+        } else if count == 1 {
+            "Remove verified sibling".to_owned()
+        } else {
+            format!("Remove verified siblings ({count})")
+        }
+    }
+
+    fn render_retained_sibling_list(&self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.retained_save_siblings.is_empty() {
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for (index, sibling) in self.retained_save_siblings.iter().enumerate() {
+                    let path = sibling.path();
+                    let raw_name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    let display_name = escape_terminal_text(&raw_name);
+                    let full_hover = escape_terminal_text(&path.display().to_string());
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(display_name).on_hover_text(full_hover);
+                            if ui.button("Copy path").clicked() {
+                                ctx.copy_text(recovery_path_clipboard_text(path));
+                            }
+                        });
+                    });
+                }
+            });
+    }
+
     fn show_retained_sibling_removal(&mut self, ctx: &egui::Context) {
+        self.show_retained_sibling_removal_with_policy(ctx, cfg!(not(windows)));
+    }
+
+    fn show_retained_sibling_removal_with_policy(
+        &mut self,
+        ctx: &egui::Context,
+        inspection_only: bool,
+    ) {
         let mut confirm = false;
         let mut close = false;
         let result = match &self.confirm_retained_sibling_removal {
@@ -4402,9 +4481,26 @@ impl NoterApp {
         };
         let response = egui::Modal::new(egui::Id::unique("retained-sibling-removal")).show(ctx, |ui| {
             ui.set_min_width(440.0);
+            if inspection_only {
+                ui.heading("Retained save siblings");
+                ui.label(
+                    "These temporary save files hold earlier versions kept when an atomic replace could not remove the staging file. Your saved document committed separately.",
+                );
+                ui.label(
+                    "Because this platform cannot safely unlink an open file by verified handle, Noter keeps these files instead of deleting by filename.",
+                );
+                ui.label(
+                    "Inspect each listed file in the destination folder and remove it manually once you confirm you no longer need the older copy.",
+                );
+                self.render_retained_sibling_list(ui, ctx);
+                ui.separator();
+                close = ui.button("Close").clicked();
+                return;
+            }
             ui.heading("Remove verified retained sibling");
             if let Some(message) = &result {
                 ui.label(message);
+                self.render_retained_sibling_list(ui, ctx);
                 close = ui.button("Close").clicked();
             } else {
                 ui.label(
@@ -4413,6 +4509,7 @@ impl NoterApp {
                 ui.label(
                     "On systems that cannot delete an open file by handle, Noter keeps the file.",
                 );
+                self.render_retained_sibling_list(ui, ctx);
                 ui.separator();
                 ui.horizontal(|ui| {
                     close = ui.button("Cancel").clicked();
@@ -4420,7 +4517,7 @@ impl NoterApp {
                 });
             }
         });
-        if confirm {
+        if confirm && !inspection_only {
             self.run_retained_sibling_removal();
         } else if close || response.should_close() {
             self.confirm_retained_sibling_removal = None;
@@ -4606,15 +4703,58 @@ impl NoterApp {
         true
     }
 
-    fn markdown_issue_count(&mut self) -> usize {
-        self.markdown_issue_count_with(count_markdown_diagnostics)
+    fn markdown_issue_count(&mut self) -> Option<usize> {
+        let serial = self.document_editor_serial;
+        let revision = self.document.revision();
+        let rules = self.markdown_quality_ui.rules;
+        if let Some((cached_serial, cached_revision, cached_rules, cached_result)) =
+            &self.markdown_quality_ui.diagnostics_cache
+            && *cached_serial == serial
+            && *cached_revision == revision
+            && *cached_rules == rules
+            && !matches!(cached_result, Err(QualityError::Cancelled))
+        {
+            let issue_count = cached_result
+                .as_ref()
+                .ok()
+                .map(|analysis| analysis.diagnostics().len());
+            self.markdown_issue_cache = Some(MarkdownIssueCache {
+                document_serial: serial,
+                revision,
+                rules,
+                issue_count,
+            });
+            return issue_count;
+        }
+
+        self.markdown_issue_count_with(|source| {
+            if source.len() > MAX_QUALITY_SOURCE_BYTES {
+                return None;
+            }
+            let cancel = CancellationFlag::new();
+            analyze_quality(
+                serial,
+                revision,
+                source,
+                MarkdownProfile::PortableGfm,
+                rules,
+                &cancel,
+            )
+            .ok()
+            .map(|analysis| analysis.diagnostics().len())
+        })
     }
 
-    fn markdown_issue_count_with(&mut self, analyze: impl FnOnce(&str) -> usize) -> usize {
+    fn markdown_issue_count_with(
+        &mut self,
+        analyze: impl FnOnce(&str) -> Option<usize>,
+    ) -> Option<usize> {
         let revision = self.document.revision();
+        let rules = self.markdown_quality_ui.rules;
         if let Some(cache) = self.markdown_issue_cache
             && cache.document_serial == self.document_editor_serial
             && cache.revision == revision
+            && cache.rules == rules
         {
             return cache.issue_count;
         }
@@ -4623,6 +4763,7 @@ impl NoterApp {
         self.markdown_issue_cache = Some(MarkdownIssueCache {
             document_serial: self.document_editor_serial,
             revision,
+            rules,
             issue_count,
         });
         issue_count
@@ -4658,12 +4799,79 @@ impl NoterApp {
         }
     }
 
+    fn show_status_markdown_checks(&mut self, ui: &mut egui::Ui, label: Option<String>) {
+        let Some(label) = label else {
+            return;
+        };
+        if ui
+            .add(egui::Button::new(label).frame(false))
+            .on_hover_text("Open Markdown Diagnostics")
+            .clicked()
+        {
+            self.markdown_quality_ui.diagnostics_open = !self.markdown_quality_ui.diagnostics_open;
+            if self.markdown_quality_ui.diagnostics_open {
+                self.refresh_markdown_diagnostics(ui.ctx());
+            }
+        }
+        ui.separator();
+    }
+
+    fn cached_markdown_status_check_label(
+        &self,
+        serial: u64,
+        revision: Revision,
+        rules: RuleSet,
+    ) -> Option<String> {
+        let (cached_serial, cached_rev, cached_rules, cached_result) =
+            self.markdown_quality_ui.diagnostics_cache.as_ref()?;
+        if *cached_serial != serial
+            || *cached_rev != revision
+            || *cached_rules != rules
+            || matches!(cached_result, Err(QualityError::Cancelled))
+        {
+            return None;
+        }
+        Some(match cached_result {
+            Ok(analysis) => Self::format_markdown_status_label(Some(analysis.diagnostics().len())),
+            Err(QualityError::SourceTooLarge { .. }) => "Markdown checks: >1 MiB".to_owned(),
+            Err(_) => "Markdown checks: limit".to_owned(),
+        })
+    }
+
+    fn format_markdown_status_label(issue_count: Option<usize>) -> String {
+        match issue_count {
+            Some(0) => "Markdown checks: clean".to_owned(),
+            Some(issue_count) => format!("Markdown checks: {issue_count}"),
+            None => "Markdown checks: limit".to_owned(),
+        }
+    }
+
+    fn markdown_status_check_label(&mut self, ctx: &egui::Context) -> String {
+        self.poll_markdown_diagnostics_worker();
+        if self.text.len() > MAX_QUALITY_SOURCE_BYTES {
+            return "Markdown checks: >1 MiB".to_owned();
+        }
+        let serial = self.document_editor_serial;
+        let revision = self.document.revision();
+        let rules = self.markdown_quality_ui.rules;
+        if let Some(label) = self.cached_markdown_status_check_label(serial, revision, rules) {
+            return label;
+        }
+        if self.text.len() > ASYNC_QUALITY_THRESHOLD_BYTES {
+            self.refresh_markdown_diagnostics(ctx);
+            return self
+                .cached_markdown_status_check_label(serial, revision, rules)
+                .unwrap_or_else(|| "Markdown checks: ...".to_owned());
+        }
+        Self::format_markdown_status_label(self.markdown_issue_count())
+    }
+
     fn show_status(&mut self, ui: &mut egui::Ui) {
         let available_width = ui.available_width();
         let show_extended = available_width >= 680.0;
         let show_markdown_checks = available_width >= 900.0;
-        let markdown_issue_count = (self.view == DocumentView::Markdown && show_markdown_checks)
-            .then(|| self.markdown_issue_count());
+        let markdown_checks_label = (self.view == DocumentView::Markdown && show_markdown_checks)
+            .then(|| self.markdown_status_check_label(ui.ctx()));
         let StatusSnapshot {
             line,
             column,
@@ -4696,7 +4904,12 @@ impl NoterApp {
                         document_response.on_hover_text(path.display().to_string());
                     }
                     if !self.retained_save_siblings.is_empty()
-                        && ui.button("Remove verified sibling").clicked()
+                        && ui
+                            .button(Self::retained_siblings_status_label(
+                                self.retained_save_siblings.len(),
+                                cfg!(not(windows)),
+                            ))
+                            .clicked()
                     {
                         self.confirm_retained_sibling_removal =
                             Some(RetainedSiblingPrompt::Confirm);
@@ -4715,25 +4928,7 @@ impl NoterApp {
                         }
                         self.show_persistence_cell(ui, persistence);
                         ui.separator();
-                        if let Some(issue_count) = markdown_issue_count {
-                            let label = if issue_count == 0 {
-                                "Markdown checks: clean".to_owned()
-                            } else {
-                                format!("Markdown checks: {issue_count}")
-                            };
-                            if ui
-                                .add(egui::Button::new(label).frame(false))
-                                .on_hover_text("Open Markdown Diagnostics")
-                                .clicked()
-                            {
-                                self.markdown_quality_ui.diagnostics_open =
-                                    !self.markdown_quality_ui.diagnostics_open;
-                                if self.markdown_quality_ui.diagnostics_open {
-                                    self.refresh_markdown_diagnostics(ui.ctx());
-                                }
-                            }
-                            ui.separator();
-                        }
+                        self.show_status_markdown_checks(ui, markdown_checks_label);
                         if show_extended {
                             ui.label(format!("Zoom {}%", self.editor_zoom.percent()));
                             ui.separator();
@@ -8050,6 +8245,76 @@ mod tests {
             sel_strings.iter().any(|s| s == "4 of 5 words"),
             "status bar should show selection word count `4 of 5 words`, got {sel_strings:?}"
         );
+    }
+
+    #[test]
+    fn uax29_word_navigation_and_count_match_across_nfc_and_nfd_in_gui() {
+        for (source, first_word_len) in [
+            ("café don't", "café".len()),
+            ("cafe\u{0301} don't", "cafe\u{0301}".len()),
+        ] {
+            let mut app = NoterApp {
+                text: source.to_owned(),
+                document: Document::from_bytes(source.as_bytes()).expect("fixture loads"),
+                selection: Selection::caret(0),
+                pending_selection_restore: Some(Selection::caret(0)),
+                ..NoterApp::default()
+            };
+            let context = egui::Context::default();
+            context.set_os(egui::os::OperatingSystem::Windows);
+            theme::configure_styles(&context);
+
+            let initial = context.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| {
+                app.render_frame(ui);
+            });
+            let strings: Vec<String> = rendered_text(&initial)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(
+                strings.iter().any(|s| s == "2 words"),
+                "expected `2 words` for {source:?}, got {strings:?}"
+            );
+
+            // Ctrl+Right across first word, then space, then contraction "don't", then Ctrl+Left.
+            for (time, expected_caret) in [
+                (0.1, first_word_len),
+                (0.2, first_word_len + 1),
+                (0.3, source.len()),
+            ] {
+                let mut input = ui_input(960.0, 600.0, time);
+                input.events = vec![key_press(egui::Modifiers::CTRL, egui::Key::ArrowRight)];
+                let _ = context.run_headless_ui(input, |ui| app.render_frame(ui));
+                assert_eq!(
+                    app.selection,
+                    Selection::caret(expected_caret),
+                    "Ctrl+Right caret mismatch at {time} for {source:?}"
+                );
+            }
+
+            let mut back_input = ui_input(960.0, 600.0, 0.4);
+            back_input.events = vec![key_press(egui::Modifiers::CTRL, egui::Key::ArrowLeft)];
+            let _ = context.run_headless_ui(back_input, |ui| app.render_frame(ui));
+            assert_eq!(app.selection, Selection::caret(first_word_len + 1));
+
+            // Insert at the end of "café " without normalizing existing bytes, then Undo.
+            let mut edit_input = ui_input(960.0, 600.0, 0.5);
+            edit_input.events = vec![egui::Event::Text("!".to_owned())];
+            let _ = context.run_headless_ui(edit_input, |ui| app.render_frame(ui));
+            assert!(app.text.starts_with(&source[..first_word_len]));
+            assert_eq!(app.document.to_bytes(), app.text.as_bytes());
+
+            let windows_command = egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            };
+            let mut undo_input = ui_input(960.0, 600.0, 0.6);
+            undo_input.events = vec![key_press(windows_command, egui::Key::Z)];
+            let _ = context.run_headless_ui(undo_input, |ui| app.render_frame(ui));
+            assert_eq!(app.text, source);
+            assert_eq!(app.document.to_bytes(), source.as_bytes());
+        }
     }
 
     #[test]
@@ -12131,9 +12396,9 @@ selection = \"#2b4f7a\"
         assert_eq!(
             app.markdown_issue_count_with(|_| {
                 analysis_calls.set(analysis_calls.get() + 1);
-                1
+                Some(1)
             }),
-            1
+            Some(1)
         );
         let first_cache = app
             .markdown_issue_cache
@@ -12141,12 +12406,22 @@ selection = \"#2b4f7a\"
         assert_eq!(
             app.markdown_issue_count_with(|_| {
                 analysis_calls.set(analysis_calls.get() + 1);
-                99
+                Some(99)
             }),
-            1
+            Some(1)
         );
         assert_eq!(analysis_calls.get(), 1);
         assert_eq!(app.markdown_issue_cache, Some(first_cache));
+
+        app.markdown_quality_ui.rules = RuleSet::portable_syntax_only();
+        assert_eq!(
+            app.markdown_issue_count_with(|_| {
+                analysis_calls.set(analysis_calls.get() + 1);
+                Some(2)
+            }),
+            Some(2)
+        );
+        assert_eq!(analysis_calls.get(), 2);
 
         app.text = "# First\n".to_owned();
         app.document
@@ -12157,11 +12432,11 @@ selection = \"#2b4f7a\"
         assert_eq!(
             app.markdown_issue_count_with(|_| {
                 analysis_calls.set(analysis_calls.get() + 1);
-                0
+                Some(0)
             }),
-            0
+            Some(0)
         );
-        assert_eq!(analysis_calls.get(), 2);
+        assert_eq!(analysis_calls.get(), 3);
 
         app.document = Document::new();
         app.text = "# First\n\n### Third\n".to_owned();
@@ -12174,17 +12449,202 @@ selection = \"#2b4f7a\"
         assert_eq!(
             app.markdown_issue_count_with(|_| {
                 analysis_calls.set(analysis_calls.get() + 1);
-                1
+                Some(1)
             }),
-            1
+            Some(1)
         );
-        assert_eq!(analysis_calls.get(), 3);
+        assert_eq!(analysis_calls.get(), 4);
         assert_ne!(
             app.markdown_issue_cache
                 .expect("the second analysis result should be cached")
                 .document_serial,
             first_cache.document_serial
         );
+    }
+
+    #[test]
+    fn markdown_status_bar_uses_real_quality_engine_and_ignores_yaml_frontmatter() {
+        let clean_source = concat!(
+            "---\n",
+            "title: Notes\n",
+            "tags: [draft]\n",
+            "---\n\n",
+            "# Notes\n\n",
+            "Clean body referencing [Guide](./guide.md).\n"
+        );
+        let mut app = NoterApp {
+            text: clean_source.to_owned(),
+            selection: Selection::caret(0),
+            view: DocumentView::Markdown,
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("clean fixture loads");
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+
+        let clean_output =
+            context.run_headless_ui(ui_input(1100.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let clean_strings: Vec<String> = rendered_text(&clean_output)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            clean_strings.iter().any(|s| s == "Markdown checks: clean"),
+            "YAML frontmatter should yield clean status bar checks, got {clean_strings:?}"
+        );
+
+        let broken_source = "#NoSpace\n\n[broken]()\n\n```\ncode\n```\n";
+        app.text = broken_source.to_owned();
+        app.document
+            .replace_text(&app.text)
+            .expect("diagnostic fixture loads");
+        let broken_output =
+            context.run_headless_ui(ui_input(1100.0, 600.0, 0.1), |ui| app.render_frame(ui));
+        let broken_strings: Vec<String> = rendered_text(&broken_output)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            broken_strings.iter().any(|s| s == "Markdown checks: 3"),
+            "expected MD018+MD042+MD040 count 3 in status bar, got {broken_strings:?}"
+        );
+
+        app.markdown_quality_ui.rules = RuleSet::portable_syntax_only();
+        let syntax_only_output =
+            context.run_headless_ui(ui_input(1100.0, 600.0, 0.2), |ui| app.render_frame(ui));
+        let syntax_strings: Vec<String> = rendered_text(&syntax_only_output)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            syntax_strings.iter().any(|s| s == "Markdown checks: 2"),
+            "rule toggle should immediately update count to MD018+MD042 (2), got {syntax_strings:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_status_bar_reports_oversized_source_beyond_one_mib_explicitly() {
+        let oversized = "# Big\n\n".to_owned() + &"a".repeat(MAX_QUALITY_SOURCE_BYTES + 1);
+        let mut app = NoterApp {
+            text: oversized,
+            selection: Selection::caret(0),
+            view: DocumentView::Markdown,
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&app.text)
+            .expect("oversized fixture loads");
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+
+        let output =
+            context.run_headless_ui(ui_input(1100.0, 600.0, 0.0), |ui| app.render_frame(ui));
+        let strings: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            strings.iter().any(|s| s == "Markdown checks: >1 MiB"),
+            "oversized markdown file must report `Markdown checks: >1 MiB`, got {strings:?}"
+        );
+    }
+
+    #[test]
+    fn retained_sibling_dialog_exposes_sanitized_basenames_copy_path_and_unix_inspection_only() {
+        assert_eq!(
+            NoterApp::retained_siblings_status_label(1, true),
+            "Retained sibling (1)"
+        );
+        assert_eq!(
+            NoterApp::retained_siblings_status_label(3, true),
+            "Retained siblings (3)"
+        );
+        assert_eq!(
+            NoterApp::retained_siblings_status_label(1, false),
+            "Remove verified sibling"
+        );
+        assert_eq!(
+            NoterApp::retained_siblings_status_label(2, false),
+            "Remove verified siblings (2)"
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sibling_path = temp.path().join("notes.tmp\u{001b}bad");
+        let sibling = RetainedSaveSibling::new(
+            sibling_path.clone(),
+            noter::core::save::FileIdentity::new(1, 42),
+        );
+        let mut app = NoterApp {
+            retained_save_siblings: vec![sibling],
+            confirm_retained_sibling_removal: Some(RetainedSiblingPrompt::Confirm),
+            ..NoterApp::default()
+        };
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+
+        // Unix inspection-only modal: run layout frame then read visible shapes (escaped basename + Copy path + Close, no removal CTA).
+        let _ = context.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| {
+            let ctx = ui.ctx().clone();
+            app.show_retained_sibling_removal_with_policy(&ctx, true);
+        });
+        let unix_output = context.run_headless_ui(ui_input(960.0, 600.0, 0.05), |ui| {
+            let ctx = ui.ctx().clone();
+            app.show_retained_sibling_removal_with_policy(&ctx, true);
+        });
+        let unix_strings: Vec<String> = rendered_text(&unix_output)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            unix_strings.iter().any(|s| s == "Retained save siblings"),
+            "missing heading in {unix_strings:?}"
+        );
+        assert!(unix_strings.iter().any(|s| s == "notes.tmp\\u{1b}bad"));
+        assert!(unix_strings.iter().any(|s| s == "Copy path"));
+        assert!(unix_strings.iter().any(|s| s == "Close"));
+        assert!(!unix_strings.iter().any(|s| s == "Remove Verified Sibling"));
+
+        let copy_pos = rendered_text(&unix_output)
+            .into_iter()
+            .find_map(|(text, pos)| (text == "Copy path").then(|| pos + egui::vec2(8.0, 6.0)))
+            .expect("Copy path button pos");
+        let copy_output = context.run_headless_ui(click_input(960.0, 600.0, 0.1, copy_pos), |ui| {
+            let ctx = ui.ctx().clone();
+            app.show_retained_sibling_removal_with_policy(&ctx, true);
+        });
+        let copied: Vec<String> = copy_output
+            .platform_output
+            .commands
+            .iter()
+            .filter_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(copied, vec![recovery_path_clipboard_text(&sibling_path)]);
+
+        // Windows modal still exposes the verified removal confirmation button alongside the list.
+        let win_context = egui::Context::default();
+        theme::configure_styles(&win_context);
+        let _ = win_context.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| {
+            let ctx = ui.ctx().clone();
+            app.show_retained_sibling_removal_with_policy(&ctx, false);
+        });
+        let win_output = win_context.run_headless_ui(ui_input(960.0, 600.0, 0.05), |ui| {
+            let ctx = ui.ctx().clone();
+            app.show_retained_sibling_removal_with_policy(&ctx, false);
+        });
+        let win_strings: Vec<String> = rendered_text(&win_output)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert!(
+            win_strings
+                .iter()
+                .any(|s| s == "Remove verified retained sibling"),
+            "missing Windows heading in {win_strings:?}"
+        );
+        assert!(win_strings.iter().any(|s| s == "Remove Verified Sibling"));
+        assert!(win_strings.iter().any(|s| s == "notes.tmp\\u{1b}bad"));
     }
 
     #[test]
@@ -14597,5 +15057,96 @@ selection = \"#2b4f7a\"
         app.jump_to_diagnostic_range(std::ops::Range { start: 8, end: 6 });
         app.jump_to_diagnostic_range(0..999);
         assert_eq!(app.selection, Selection::new(6, 15));
+    }
+
+    #[test]
+    fn format_diff_preview_line_visualizes_trailing_whitespace_escapes_controls_and_truncates() {
+        assert_eq!(format_diff_preview_line(""), "(blank line)");
+        assert_eq!(format_diff_preview_line("   "), "\u{00B7}\u{00B7}\u{00B7}");
+        assert_eq!(
+            format_diff_preview_line("  kept\tmid  \t "),
+            "  kept\\tmid\u{00B7}\u{00B7}\u{2192}\u{00B7}"
+        );
+        assert_eq!(
+            format_diff_preview_line("safe\u{001b}[31m\u{202E} "),
+            "safe\\u{1b}[31m\\u{202e}\u{00B7}"
+        );
+
+        let long_utf8 = "é".repeat(300);
+        let truncated = format_diff_preview_line(&long_utf8);
+        assert_eq!(truncated.chars().count(), MAX_FORMAT_DIFF_PREVIEW_CHARS);
+        assert!(truncated.ends_with("..."));
+
+        let mut app = NoterApp::default();
+        let tricky = "# Heading\u{001b}   \n\n\nBody\n";
+        app.text = tricky.to_owned();
+        app.document.replace_text(tricky).expect("set tricky");
+        app.open_format_markdown_preview();
+        let FormatDialogState::Proposed(ref proposal) = app.markdown_quality_ui.format_dialog
+        else {
+            panic!("expected FormatDialogState::Proposed");
+        };
+        let proposal = proposal.clone();
+        let ctx = egui::Context::default();
+        theme::configure_styles(&ctx);
+        let _ = ctx.run_headless_ui(ui_input(960.0, 600.0, 0.0), |ui| {
+            show_format_diff_preview(ui, &proposal, egui::Color32::GREEN);
+        });
+        let output = ctx.run_headless_ui(ui_input(960.0, 600.0, 0.05), |ui| {
+            show_format_diff_preview(ui, &proposal, egui::Color32::GREEN);
+        });
+        let lines: Vec<String> = rendered_text(&output).into_iter().map(|(t, _)| t).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "  - # Heading\\u{1b}\u{00B7}\u{00B7}\u{00B7}"),
+            "missing sanitized trailing-space preview in {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line == "  - (blank line)"),
+            "missing explicit blank-line marker in {lines:?}"
+        );
+    }
+
+    #[test]
+    fn status_bar_markdown_checks_offload_above_async_threshold_without_blocking() {
+        let mut large_source = String::from("##Heading\n\n");
+        let paragraph = "Steady Markdown prose line for async status checks.\n";
+        while large_source.len() <= ASYNC_QUALITY_THRESHOLD_BYTES + 2048 {
+            large_source.push_str(paragraph);
+        }
+
+        let mut app = NoterApp {
+            view: DocumentView::Markdown,
+            text: large_source.clone(),
+            ..NoterApp::default()
+        };
+        app.document
+            .replace_text(&large_source)
+            .expect("load large markdown source");
+
+        let ctx = egui::Context::default();
+        theme::configure_styles(&ctx);
+        let initial_label = app.markdown_status_check_label(&ctx);
+        assert_eq!(initial_label, "Markdown checks: ...");
+        assert!(app.markdown_quality_ui.in_flight.is_some());
+
+        let mut final_label = initial_label;
+        for _ in 0..1_000 {
+            if app.markdown_quality_ui.in_flight.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            final_label = app.markdown_status_check_label(&ctx);
+        }
+        assert!(app.markdown_quality_ui.in_flight.is_none());
+        assert_eq!(final_label, "Markdown checks: 1");
+
+        // Above MAX_QUALITY_SOURCE_BYTES reports the size limit directly.
+        app.text = "a".repeat(MAX_QUALITY_SOURCE_BYTES + 16);
+        assert_eq!(
+            app.markdown_status_check_label(&ctx),
+            "Markdown checks: >1 MiB"
+        );
     }
 }

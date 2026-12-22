@@ -1,9 +1,11 @@
 # Native Markdown Mode
 
-**Reviewed:** 2026-08-02
+**Updated:** 2026-12-21
 
-**Status:** Early source-backed formatted editing is available. The complete
-contract below remains in progress.
+**Status:** Source-backed Markdown editing, bounded M6 diagnostics, and
+deterministic whole-document Format Markdown are implemented. Continuous
+whole-document editing (#52) and native accessibility/IME parity remain in
+progress.
 
 ## Purpose
 
@@ -175,9 +177,18 @@ complete.
   candidate before any semantic validation pass. An adversarial same-frame edit
   or formatting expansion receives one plain bounded layout section, commits
   exact source, and falls back to Text Mode with the exceeded budget.
-- Diagnostics are a conservative initial set, not a complete Markdown linter.
-- Whole-document Format, reviewed diffs, semantic-equivalence checks, and safe
-  fixes are not implemented.
+- Status-bar `Markdown checks` in Markdown Mode uses the same bounded
+  `analyze_quality` engine (PortableGFM profile, active rule toggles, and YAML/TOML
+  front-matter isolation) as `View > Markdown Diagnostics...`, offloading analyses
+  above 64 KiB to the cancellable background worker (`Markdown checks: ...`) and
+  reporting `>1 MiB` or parser-budget limits explicitly.
+- Whole-document `Edit > Format Markdown...` computes reviewed Eugene Myers
+  `O((N + M) * D)` SES diffs, sanitizes and visualizes trailing spaces/tabs and
+  blank lines in previews, verifies CommonMark/GFM semantic equivalence, preserves
+  BOM, line endings, front matter, code/HTML opaque regions, and commits as one
+  undo step. Expanded M6 conformance and continuous editing evidence remains
+  tracked in [M6 Conformance Profile](evidence/m6-conformance-profile.md) and
+  `#52`/`#54`.
 
 Text Mode remains the recovery path for unsupported or malformed source.
 

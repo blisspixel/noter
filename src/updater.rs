@@ -410,18 +410,21 @@ fn parse_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
         .and_then(|s| u16::from_str_radix(s, 16).ok())
 }
 
-/// Parses a `<64 hex>  <filename>` `.sha256` sidecar file and requires an exact
-/// 64-character hexadecimal digest (and matching filename when present).
+/// Parses a single-entry `<64 hex>  <filename>` `.sha256` sidecar file and
+/// requires an exact 64-character hexadecimal digest (and matching filename
+/// when present), rejecting multi-line files or unexpected trailing tokens.
 ///
 /// # Errors
 ///
 /// Returns an error if the checksum file is malformed or names another file.
 pub fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<String, String> {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
+    let mut non_empty = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let line = non_empty
+        .next()
         .ok_or_else(|| "SHA-256 checksum file is empty".to_owned())?;
+    if non_empty.next().is_some() {
+        return Err("SHA-256 checksum file must contain a single entry".to_owned());
+    }
     let mut parts = line.split_whitespace();
     let digest = parts
         .next()
@@ -437,6 +440,9 @@ pub fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<Strin
                 escape_terminal_text(listed)
             ));
         }
+    }
+    if parts.next().is_some() {
+        return Err("SHA-256 checksum file contains unexpected trailing tokens".to_owned());
     }
     Ok(digest.to_ascii_lowercase())
 }
@@ -1525,6 +1531,30 @@ mod tests {
         let sidecar = format!("{}  evil\x1b]52;c;YQ==\x07.zip\n", "a".repeat(64));
         let err = parse_sha256_sidecar(&sidecar, "expected.zip").expect_err("mismatch");
         assert!(!err.chars().any(is_terminal_unsafe), "escaped: {err:?}");
+
+        // Valid single-line digest-only and starred/unstarred forms succeed; multi-line or trailing tokens fail.
+        let digest = "A".repeat(64);
+        assert_eq!(
+            parse_sha256_sidecar(&digest, "noter.zip").expect("digest only"),
+            "a".repeat(64)
+        );
+        assert_eq!(
+            parse_sha256_sidecar(&format!("\n  {digest} *noter.zip  \r\n"), "noter.zip")
+                .expect("starred sidecar with blank lines"),
+            "a".repeat(64)
+        );
+        let multi_line = format!("{digest}  noter.zip\n{}  other.zip\n", "b".repeat(64));
+        assert!(
+            parse_sha256_sidecar(&multi_line, "noter.zip")
+                .expect_err("multi-line")
+                .contains("single entry")
+        );
+        let extra_tokens = format!("{digest}  noter.zip extra\n");
+        assert!(
+            parse_sha256_sidecar(&extra_tokens, "noter.zip")
+                .expect_err("trailing token")
+                .contains("trailing tokens")
+        );
 
         // Curl base args disable ~/.curlrc (`-q` first) and restrict redirects.
         let args = CurlTransport::base_args(1024, "20");

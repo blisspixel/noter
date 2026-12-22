@@ -8,10 +8,10 @@ fn main() {
     let hold = std::env::args().any(|argument| argument == "--hold");
     let prefix_bytes = if hold { 16 * 1024 * 1024 } else { 1024 };
     let mut source = "a".repeat(prefix_bytes);
-    source.push_str("  界\u{202E}");
+    source.push_str("  界\u{202E}!");
 
-    let control_start = source.len() - '\u{202E}'.len_utf8();
-    let wide_start = control_start - '界'.len_utf8();
+    let punct_start = source.len() - '!'.len_utf8();
+    let wide_start = source.len() - "界\u{202E}!".len();
     assert_eq!(
         move_caret(
             &source,
@@ -19,12 +19,12 @@ fn main() {
             MoveDirection::Backward,
             MoveUnit::Word
         ),
-        control_start
+        punct_start
     );
     assert_eq!(
         move_caret(
             &source,
-            control_start,
+            punct_start,
             MoveDirection::Backward,
             MoveUnit::Word
         ),

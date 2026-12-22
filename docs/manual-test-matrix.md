@@ -13,7 +13,11 @@ unit tests, and coverage cannot prove.
 - Build profile and packaging:
 - Tester:
 - Date:
-- Operating system, version, and build:
+- **Operating system, version, build, and architecture:**
+  - Pending native Apple Silicon M1 (`aarch64-apple-darwin`) hardware record:
+    record exact macOS version floor, build number, VoiceOver, ProMotion/Retina
+    scaling, APFS save/recovery, and clean install/uninstall when natively
+    exercised (intended macOS qualification baseline).
 - Desktop session, if Linux:
 - CPU and memory:
 - Display resolution, refresh rate, and scaling:

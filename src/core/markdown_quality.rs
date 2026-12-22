@@ -1248,6 +1248,144 @@ fn build_formatted_candidate(
     Ok(candidate)
 }
 
+const MAX_MYERS_EDIT_DISTANCE: usize = 512;
+
+fn push_diff_gap(
+    hunks: &mut Vec<FormatDiffHunk>,
+    prefix: usize,
+    b_mid: &[&str],
+    b_range: std::ops::Range<usize>,
+    a_mid: &[&str],
+    a_range: std::ops::Range<usize>,
+) {
+    let gap_b = b_range.len();
+    let gap_a = a_range.len();
+    let paired = gap_b.min(gap_a);
+    for offset in 0..paired {
+        hunks.push(FormatDiffHunk {
+            original_line: prefix + b_range.start + offset + 1,
+            before: Some(b_mid[b_range.start + offset].to_owned()),
+            after: Some(a_mid[a_range.start + offset].to_owned()),
+        });
+    }
+    for offset in paired..gap_b {
+        hunks.push(FormatDiffHunk {
+            original_line: prefix + b_range.start + offset + 1,
+            before: Some(b_mid[b_range.start + offset].to_owned()),
+            after: None,
+        });
+    }
+    for offset in paired..gap_a {
+        hunks.push(FormatDiffHunk {
+            original_line: prefix + b_range.end + 1,
+            before: None,
+            after: Some(a_mid[a_range.start + offset].to_owned()),
+        });
+    }
+}
+
+const fn myers_step_down(prev_round: &[usize], u: usize, d: usize) -> bool {
+    u == 0 || (u < d && prev_round[u - 1] < prev_round[u])
+}
+
+fn myers_backtrack_anchors(
+    trace: &[usize],
+    n: usize,
+    m: usize,
+    d_hit: usize,
+    u_hit: usize,
+) -> Vec<(usize, usize)> {
+    let mut rev_anchors = Vec::new();
+    let mut x = n;
+    let mut y = m;
+    let mut cur_u = u_hit;
+
+    for d in (1..=d_hit).rev() {
+        let prev_start = (d - 1) * d / 2;
+        let prev_round = &trace[prev_start..prev_start + d];
+        let down = myers_step_down(prev_round, cur_u, d);
+        let (prev_u, x_start) = if down {
+            (cur_u, prev_round[cur_u])
+        } else {
+            (cur_u - 1, prev_round[cur_u - 1] + 1)
+        };
+        let snake_len = x - x_start;
+        for _ in 0..snake_len {
+            x -= 1;
+            y -= 1;
+            rev_anchors.push((x, y));
+        }
+        if down {
+            y -= 1;
+        } else {
+            x -= 1;
+        }
+        cur_u = prev_u;
+    }
+
+    for idx in (0..x).rev() {
+        rev_anchors.push((idx, idx));
+    }
+    rev_anchors.reverse();
+    rev_anchors
+}
+
+/// Computes optimal LCS anchor pairs in `O((N + M) * D)` time and `O(D^2)`
+/// triangular trace space using Eugene Myers' greedy shortest edit script
+/// algorithm, returning `None` when edit distance exceeds [`MAX_MYERS_EDIT_DISTANCE`].
+fn myers_lcs_anchors(b_mid: &[&str], a_mid: &[&str]) -> Option<Vec<(usize, usize)>> {
+    let n = b_mid.len();
+    let m = a_mid.len();
+
+    let snake0 = b_mid
+        .iter()
+        .zip(a_mid.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    if snake0 == n || snake0 == m {
+        return Some((0..snake0).map(|idx| (idx, idx)).collect());
+    }
+
+    // Store active diagonals `u in 0..=d` (`k = 2*u - d`) in a flat triangular buffer
+    // so only rounds `0..=D` allocate space and `while`-loop timeout risk is avoided.
+    let mut trace = Vec::with_capacity(64);
+    trace.push(snake0);
+
+    for d in 1..=MAX_MYERS_EDIT_DISTANCE {
+        let prev_start = (d - 1) * d / 2;
+        for u in 0..=d {
+            let x_start = {
+                let prev_round = &trace[prev_start..prev_start + d];
+                if myers_step_down(prev_round, u, d) {
+                    prev_round[u]
+                } else {
+                    prev_round[u - 1] + 1
+                }
+            };
+            let y_start = x_start + d - 2 * u;
+            let snake = if let (Some(b_tail), Some(a_tail)) =
+                (b_mid.get(x_start..), a_mid.get(y_start..))
+            {
+                b_tail
+                    .iter()
+                    .zip(a_tail.iter())
+                    .take_while(|(left, right)| left == right)
+                    .count()
+            } else {
+                0
+            };
+            let x = x_start + snake;
+            let y = y_start + snake;
+            if x == n && y == m {
+                return Some(myers_backtrack_anchors(&trace, n, m, d, u));
+            }
+            trace.push(x);
+        }
+    }
+
+    None
+}
+
 fn compute_line_diff(before: &str, after: &str) -> FormatDiff {
     let before_lines: Vec<&str> = logical_lines(before)
         .map(super::line_endings::LineSegment::content)
@@ -1255,19 +1393,49 @@ fn compute_line_diff(before: &str, after: &str) -> FormatDiff {
     let after_lines: Vec<&str> = logical_lines(after)
         .map(super::line_endings::LineSegment::content)
         .collect();
-    let max_len = before_lines.len().max(after_lines.len());
+
+    let prefix = before_lines
+        .iter()
+        .zip(&after_lines)
+        .take_while(|(left, right)| left == right)
+        .count();
+
+    let suffix = before_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(after_lines[prefix..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+
+    let b_mid = &before_lines[prefix..before_lines.len() - suffix];
+    let a_mid = &after_lines[prefix..after_lines.len() - suffix];
     let mut hunks = Vec::new();
-    for idx in 0..max_len {
-        let left = before_lines.get(idx).copied();
-        let right = after_lines.get(idx).copied();
-        if left != right {
-            hunks.push(FormatDiffHunk {
-                original_line: idx + 1,
-                before: left.map(str::to_owned),
-                after: right.map(str::to_owned),
-            });
+
+    if let Some(anchors) = myers_lcs_anchors(b_mid, a_mid) {
+        let mut bi = 0;
+        let mut ai = 0;
+        for (next_b, next_a) in anchors
+            .into_iter()
+            .chain(std::iter::once((b_mid.len(), a_mid.len())))
+        {
+            push_diff_gap(&mut hunks, prefix, b_mid, bi..next_b, a_mid, ai..next_a);
+            bi = next_b + 1;
+            ai = next_a + 1;
+        }
+    } else {
+        for idx in 0..b_mid.len().max(a_mid.len()) {
+            let left = b_mid.get(idx).copied();
+            let right = a_mid.get(idx).copied();
+            if left != right {
+                hunks.push(FormatDiffHunk {
+                    original_line: prefix + idx + 1,
+                    before: left.map(str::to_owned),
+                    after: right.map(str::to_owned),
+                });
+            }
         }
     }
+
     if hunks.is_empty() && before != after {
         // Only a final newline or line-ending difference occurred on the last line.
         let last_line = before_lines.len().max(1);
@@ -2432,6 +2600,564 @@ mod tests {
                 rule,
                 rule.code()
             );
+        }
+    }
+
+    #[test]
+    fn line_diff_resynchronizes_single_blank_line_deletion_without_trailing_drift() {
+        let mut before_lines = vec![
+            "# Heading".to_owned(),
+            String::new(),
+            "Intro paragraph.".to_owned(),
+            String::new(),
+            String::new(),
+        ];
+        before_lines.extend((6..=50).map(|n| format!("Line {n} stays identical.")));
+        let before = format!("{}\n", before_lines.join("\n"));
+
+        let mut after_lines = before_lines.clone();
+        after_lines.remove(4);
+        let after = format!("{}\n", after_lines.join("\n"));
+
+        let diff = compute_line_diff(&before, &after);
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(
+            diff.hunks[0],
+            FormatDiffHunk {
+                original_line: 5,
+                before: Some(String::new()),
+                after: None,
+            }
+        );
+    }
+
+    #[test]
+    fn line_diff_tracks_combined_blank_line_deletion_and_trailing_space_trim() {
+        let before = "# Title\n\nParagraph.\n\n\nAnchor stays.\nNext body   \nTail line\n";
+        let after = "# Title\n\nParagraph.\n\nAnchor stays.\nNext body\nTail line\n";
+        let diff = compute_line_diff(before, after);
+        assert_eq!(
+            diff.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 5,
+                    before: Some(String::new()),
+                    after: None,
+                },
+                FormatDiffHunk {
+                    original_line: 7,
+                    before: Some("Next body   ".to_owned()),
+                    after: Some("Next body".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn line_diff_handles_insertions_deletions_mixed_gaps_and_tie_breaks() {
+        // Pure insertion at end uses 1-based line past the last original line.
+        let inserted = compute_line_diff("a\nb\n", "a\nb\nc\n");
+        assert_eq!(
+            inserted.hunks,
+            vec![FormatDiffHunk {
+                original_line: 3,
+                before: None,
+                after: Some("c".to_owned()),
+            }]
+        );
+
+        // Final-newline-only difference preserves final newline hunk.
+        let final_nl = compute_line_diff("only line", "only line\n");
+        assert_eq!(final_nl.hunks.len(), 1);
+        assert_eq!(final_nl.hunks[0].original_line, 1);
+
+        // Swap tie-break prefers advancing before_mid first (`>=`).
+        let swapped = compute_line_diff("x\na\n", "a\nx\n");
+        assert_eq!(
+            swapped.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 1,
+                    before: Some("x".to_owned()),
+                    after: None,
+                },
+                FormatDiffHunk {
+                    original_line: 3,
+                    before: None,
+                    after: Some("x".to_owned()),
+                },
+            ]
+        );
+
+        // Duplicate boundary prefix/suffix lines prove strict `<` termination.
+        let dup_insert = compute_line_diff("a\n", "a\na\n");
+        assert_eq!(
+            dup_insert.hunks,
+            vec![FormatDiffHunk {
+                original_line: 2,
+                before: None,
+                after: Some("a".to_owned()),
+            }]
+        );
+        let dup_delete = compute_line_diff("a\na\n", "a\n");
+        assert_eq!(
+            dup_delete.hunks,
+            vec![FormatDiffHunk {
+                original_line: 2,
+                before: Some("a".to_owned()),
+                after: None,
+            }]
+        );
+
+        // Mixed 2-to-1 and 1-to-2 gaps verify paired modification + deletion/insertion offsets.
+        let two_to_one = compute_line_diff("keep\nx1\nx2\ntail\n", "keep\ny1\ntail\n");
+        assert_eq!(
+            two_to_one.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 2,
+                    before: Some("x1".to_owned()),
+                    after: Some("y1".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 3,
+                    before: Some("x2".to_owned()),
+                    after: None,
+                },
+            ]
+        );
+        let one_to_two = compute_line_diff("keep\nx1\ntail\n", "keep\ny1\ny2\ntail\n");
+        assert_eq!(
+            one_to_two.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 2,
+                    before: Some("x1".to_owned()),
+                    after: Some("y1".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 3,
+                    before: None,
+                    after: Some("y2".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn line_diff_handles_multi_anchor_offsets_and_lcs_subsequence() {
+        // Non-zero prefix (`3`) + suffix (`2`) with middle anchors and 3-to-2 / 1-to-3 gaps
+        // exercises non-zero gap offsets (`b_range.start > 0`, `a_range.start > 0`, `offset > 0` in all loops)
+        // plus LCS subsequence selection (`u, v` over single `w`).
+        let multi_before = "p1\np2\np3\nold1\na1\nw\nu\nv\na2\nb1\nb2\nb3\na3\nb4\ns1\ns2\n";
+        let multi_after = "p1\np2\np3\nnew1\na1\nu\nv\nw\na2\ny1\ny2\na3\ny3\ny4\ny5\ns1\ns2\n";
+        let multi = compute_line_diff(multi_before, multi_after);
+        assert_eq!(
+            multi.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 4,
+                    before: Some("old1".to_owned()),
+                    after: Some("new1".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 6,
+                    before: Some("w".to_owned()),
+                    after: None,
+                },
+                FormatDiffHunk {
+                    original_line: 9,
+                    before: None,
+                    after: Some("w".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 10,
+                    before: Some("b1".to_owned()),
+                    after: Some("y1".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 11,
+                    before: Some("b2".to_owned()),
+                    after: Some("y2".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 12,
+                    before: Some("b3".to_owned()),
+                    after: None,
+                },
+                FormatDiffHunk {
+                    original_line: 14,
+                    before: Some("b4".to_owned()),
+                    after: Some("y3".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 15,
+                    before: None,
+                    after: Some("y4".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 15,
+                    before: None,
+                    after: Some("y5".to_owned()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn line_diff_resynchronizes_repeated_lines_with_deterministic_tie_breaks() {
+        // Repeated identical lines after an anchor distinguish `+= 1` vs `*= 1` in LCS backtrack
+        // and verify DP indexing at `(i >= 2, j >= 2)` across asymmetric subsequence choices.
+        let rep_a = compute_line_diff("d\nu\nv\nend_a\n", "x\nu\nu\ny\nend_b\n");
+        assert_eq!(
+            rep_a.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 1,
+                    before: Some("d".to_owned()),
+                    after: Some("x".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 3,
+                    before: Some("v".to_owned()),
+                    after: Some("u".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 4,
+                    before: Some("end_a".to_owned()),
+                    after: Some("y".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 5,
+                    before: None,
+                    after: Some("end_b".to_owned()),
+                },
+            ]
+        );
+        let rep_b = compute_line_diff("d\nq\nq\nend_a\n", "x\nq\nq\nend_b\n");
+        assert_eq!(
+            rep_b.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 1,
+                    before: Some("d".to_owned()),
+                    after: Some("x".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 4,
+                    before: Some("end_a".to_owned()),
+                    after: Some("end_b".to_owned()),
+                },
+            ]
+        );
+        // Distinct endings force choosing advancing `j` (`dp[i+1][j] < dp[i][j+1]`) at i=2, j=2.
+        let dp_choose_j = compute_line_diff("d0\nd1\nu\nv\ny\n", "x0\nx1\ny\nu\nv\n");
+        assert_eq!(
+            dp_choose_j.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 1,
+                    before: Some("d0".to_owned()),
+                    after: Some("x0".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 2,
+                    before: Some("d1".to_owned()),
+                    after: Some("x1".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 3,
+                    before: None,
+                    after: Some("y".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 5,
+                    before: Some("y".to_owned()),
+                    after: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn line_diff_prefix_suffix_stripping_and_myers_ses_bounds() {
+        use std::fmt::Write as _;
+
+        assert_eq!(MAX_MYERS_EDIT_DISTANCE, 512);
+
+        // Common prefix/suffix stripping handles >501-line documents cleanly in 1 hunk.
+        let mut common_510 = String::new();
+        for i in 1..=510 {
+            let _ = writeln!(common_510, "same-{i}");
+        }
+        let prefix_stripped = compute_line_diff(&format!("{common_510}removed\n"), &common_510);
+        assert_eq!(
+            prefix_stripped.hunks,
+            vec![FormatDiffHunk {
+                original_line: 511,
+                before: Some("removed".to_owned()),
+                after: None,
+            }]
+        );
+        let suffix_stripped = compute_line_diff(&format!("removed\n{common_510}"), &common_510);
+        assert_eq!(
+            suffix_stripped.hunks,
+            vec![FormatDiffHunk {
+                original_line: 1,
+                before: Some("removed".to_owned()),
+                after: None,
+            }]
+        );
+
+        // Direct Myers tests cover `d = 0` snake fast-paths, diagonal tie-break (`<`),
+        // and O(1) empty-slice fast-paths above MAX_MYERS_EDIT_DISTANCE.
+        assert_eq!(
+            myers_lcs_anchors(&["p", "q"], &["p", "q"]),
+            Some(vec![(0, 0), (1, 1)])
+        );
+        assert_eq!(
+            myers_lcs_anchors(&["p", "q"], &["p", "q", "r"]),
+            Some(vec![(0, 0), (1, 1)])
+        );
+        assert_eq!(
+            myers_lcs_anchors(&["p", "q", "r"], &["p", "q"]),
+            Some(vec![(0, 0), (1, 1)])
+        );
+        let mut extended_right = vec!["p", "q"];
+        extended_right.extend(std::iter::repeat_n("x", 600));
+        assert_eq!(
+            myers_lcs_anchors(&["p", "q"], &extended_right),
+            Some(vec![(0, 0), (1, 1)])
+        );
+        assert_eq!(
+            myers_lcs_anchors(&extended_right, &["p", "q"]),
+            Some(vec![(0, 0), (1, 1)])
+        );
+        assert_eq!(
+            myers_lcs_anchors(&["p", "x"], &["p", "y"]),
+            Some(vec![(0, 0)])
+        );
+        assert_eq!(
+            myers_lcs_anchors(&["a", "y"], &["z", "a"]),
+            Some(vec![(0, 1)])
+        );
+        assert_eq!(myers_lcs_anchors(&[], &["x"; 600]), Some(Vec::new()));
+        assert_eq!(myers_lcs_anchors(&["x"; 600], &[]), Some(Vec::new()));
+
+        let mut pure_insert_600 = String::new();
+        for i in 1..=600 {
+            let _ = writeln!(pure_insert_600, "ins-{i}");
+        }
+        let inserted_diff = compute_line_diff("", &pure_insert_600);
+        assert_eq!(inserted_diff.hunks.len(), 600);
+        assert!(inserted_diff.hunks.iter().all(|h| h.original_line == 1));
+        let deleted_diff = compute_line_diff(&pure_insert_600, "");
+        assert_eq!(deleted_diff.hunks.len(), 600);
+        assert_eq!(deleted_diff.hunks[599].original_line, 600);
+    }
+
+    #[test]
+    fn line_diff_myers_ses_handles_6k_sparse_docs_and_exact_512_513_bounds() {
+        use std::fmt::Write as _;
+
+        // 6,000-line document (R * C > 34M cells) with 2 distant single-line edits
+        // resolves in O((N + M) * D) without quadratic DP truncation.
+        let mut before_6k = String::new();
+        let mut after_6k = String::new();
+        for i in 1..=6_000 {
+            if i != 50 {
+                let _ = writeln!(before_6k, "line-{i}");
+            }
+            let _ = writeln!(after_6k, "line-{i}");
+            if i == 5_950 {
+                after_6k.push_str("inserted-tail-note\n");
+            }
+        }
+        let sparse_6k = compute_line_diff(&before_6k, &after_6k);
+        assert_eq!(
+            sparse_6k.hunks,
+            vec![
+                FormatDiffHunk {
+                    original_line: 50,
+                    before: None,
+                    after: Some("line-50".to_owned()),
+                },
+                FormatDiffHunk {
+                    original_line: 5_950,
+                    before: None,
+                    after: Some("inserted-tail-note".to_owned()),
+                },
+            ]
+        );
+
+        // Exact D == 512 succeeds via Myers and resynchronizes around shifted + same-index lines.
+        let build_boundary_pair = |extra_after_tail: bool| {
+            let mut b = String::new();
+            let mut a = String::new();
+            for i in 0..128 {
+                let _ = writeln!(b, "b-head-{i}");
+            }
+            for i in 0..129 {
+                let _ = writeln!(a, "a-head-{i}");
+            }
+            b.push_str("shifted\n");
+            a.push_str("shifted\n");
+            for i in 0..71 {
+                let _ = writeln!(b, "b-mid-{i}");
+            }
+            for i in 0..70 {
+                let _ = writeln!(a, "a-mid-{i}");
+            }
+            b.push_str("same-idx\n");
+            a.push_str("same-idx\n");
+            for i in 0..56 {
+                let _ = writeln!(b, "b-tail-{i}");
+            }
+            let tail_a = if extra_after_tail { 59 } else { 58 };
+            for i in 0..tail_a {
+                let _ = writeln!(a, "a-tail-{i}");
+            }
+            (b, a)
+        };
+
+        let (before_512, after_512) = build_boundary_pair(false);
+        let at_limit = compute_line_diff(&before_512, &after_512);
+        assert!(!at_limit.hunks.iter().any(|h| {
+            matches!(h.before.as_deref(), Some("shifted" | "same-idx"))
+                || matches!(h.after.as_deref(), Some("shifted" | "same-idx"))
+        }));
+
+        // D == 513 exceeds MAX_MYERS_EDIT_DISTANCE and falls back to linear diffing:
+        // shifted lines appear in hunks while same-index identical lines are omitted.
+        let (before_513, after_513) = build_boundary_pair(true);
+        let above_limit = compute_line_diff(&before_513, &after_513);
+        assert!(above_limit.hunks.iter().any(|h| {
+            h.original_line == 129
+                && h.before.as_deref() == Some("shifted")
+                && h.after.as_deref() == Some("a-head-128")
+        }));
+        assert!(above_limit.hunks.iter().any(|h| {
+            h.original_line == 130
+                && h.before.as_deref() == Some("b-mid-0")
+                && h.after.as_deref() == Some("shifted")
+        }));
+        assert!(!above_limit.hunks.iter().any(|h| {
+            h.before.as_deref() == Some("same-idx") || h.after.as_deref() == Some("same-idx")
+        }));
+    }
+
+    mod line_diff_proptests {
+        use proptest::prelude::*;
+
+        use super::super::*;
+
+        fn encode_lines(lines: &[String]) -> String {
+            if lines.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", lines.join("\n"))
+            }
+        }
+
+        fn reconstruct_after_lines(
+            before_lines: &[String],
+            hunks: &[FormatDiffHunk],
+        ) -> Vec<String> {
+            let mut rebuilt = Vec::new();
+            let mut b_idx = 0usize;
+            for hunk in hunks {
+                let target_idx = hunk
+                    .original_line
+                    .checked_sub(1)
+                    .expect("1-based hunk line number");
+                assert!(target_idx >= b_idx, "hunks must advance monotonically");
+                assert!(target_idx <= before_lines.len());
+                while b_idx < target_idx {
+                    rebuilt.push(before_lines[b_idx].clone());
+                    b_idx += 1;
+                }
+                match (&hunk.before, &hunk.after) {
+                    (Some(b_line), Some(a_line)) => {
+                        assert_eq!(&before_lines[b_idx], b_line);
+                        b_idx += 1;
+                        rebuilt.push(a_line.clone());
+                    }
+                    (Some(b_line), None) => {
+                        assert_eq!(&before_lines[b_idx], b_line);
+                        b_idx += 1;
+                    }
+                    (None, Some(a_line)) => {
+                        assert_eq!(target_idx, b_idx);
+                        rebuilt.push(a_line.clone());
+                    }
+                    (None, None) => panic!("diff hunk cannot have both None"),
+                }
+            }
+            while b_idx < before_lines.len() {
+                rebuilt.push(before_lines[b_idx].clone());
+                b_idx += 1;
+            }
+            rebuilt
+        }
+
+        fn reference_dp_lcs_len(before_lines: &[String], after_lines: &[String]) -> usize {
+            let cols = after_lines.len();
+            let mut prev = vec![0usize; cols + 1];
+            let mut curr = vec![0usize; cols + 1];
+            for b_line in before_lines {
+                for (j, a_line) in after_lines.iter().enumerate() {
+                    curr[j + 1] = if b_line == a_line {
+                        prev[j] + 1
+                    } else {
+                        prev[j + 1].max(curr[j])
+                    };
+                }
+                std::mem::swap(&mut prev, &mut curr);
+                curr.fill(0);
+            }
+            prev[cols]
+        }
+
+        proptest! {
+            #[test]
+            fn compute_line_diff_is_reconstructive_optimal_and_deterministic(
+                before_lines in prop::collection::vec(prop_oneof!["", "a", "b", "c", "d", "e"], 0..48),
+                after_lines in prop::collection::vec(prop_oneof!["", "a", "b", "c", "d", "e"], 0..48),
+            ) {
+                let before = encode_lines(&before_lines);
+                let after = encode_lines(&after_lines);
+                let diff = compute_line_diff(&before, &after);
+                let diff_again = compute_line_diff(&before, &after);
+                prop_assert_eq!(&diff, &diff_again);
+
+                let rebuilt = reconstruct_after_lines(&before_lines, &diff.hunks);
+                prop_assert_eq!(&rebuilt, &after_lines);
+
+                let ses_cost: usize = diff
+                    .hunks
+                    .iter()
+                    .map(|h| match (&h.before, &h.after) {
+                        (Some(_), Some(_)) => 2,
+                        (Some(_), None) | (None, Some(_)) => 1,
+                        (None, None) => 0,
+                    })
+                    .sum();
+                let lcs_len = reference_dp_lcs_len(&before_lines, &after_lines);
+                let expected_cost = before_lines.len() + after_lines.len() - 2 * lcs_len;
+                prop_assert_eq!(ses_cost, expected_cost);
+
+                let reverse = compute_line_diff(&after, &before);
+                let reverse_cost: usize = reverse
+                    .hunks
+                    .iter()
+                    .map(|h| match (&h.before, &h.after) {
+                        (Some(_), Some(_)) => 2,
+                        (Some(_), None) | (None, Some(_)) => 1,
+                        (None, None) => 0,
+                    })
+                    .sum();
+                prop_assert_eq!(reverse_cost, expected_cost);
+            }
         }
     }
 }

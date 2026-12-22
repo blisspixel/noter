@@ -331,7 +331,10 @@ The complete desktop-scale and compositor matrix remains a beta.3/RC gate.
   the candidate window follows the caret.
 - **FR-085 Display:** Support high DPI, 125 to 200 percent scaling, high contrast,
   and visible focus and selection states. Support macOS ProMotion (120Hz) and
-  Windows/Linux high refresh rates without dropped frames.
+  Windows/Linux high refresh rates without dropped frames. Apple Silicon ARM64
+  (`aarch64-apple-darwin`, including M1-class hardware) is the intended macOS
+  qualification baseline; exact minimum macOS version floor and physical M1
+  hardware verification remain pending until natively exercised.
 - **FR-086 Dialogs:** Use system file dialogs. The rendered application chrome is
   consistent and system-integrated; native widget appearance is not promised.
 

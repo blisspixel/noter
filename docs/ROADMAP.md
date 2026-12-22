@@ -190,11 +190,33 @@ does not expand unsafe UI surface.
 
 ### Maintenance after beta.2.4
 
+- Unified Unicode UAX #29 (`unicode-segmentation`) word counting and word
+  navigation across `src/core/word_count.rs`, `src/core/navigation.rs`,
+  `src/tui/mod.rs`, and the desktop editor, with bounded 16 KiB context
+  incremental recounts, streaming 8 KiB rope scans, ASCII-run collapsing for
+  oversized runs, randomized 5,000-edit oracle parity, an exhaustive 20-class
+  sync-boundary soundness proof, and NFC/NFD byte preservation (`#125`).
+- Upgraded `Format Markdown...` line diffing (`compute_line_diff`) to Eugene
+  Myers' `O((N + M) * D)` shortest edit script (`MAX_MYERS_EDIT_DISTANCE = 512`)
+  with reconstruction/optimality proptests, hardened format diff previews
+  (blank-line markers, trailing space/tab visualization, control/bidi escaping,
+  and 240-scalar caps), offloaded status-bar `Markdown checks` above 64 KiB to
+  the background worker (routed through `analyze_quality` across all rule
+  toggles and YAML/TOML front matter), and added an Obsidian-style
+  preservation fixture in `tests/markdown_conformance.rs` (`#54` remains open
+  for M5/M6 editor parity).
+- Updated the GUI retained-sibling surface on Unix to inspect-only mode with
+  sanitized basenames and `Copy path` instead of a non-functional removal CTA,
+  keeping verified handle cleanup on Windows (`#59` remains open while
+  `docs/adr/0007-unix-retained-save-cleanup.md` stays Proposed).
+- Recorded Apple Silicon ARM64 (`aarch64-apple-darwin`, M1-class hardware) as
+  the intended macOS baseline in requirements, installation, and manual
+  test-matrix docs with native hardware checks marked Pending (`#53`), and
+  hardened theme-folder launching plus `.sha256` sidecar validation across the
+  updater and installers.
 - The shared status tracker labels the previous total while a recount is
   pending and pairs selection counts only with a current total (#134).
   Find help explains simple case folding and separate combining accents.
-  The shared word-boundary policy, differential tests and worst-case rescan
-  measurements for [#125](https://github.com/blisspixel/noter/issues/125) remain open.
 - Terminal line lookup uses the rope index. Search highlighting consumes
   ordered matches as the viewport draws. Oversized prompt input requires
   a reset or cancellation before submission.

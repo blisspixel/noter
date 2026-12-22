@@ -141,6 +141,37 @@ try {
             }
         }
     }
+
+    $validDigest = 'a' * 64
+    if ((Resolve-Sha256SidecarDigest -RawChecksum $validDigest -ArchiveName 'noter.zip') -ne $validDigest) {
+        throw 'Digest-only sidecar did not resolve.'
+    }
+    if ((Resolve-Sha256SidecarDigest -RawChecksum ("`n  $($validDigest.ToUpperInvariant()) *noter.zip  `r`n") -ArchiveName 'noter.zip') -ne $validDigest) {
+        throw 'Starred sidecar did not resolve cleanly.'
+    }
+    foreach ($badSidecar in @(
+        '',
+        "$validDigest  noter.zip`n$validDigest  other.zip",
+        "$validDigest  noter.zip trailing",
+        'not-hex  noter.zip'
+    )) {
+        try {
+            Resolve-Sha256SidecarDigest -RawChecksum $badSidecar -ArchiveName 'noter.zip' | Out-Null
+            throw "Malformed sidecar '$badSidecar' was unexpectedly accepted."
+        } catch {
+            if (-not $_.Exception.Message.Contains('Invalid checksum sidecar for noter.zip')) {
+                throw
+            }
+        }
+    }
+    try {
+        Resolve-Sha256SidecarDigest -RawChecksum "$validDigest  other.zip" -ArchiveName 'noter.zip' | Out-Null
+        throw 'Mismatched sidecar filename was unexpectedly accepted.'
+    } catch {
+        if (-not $_.Exception.Message.Contains('Checksum sidecar filename mismatch')) {
+            throw
+        }
+    }
 } finally {
     if ($fixture.StartsWith($tempRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
         Remove-Item -LiteralPath $fixture -Recurse -Force

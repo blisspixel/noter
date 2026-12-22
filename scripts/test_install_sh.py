@@ -183,6 +183,36 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.assertIn("HOME must be an absolute path", result.stderr)
         self.assertFalse((self.root / "downloaded").exists())
 
+    def test_multi_line_and_trailing_token_checksum_sidecars_are_refused(self) -> None:
+        digest = Path(self.environment["TEST_SIDECAR"]).read_text().split()[0]
+        for bad_sidecar in (
+            f"{digest}  release.tar.xz\n{'b' * 64}  other.tar.xz\n",
+            f"{digest}  release.tar.xz trailing\n",
+            "   \n\n",
+        ):
+            bad_path = self.root / "bad.sha256"
+            bad_path.write_text(bad_sidecar, encoding="utf-8")
+            result = subprocess.run(
+                [
+                    "sh",
+                    str(Path(__file__).with_name("install.sh")),
+                    "--binary",
+                    "--version",
+                    "0.1.0-beta.1",
+                    "--root",
+                    str(self.bin_dir.parent),
+                ],
+                cwd=self.root,
+                env={**self.environment, "TEST_SIDECAR": str(bad_path)},
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid checksum sidecar", result.stderr)
+            self.assertFalse((self.bin_dir / "noter").exists())
+
     def test_requested_symlink_in_writable_ancestor_is_refused(self) -> None:
         shared = self.root / "shared"
         shared.mkdir()
