@@ -21,7 +21,19 @@ native screenshots, and `blake3` 1.8.9 / `windows-sys` 0.101 dependency updates
 #59, #60, #69, or #112. First-release requirements remain in
 [REQUIREMENTS.md](REQUIREMENTS.md) and sequence in [ROADMAP.md](ROADMAP.md).
 
-## Release readiness toward beta.2.5 (MSI `0.0.9`)
+## Published beta.2.5 release (MSI `0.0.9`)
+
+The [published beta.2.5](evidence/beta2.5-publication-2026-12-22.md) (`v0.1.0-beta.2.5`, MSI sequence `0.0.9`) unifies UAX #29 word
+counting/navigation (#125) with an exhaustive 20-class sync-boundary soundness
+proof, upgrades Format Markdown line diffing to Eugene Myers'
+`O((N + M) * D)` SES with hardened previews and debounced/offloaded async
+`>64 KiB` status-bar `analyze_quality` checks plus `>1 MiB` short-circuiting and
+Obsidian preservation evidence (#54), converts the Unix retained-sibling GUI
+surface to inspect-only with `Copy path` (#59), records the Apple Silicon
+ARM64 macOS baseline (#53), and hardens theme-folder `SystemRoot` validation,
+`install.sh` `.sha256` sidecar filename matching, and TUI Save As unsafe-scalar
+paste rejection. M4-H1, the
+measured M5 gate and continuous Markdown remain prerequisites for beta.3.
 
 The [main run on `0e843ab`](https://github.com/blisspixel/noter/actions/runs/49156983989)
 passed the three platform suites, coverage and mutation gates. Its
@@ -35,18 +47,6 @@ with `NOTER_M5_RTL_FONT` set to local Arial (1,045,956 bytes, BLAKE3
 `8fdac611298dd9c412d02299e9c4b5620d541b5bd0137c91ff558f1d542cd502`).
 On egui 0.38.1 the word-deletion and Undo test passed. The accessible
 text assertion still failed with 59 characters for a 52-character source.
-Candidate `0.1.0-beta.2.5` (MSI `0.0.9`) unifies UAX #29 word
-counting/navigation (#125) with an exhaustive 20-class sync-boundary soundness
-proof, upgrades Format Markdown line diffing to Eugene Myers'
-`O((N + M) * D)` SES with hardened previews and debounced/offloaded async
-`>64 KiB` status-bar `analyze_quality` checks plus `>1 MiB` short-circuiting and
-Obsidian preservation evidence (#54), converts the Unix retained-sibling GUI
-surface to inspect-only with `Copy path` (#59), records the Apple Silicon
-ARM64 macOS baseline (#53), and hardens theme-folder `SystemRoot` validation,
-`install.sh` `.sha256` sidecar filename matching, and TUI Save As unsafe-scalar
-paste rejection. Beta.2.4 remains the published checkpoint until scoped release
-verification completes. M4-H1, the
-measured M5 gate and continuous Markdown remain prerequisites for beta.3.
 
 ## Scope and issue audit
 
