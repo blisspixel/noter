@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-use super::edit::{EditError, EditOrigin, EditTimestamp, EditTransaction, Selection};
+use super::edit::{
+    EditError, EditOrigin, EditTimestamp, EditTransaction, Selection, SelectionState, TextEdit,
+    TextRange, validate_selection_str,
+};
 use super::line_endings::{LineEnding, LineEndingProfile, logical_lines};
 use super::markdown::recoverable_emphasis_spans;
 use super::revision::Revision;
@@ -1166,13 +1169,76 @@ fn collect_opaque_ranges(
     Ok(merge_ranges(opaque))
 }
 
+// Formatting only deletes source and may append one final line ending.
+// Keep original positions until semantic verification has succeeded.
+const MAX_FORMAT_EDITS: usize = 64;
+
+#[derive(Default)]
+struct FormatPlan {
+    ranges: Vec<Range<usize>>,
+    ending: &'static str,
+}
+
+impl FormatPlan {
+    fn remove(&mut self, range: Range<usize>) {
+        // One extra range acts as the overflow marker for a dense document.
+        if self.ranges.len() > MAX_FORMAT_EDITS {
+            return;
+        }
+        if let Some(last) = self.ranges.last_mut()
+            && last.end == range.start
+        {
+            last.end = range.end;
+        } else {
+            self.ranges.push(range);
+        }
+    }
+
+    fn sparse_edits(&self, source: &str, candidate: &str) -> Option<Vec<TextEdit>> {
+        if !(2..=MAX_FORMAT_EDITS).contains(&self.ranges.len()) {
+            return None;
+        }
+        // Count only one copy of the unchanged gaps, conservatively covering
+        // edit metadata even though a single replacement retains both copies.
+        let skipped: usize = self
+            .ranges
+            .windows(2)
+            .map(|pair| pair[1].start - pair[0].end)
+            .sum();
+        if skipped < self.ranges.len() * size_of::<TextEdit>() {
+            return None;
+        }
+        // Replay into the verified candidate without another document allocation.
+        let mut rest = candidate;
+        let mut cursor = 0;
+        let mut edits = Vec::with_capacity(self.ranges.len());
+        for range in &self.ranges {
+            rest = rest.strip_prefix(source.get(cursor..range.start)?)?;
+            let inserted = if range.end == source.len() {
+                self.ending
+            } else {
+                ""
+            };
+            rest = rest.strip_prefix(inserted)?;
+            edits.push(TextEdit::replace(
+                TextRange::new(range.start, range.end),
+                inserted,
+                source.get(range.clone())?,
+            ));
+            cursor = range.end;
+        }
+        (rest == &source[cursor..]).then_some(edits)
+    }
+}
+
 fn build_formatted_candidate(
     full_source: &str,
     body_start: usize,
     opaque_ranges: &[Range<usize>],
     rules: RuleSet,
     cancel: &CancellationFlag,
-) -> Result<String, QualityError> {
+) -> Result<(String, FormatPlan), QualityError> {
+    let mut plan = FormatPlan::default();
     let prefix = &full_source[..body_start];
     let body = &full_source[body_start..];
     let mut candidate = String::with_capacity(full_source.len() + 2);
@@ -1222,6 +1288,7 @@ fn build_formatted_candidate(
         if cleaned_line.trim_matches([' ', '\t']).is_empty() {
             consecutive_blank_lines += 1;
             if rules.contains(QualityRule::MultipleBlankLines) && consecutive_blank_lines > 1 {
+                plan.remove(body_start + seg_start..body_start + seg_end);
                 continue;
             }
         } else {
@@ -1230,6 +1297,10 @@ fn build_formatted_candidate(
 
         final_line_has_ending = segment.ending().is_some();
         final_line_is_opaque = false;
+        if cleaned_line.len() != line.len() {
+            let start = body_start + seg_start;
+            plan.remove(start + cleaned_line.len()..start + line.len());
+        }
         candidate.push_str(cleaned_line);
         if let Some(ending) = segment.ending() {
             candidate.push_str(ending.as_str());
@@ -1242,10 +1313,12 @@ fn build_formatted_candidate(
         && !final_line_is_opaque
     {
         let eol = LineEndingProfile::detect(full_source).fallback_insertion();
+        plan.remove(full_source.len()..full_source.len());
+        plan.ending = eol.as_str();
         candidate.push_str(eol.as_str());
     }
 
-    Ok(candidate)
+    Ok((candidate, plan))
 }
 
 const MAX_MYERS_EDIT_DISTANCE: usize = 512;
@@ -1481,7 +1554,8 @@ pub fn format_markdown_document(
     let (body_start, _) = split_front_matter(source);
     let original_body = &source[body_start..];
     let opaque_ranges = collect_opaque_ranges(original_body, profile, cancel)?;
-    let candidate = build_formatted_candidate(source, body_start, &opaque_ranges, rules, cancel)?;
+    let (candidate, plan) =
+        build_formatted_candidate(source, body_start, &opaque_ranges, rules, cancel)?;
 
     if candidate == source {
         return Ok(FormatOutcome::Unchanged);
@@ -1494,6 +1568,7 @@ pub fn format_markdown_document(
         revision,
         source,
         candidate,
+        &plan,
         profile,
         selection_before,
     )
@@ -1518,22 +1593,36 @@ fn finalize_format_proposal(
     revision: Revision,
     source: &str,
     candidate: String,
+    plan: &FormatPlan,
     profile: MarkdownProfile,
     selection_before: Selection,
 ) -> Result<FormatOutcome, QualityError> {
     let clamped_caret = selection_before.active().min(candidate.len());
     let selection_after = Selection::caret(candidate.floor_char_boundary(clamped_caret));
     let diff = compute_line_diff(source, &candidate);
-    let transaction = EditTransaction::between(
-        revision,
-        source,
-        &candidate,
-        selection_before,
-        selection_after,
-        EditOrigin::Replace,
-        EditTimestamp::default(),
-    )
-    .map_err(QualityError::Transaction)?;
+    let transaction = if let Some(edits) = plan.sparse_edits(source, &candidate) {
+        validate_selection_str(selection_before, source, SelectionState::Before)
+            .map_err(QualityError::Transaction)?;
+        Some(EditTransaction::new(
+            revision,
+            edits,
+            selection_before,
+            selection_after,
+            EditOrigin::Replace,
+            EditTimestamp::default(),
+        ))
+    } else {
+        EditTransaction::between(
+            revision,
+            source,
+            &candidate,
+            selection_before,
+            selection_after,
+            EditOrigin::Replace,
+            EditTimestamp::default(),
+        )
+        .map_err(QualityError::Transaction)?
+    };
 
     Ok(transaction.map_or(FormatOutcome::Unchanged, |transaction| {
         FormatOutcome::Proposed(Box::new(FormatProposal {
@@ -1877,6 +1966,151 @@ mod tests {
                 Selection::caret(0)
             ),
             Err(QualityError::InvalidFix(_))
+        ));
+    }
+
+    #[test]
+    fn sparse_format_bounds_metadata_and_requires_exact_replay() {
+        let threshold = 2 * size_of::<TextEdit>();
+        for gap in [threshold - 1, threshold, threshold + 1] {
+            let middle = "x".repeat(gap);
+            let source = format!(" {middle} \n");
+            let expected = format!("{middle}\n");
+            let mut plan = FormatPlan::default();
+            plan.remove(0..1);
+            plan.remove(gap + 1..gap + 2);
+            assert_eq!(
+                plan.sparse_edits(&source, &expected).is_some(),
+                gap >= threshold
+            );
+            assert!(plan.sparse_edits(&source, "wrong prefix").is_none());
+            assert!(plan.sparse_edits(&source, &middle).is_none());
+        }
+        let mut plan = FormatPlan::default();
+        let line = "x".repeat(256);
+        let mut source = String::new();
+        let mut expected = String::new();
+        for count in 1..=70 {
+            source.push_str(&line);
+            expected.push_str(&line);
+            plan.remove(source.len()..source.len() + 1);
+            source.push(' ');
+            assert_eq!(plan.ranges.len(), count.min(65));
+            assert_eq!(
+                plan.sparse_edits(&source, &expected).is_some(),
+                (2..=64).contains(&count)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_format_evicts_only_the_oldest_edit_when_history_is_full() {
+        use crate::core::undo::HistoryLimits;
+        let middle = "x".repeat(65_536);
+        let before = format!("first \n{middle}\nlast");
+        let mut doc = Document::from_bytes(before.as_bytes()).unwrap();
+        let mut history = UndoHistory::new(
+            HistoryLimits {
+                max_transactions: 8,
+                max_bytes: 10,
+            },
+            doc.revision(),
+        );
+        for added in ["12345", "6789"] {
+            let offset = doc.rope().len_bytes();
+            let tx = EditTransaction::new(
+                doc.revision(),
+                vec![TextEdit::replace(TextRange::new(offset, offset), added, "")],
+                Selection::caret(offset),
+                Selection::caret(offset + added.len()),
+                EditOrigin::Replace,
+                EditTimestamp::default(),
+            );
+            history.record(doc.apply_transaction(&tx).unwrap());
+        }
+        assert_eq!(history.retained_bytes(), 9);
+        let source = doc.rope().to_string();
+        let FormatOutcome::Proposed(proposal) = format_markdown_document(
+            1,
+            doc.revision(),
+            &source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            Selection::caret(0),
+            &CancellationFlag::new(),
+        )
+        .unwrap() else {
+            panic!("expected format proposal")
+        };
+        assert_eq!(proposal.transaction().retained_bytes(), 2);
+        assert_eq!(proposal.transaction().edits()[1].inserted(), "\n");
+        history.record(doc.apply_transaction(proposal.transaction()).unwrap());
+        assert_eq!(
+            doc.to_bytes(),
+            format!("first\n{middle}\nlast123456789\n").as_bytes()
+        );
+        assert_eq!(history.retained_bytes(), 6);
+        history.undo(&mut doc).unwrap().unwrap();
+        assert_eq!(doc.to_bytes(), source.as_bytes());
+        history.undo(&mut doc).unwrap().unwrap();
+        assert_eq!(doc.to_bytes(), format!("{before}12345").as_bytes());
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn sparse_format_preserves_direction_history_and_exact_bytes() {
+        let middle = "é界 repeated text\r\n".repeat(512);
+        let source = format!(
+            "---\ntitle: keep   \n---\nfirst \r\n\n\n\n{middle}```\ncode   \n```\nhard  \nlast "
+        );
+        let expected = format!(
+            "---\ntitle: keep   \n---\nfirst\r\n\n{middle}```\ncode   \n```\nhard  \nlast\r\n"
+        );
+        let mut doc = Document::from_bytes(source.as_bytes()).unwrap();
+        let selection = Selection::new(source.len(), 3);
+        let format = |text: &str, selection| {
+            format_markdown_document(
+                9,
+                Revision::INITIAL,
+                text,
+                MarkdownProfile::PortableGfm,
+                RuleSet::all(),
+                selection,
+                &CancellationFlag::new(),
+            )
+        };
+        let FormatOutcome::Proposed(proposal) = format(&source, selection).unwrap() else {
+            panic!("expected sparse proposal");
+        };
+        assert_eq!(proposal.formatted_source(), expected);
+        let tx = proposal.transaction();
+        assert_eq!(tx.retained_bytes(), 6);
+        assert_eq!(tx.edits().len(), 3);
+        assert_eq!(tx.edits()[1].removed(), "\n\n");
+        assert_eq!(tx.edits()[2].inserted(), "\r\n");
+        assert_eq!(tx.selection_after(), Selection::caret(3));
+        let mut history = UndoHistory::default();
+        history.record(doc.apply_transaction(tx).unwrap());
+        assert!(doc.apply_transaction(tx).is_err());
+        assert_eq!(doc.to_bytes(), expected.as_bytes());
+        assert_eq!(history.retained_bytes(), 6);
+        assert_eq!(
+            history.undo(&mut doc).unwrap().unwrap().selection(),
+            selection
+        );
+        assert_eq!(doc.to_bytes(), source.as_bytes());
+        assert_eq!(
+            history.redo(&mut doc).unwrap().unwrap().selection(),
+            Selection::caret(3)
+        );
+        assert_eq!(doc.to_bytes(), expected.as_bytes());
+        assert_eq!(
+            format(&expected, Selection::caret(0)).unwrap(),
+            FormatOutcome::Unchanged
+        );
+        assert!(matches!(
+            format(&source, Selection::caret(source.find('é').unwrap() + 1)),
+            Err(QualityError::Transaction(_))
         ));
     }
 

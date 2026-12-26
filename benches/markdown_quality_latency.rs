@@ -44,6 +44,9 @@ fn measure_median_us(iterations: usize, mut f: impl FnMut()) -> f64 {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--sparse") {
+        return sparse_format_cases();
+    }
     let cancel = CancellationFlag::new();
     for (label, size) in [("64 KiB", 64 * 1024), ("512 KiB", 512 * 1024)] {
         let sample = build_markdown_sample(size);
@@ -92,4 +95,98 @@ fn main() {
         black_box(res.is_err());
     });
     println!("  1 MiB: pre-cancelled reject median {cancel_us:7.2} us");
+}
+
+// Opt in so workspace all-target tests do not time 945 formatting operations.
+fn sparse_format_cases() {
+    for lines in [16, 1024, 16_380] {
+        let middle = ("x".repeat(63) + "\n").repeat(lines);
+        measure_format(
+            "repeated",
+            &format!("first \n{middle}last \n"),
+            &format!("first\n{middle}last\n"),
+        );
+    }
+    for count in [2, 8, 32, 1024] {
+        let mut seed = 163_u32;
+        let mut source = String::new();
+        let mut expected = String::new();
+        for index in 0..1024 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let line = format!("{seed:08x}{}", "x".repeat(55));
+            source.push_str(&line);
+            if index % (1024 / count) == 0 {
+                source.push(' ');
+            }
+            source.push('\n');
+            expected.push_str(&line);
+            expected.push('\n');
+        }
+        measure_format(&format!("seed-{count}"), &source, &expected);
+    }
+    let clean = ("x".repeat(63) + "\n").repeat(1024);
+    measure_format(
+        "adjacent",
+        &format!("{clean}last "),
+        &format!("{clean}last\n"),
+    );
+    measure_format("unchanged", &clean, &clean);
+}
+
+fn measure_format(label: &str, source: &str, expected: &str) {
+    use noter::core::{document::Document, markdown_quality::FormatOutcome, undo::UndoHistory};
+    let selection = Selection::new(source.len(), 0);
+    let mut proposal_ns = Vec::with_capacity(100);
+    let mut apply_ns = Vec::with_capacity(100);
+    let mut retained = 0;
+    let mut edits = 0;
+    for trial in 0..105 {
+        let mut doc = Document::from_bytes(source.as_bytes()).unwrap();
+        let mut history = UndoHistory::default();
+        let start = Instant::now();
+        let result = format_markdown_document(
+            1,
+            Revision::INITIAL,
+            source,
+            MarkdownProfile::PortableGfm,
+            RuleSet::all(),
+            selection,
+            &CancellationFlag::new(),
+        )
+        .unwrap();
+        let elapsed = start.elapsed().as_nanos();
+        if trial >= 5 {
+            proposal_ns.push(elapsed);
+        }
+        let FormatOutcome::Proposed(proposal) = result else {
+            assert_eq!(source, expected);
+            continue;
+        };
+        assert_eq!(proposal.formatted_source(), expected);
+        let tx = proposal.transaction();
+        retained = tx.retained_bytes();
+        edits = tx.edits().len();
+        let start = Instant::now();
+        history.record(doc.apply_transaction(tx).unwrap());
+        let elapsed = start.elapsed().as_nanos();
+        if trial >= 5 {
+            apply_ns.push(elapsed);
+        }
+        assert_eq!(doc.to_bytes(), expected.as_bytes());
+        assert_eq!(
+            history.undo(&mut doc).unwrap().unwrap().selection(),
+            selection
+        );
+        assert_eq!(doc.to_bytes(), source.as_bytes());
+        history.redo(&mut doc).unwrap().unwrap();
+        assert_eq!(doc.to_bytes(), expected.as_bytes());
+    }
+    proposal_ns.sort_unstable();
+    apply_ns.sort_unstable();
+    println!(
+        "{label} input={} edits={edits} retained={retained} proposal_p95_ns={} apply_p95_ns={:?}",
+        source.len(),
+        proposal_ns[94],
+        apply_ns.get(94)
+    );
 }

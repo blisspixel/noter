@@ -1163,6 +1163,10 @@ whole-document editing, complete complex-block layout, full syntax conformance,
 accessibility, asynchronous parsing, and full quality-engine conformance
 remain open. Bounded synchronous diagnostics and explicit Format Markdown
 with preview and Undo shipped in beta.2.4.
+[Sparse formatting measurements](evidence/sparse-format-2026-12-26.md)
+cover #163 within the existing 1 MiB quality limit. Sparse transactions
+preserve the same verified candidate, preview and single Undo command.
+
 To achieve rich-editor fluidity while preserving exact source files, M6 adopts
 two key architectural models:
 1. Caret-aware delimiter unfurl: delimiters (such as `**` or `` ` ``) are
