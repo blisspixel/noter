@@ -3369,19 +3369,39 @@ mod tests {
     }
 
     #[test]
+    fn markdown_review_respects_existing_endings_on_every_platform() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let mut session = untitled();
+            let source = format!("first{ending}last");
+            session.insert_str(&source);
+            review_key(&mut session, TuiKey::F(4));
+            assert!(draw_review(&mut session).contains("Add final newline"));
+            review_key(&mut session, TuiKey::Char('a'));
+            assert_eq!(session.text(), format!("{source}{ending}"));
+            session.undo();
+            assert_eq!(session.text(), source);
+        }
+    }
+
+    #[test]
     fn markdown_review_wraps_long_changes_and_handles_newline_only_and_limits() {
         let mut session = untitled();
         session.insert_str("hello");
         review_key(&mut session, TuiKey::F(4));
         assert!(draw_review(&mut session).contains("Add final newline"));
         review_key(&mut session, TuiKey::Char('a'));
-        assert_eq!(session.text(), "hello\n");
+        let expected = if cfg!(windows) {
+            "hello\r\n"
+        } else {
+            "hello\n"
+        };
+        assert_eq!(session.text(), expected);
         for key in [TuiKey::F(3), TuiKey::F(4)] {
             review_key(&mut session, key);
             assert!(session.review.is_none());
         }
         assert_eq!(session.caret_byte, 5);
-        review_key(&mut session, TuiKey::Right);
+        session.jump_to_line(2);
         session.insert_str(&("long ".repeat(512) + "end \n"));
         review_key(&mut session, TuiKey::F(4));
         draw_review(&mut session);
