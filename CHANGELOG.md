@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Send changed terminal rows between full repaints. At 200x60 the median
+  typed character used 474 bytes of output in the local PTY comparison
+  (#155). Successful Markdown fixes and formatting update the status line.
 - Add an optional [Rain on Paper example](docs/THEMES.md#try-rain-on-paper).
   Keep long local theme names inside the toolbar with a Custom button
   and the full name on hover (#166).

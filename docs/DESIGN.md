@@ -1645,6 +1645,12 @@ Current state:
   `Ctrl+G` Help.
 - **Mouse:** click to place the caret, wheel to scroll, and clickable shortcut
   legend. There is no drag selection.
+- **Terminal redraw:** The output writer compares complete styled rows of
+  ordinary visible-cursor frames. Changed rows use absolute positioning
+  followed by the new cursor position. Resize, hidden overlays, unexpected
+  frame structure and larger patches require a full repaint. At most 63
+  incremental updates separate full repaints. Failed writes or flushes
+  invalidate the previous frame. No terminal probes are sent.
 - **Terminal-safe drawing:** document text, file names, typed input, and
   messages all pass through `src/core/terminal_text.rs`. Control characters,
   C1 controls, bidirectional formatting characters, and Unicode line and

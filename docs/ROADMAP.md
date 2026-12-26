@@ -1242,6 +1242,9 @@ verifying SHA-256 digests provide a fast, build-tool-free installation path.
 The TUI uses Noter's platform terminal adapter and shares the document trust
 kernel with the GUI. Both interfaces ship in the same binary. Cargo has no
 separate `gui` or `tui` feature and no measured minimal-binary size claim.
+The [terminal output comparison](evidence/terminal-output-2026-12-26.md)
+records the #155 row redraw experiment. Synchronized output and terminal
+width probes remain undecided.
 A pinned cargo-dist plan produces four target archives, PowerShell and
 POSIX installers, Homebrew and MSI packaging, checksums, four target-specific
 CycloneDX 1.5 SBOMs, and GitHub attestations. The SBOMs are declared cargo-dist
