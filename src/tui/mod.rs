@@ -75,6 +75,7 @@ use crate::crash_recovery::{
 
 mod disk_conflict;
 mod input;
+mod output;
 mod paint;
 mod quality;
 mod save_warnings;
@@ -2597,6 +2598,7 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
     let mut stdin = io::stdin();
     let mut decoder = InputDecoder::default();
     let mut buffer = vec![0_u8; READ_BUFFER_BYTES];
+    let mut frames = output::FrameWriter::default();
     let mut drawn_size = None;
     let mut needs_frame = true;
 
@@ -2607,11 +2609,10 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
             if let Some(review) = &mut session.review {
                 review.resize(cols);
             }
-            stdout.write_all(render_frame(session, cols, rows).as_bytes())?;
+            frames.draw(&mut stdout, render_frame(session, cols, rows), cols, rows)?;
             if let Some(review) = &mut session.review {
                 review.mark_drawn(cols, rows);
             }
-            stdout.flush()?;
             drawn_size = Some((cols, rows));
             needs_frame = false;
         }

@@ -322,7 +322,7 @@ def check_markdown_review(binary: str, state_directory: str) -> None:
         os.write(master, b"\x1b[14~")
         expect(b"a apply" in read_until(master, b"a apply"), "missing apply action")
         os.write(master, b"a")
-        next_frame(master)
+        wait_for_drawn_text(master, b"Formatted Markdown")
         os.write(master, b"\x1a")
         wait_for_drawn_text(master, b"Undid 1 change")
         os.write(master, b"\x19")

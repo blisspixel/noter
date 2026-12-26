@@ -263,7 +263,13 @@ impl Review {
                             Selection::caret(session.caret_byte),
                         ) {
                             Ok(tx) => {
-                                session.commit_edit(&tx);
+                                if session.commit_edit(&tx) && session.history.can_undo() {
+                                    session.set_status(format!(
+                                        "Fixed {} on line {}",
+                                        diagnostic.code(),
+                                        diagnostic.line()
+                                    ));
+                                }
                             }
                             Err(error) => session.set_status(format_quality_error(&error)),
                         }
@@ -273,7 +279,9 @@ impl Review {
             }
             TuiEvent::Key(TuiKey::Char('a')) if visible => {
                 if let Content::Format(proposal) = &self.content {
-                    session.commit_edit(proposal.transaction());
+                    if session.commit_edit(proposal.transaction()) && session.history.can_undo() {
+                        session.set_status("Formatted Markdown. Ctrl+Z to undo.");
+                    }
                     return;
                 }
             }
