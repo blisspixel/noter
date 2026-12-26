@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 from check_readme_assets import (
     MAX_DECODED_BYTES,
@@ -14,6 +15,8 @@ from check_readme_assets import (
     png_dimensions,
     screenshot_reference_errors,
     screenshot_source_digest,
+    screenshot_source_paths,
+    validate,
 )
 from readme_screenshot_contract import SCREENSHOTS, SCREENSHOT_SPECS
 from update_readme_screenshots import validate_generated_screenshot
@@ -155,6 +158,29 @@ class ScreenshotSourceDigestTests(unittest.TestCase):
                 screenshot_source_digest(root, (Path("a.rs"),)),
                 screenshot_source_digest(root, (Path("b.rs"),)),
             )
+
+    def test_dependency_changes_require_new_screenshot_review(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in screenshot_source_paths(root):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"original")
+            approved = screenshot_source_digest(root)
+            for name in ("Cargo.lock", "rust-toolchain.toml"):
+                with self.subTest(name=name):
+                    (root / name).write_bytes(b"updated")
+                    self.assertNotEqual(approved, screenshot_source_digest(root))
+                    (root / name).write_bytes(b"original")
+
+    def test_stale_inputs_point_to_the_capture_and_review_procedure(self) -> None:
+        with (
+            patch("check_readme_assets.EXPECTED_SCREENSHOT_SOURCE_SHA256", "stale"),
+            self.assertRaisesRegex(
+                SystemExit, r"update_readme_screenshots\.py.*review"
+            ),
+        ):
+            validate()
 
     def test_digest_changes_with_source_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

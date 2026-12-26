@@ -1278,7 +1278,7 @@ followed at `3f157a1`. Long warnings (#68) are on main at `fbfc786`.
   missing display (#73), a failed save that names the folder (#75), terminal
   disk-change decisions (#71), installer guidance (#76), and concise CLI help
   (#81).
-- The repository and CI pin the Rust toolchain in `rust-toolchain.toml` (1.100.1)
+- The repository and CI pin the Rust toolchain in `rust-toolchain.toml` (1.101.0)
   and upgrade the desktop/font stack to `eframe` 0.38, `skrifa` 0.50, and `rfd`
   0.18 (#113, #117). Release Linux binaries stay on Ubuntu 22.04, so the
   published glibc floor remains 2.35. Daily grouped Dependabot updates and

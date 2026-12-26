@@ -121,7 +121,6 @@ Regenerate the complete set on Windows:
 
 ```powershell
 python scripts\update_readme_screenshots.py
-python scripts\check_readme_assets.py
 ```
 
 or on Linux under a virtual X display with Mesa, which renders at one device
@@ -130,12 +129,18 @@ pixel per point:
 ```sh
 Xvfb :97 -screen 0 1600x1000x24 &
 DISPLAY=:97 python3 scripts/update_readme_screenshots.py
-python3 scripts/check_readme_assets.py
 ```
 
 Review all four images at full size before committing them. Confirm Text and
 Markdown gutter parity, text alignment, focus and selection state, theme
-contrast, demo content, dimensions, and the absence of private data. The manual
+contrast, demo content, dimensions, and the absence of private data.
+
+After review,
+copy the reported input hash to `EXPECTED_SCREENSHOT_SOURCE_SHA256` in
+`scripts/check_readme_assets.py` and any changed PNG hashes to
+`EXPECTED_SHA256`. Even if every PNG is identical, a lockfile or toolchain
+change requires the new input hash. Run
+`python scripts/check_readme_assets.py` to verify the approvals. The manual
 release expectations are in
 [manual-test-matrix.md](manual-test-matrix.md).
 
