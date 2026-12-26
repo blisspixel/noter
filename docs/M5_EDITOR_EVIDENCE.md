@@ -239,6 +239,38 @@ statistically separable change. Maximum edit update node count remains 139,273,
 confirming that virtualized visible-window projection and bounded accessibility
 remain necessary for the M5 gate.
 
+## Linux ARM64 baseline on 2026-12-26
+
+On `80ca9b6`, the [first run](evidence/m5-cpu-linux-arm64-2026-12-26-first.json)
+overlapped local checks. The [repeat](evidence/m5-cpu-linux-arm64-2026-12-26.json)
+ran after those checks on an ASUS Zenbook A14 UX3407NA, Omarchy 4.6.3-1,
+Btrfs and Rust 1.101.0. Both used the default prose cases, five warmups
+and 30 samples per phase. The headless viewport used one pixel per point,
+independent of the desktop scale of 1.5. OS cache state was uncontrolled.
+
+| Prose | Wrap | Edit p95 without AccessKit (ms), repeat | Edit p95 with AccessKit (ms), repeat |
+| --- | --- | ---: | ---: |
+| 1 MiB | Off | 6.01 | 15.63 |
+| 1 MiB | On | 6.04 | 15.48 |
+| 8 MiB | Off | 53.59 | 154.56 |
+| 8 MiB | On | 53.23 | 152.48 |
+
+At 8 MiB the idle p95 with AccessKit also exceeded 114 ms in both wrap
+modes. Measure the cost of rebuilding accessible text separately before
+choosing a new layout engine. These CPU samples establish neither native
+input-to-paint latency nor assistive technology behavior. #51 stays open.
+
+Use a fresh output path for every run. An intervening run using tmpfs
+for temporary recovery state exited 101 on the first case without samples.
+On this host both successful runs used a private directory on Btrfs.
+
+```sh
+mkdir -p -m 700 .agent/tmp
+export TMPDIR="$PWD/.agent/tmp"
+python scripts/generate_m5_corpus.py --scale full --output .agent/corpus
+python scripts/run_m5_cpu_baseline.py --corpus .agent/corpus --output .agent/repeat.json
+```
+
 ## Accessible text fidelity
 
 Active headless tests reconstruct the named editor's ordered child `TextRun`
