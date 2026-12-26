@@ -53,6 +53,16 @@ class ReleaseInstallerTests(unittest.TestCase):
 
         mock_bin = self.root / "mock-bin"
         mock_bin.mkdir()
+        if system == "Linux":
+            # The fixture archive contains a shell script for the published x86_64
+            # target. Keep the real OS and filesystem checks on every host.
+            uname = mock_bin / "uname"
+            uname.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = -m ]; then echo "$TEST_ARCH"; exit 0; fi\n'
+                'exec "$TEST_UNAME" "$@"\n'
+            )
+            uname.chmod(0o755)
         mock_curl = mock_bin / "curl"
         mock_curl.write_text(
             "#!/usr/bin/env python3\n"
@@ -72,6 +82,8 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.environment = os.environ.copy()
         self.environment.update(
             PATH=f"{mock_bin}{os.pathsep}{self.environment['PATH']}",
+            TEST_ARCH="x86_64",
+            TEST_UNAME=shutil.which("uname") or "/bin/uname",
             TEST_ARCHIVE=str(archive),
             TEST_SIDECAR=str(sidecar),
             TEST_BIN_DIR=str(self.bin_dir),
@@ -543,6 +555,15 @@ class DesktopAssetTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop integration")
 class LinuxDesktopInstallerTests(ReleaseInstallerTests):
+    def test_arm64_refuses_binary_before_download(self) -> None:
+        self.environment["TEST_ARCH"] = "aarch64"
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no release is published for aarch64 on Linux", result.stderr)
+        self.assertIn("--from-source", result.stderr)
+        self.assertFalse((self.root / "downloaded").exists())
+        self.assertFalse((self.bin_dir / "noter").exists())
+
     def test_invalid_physical_launcher_path_is_refused_before_install(self) -> None:
         physical = self.root / "a=b"
         physical.mkdir()
