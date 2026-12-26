@@ -834,7 +834,7 @@ fn common_suffix_len<'a>(
     matched
 }
 
-fn validate_selection_str(
+pub(super) fn validate_selection_str(
     selection: Selection,
     source: &str,
     state: SelectionState,

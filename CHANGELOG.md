@@ -6,6 +6,8 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Reduce Undo storage for sparse Markdown formatting by keeping up to 64
+  separated source edits together in one verified transaction (#163).
 - Exercise Linux binary installer fixtures on ARM64 hosts and verify that
   unsupported Linux ARM64 binary installs stop before downloading.
 - Confirm that clean and modified windows stay responsive on a hidden

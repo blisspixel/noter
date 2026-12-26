@@ -245,6 +245,12 @@ Whole-document formatting is always explicit. Before applying it, Noter must:
    documented rules; and
 7. commit the accepted result as one undoable transaction.
 
+Format keeps up to 64 nonadjacent source edits in one transaction when
+unchanged gaps cover their metadata. The edit plan must reproduce the
+verified candidate exactly. Dense changes and failed plan checks use the
+existing single replacement. [Measurements](evidence/sparse-format-2026-12-26.md)
+separate retained undo bytes from peak allocation and timing.
+
 The formatter must be idempotent. A regex-only document formatter is not an
 acceptable implementation.
 
