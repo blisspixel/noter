@@ -52,7 +52,7 @@ text assertion still failed with 59 characters for a 52-character source.
 
 | Issue | Implementation | Verification evidence |
 | --- | --- | --- |
-| [#44](https://github.com/blisspixel/noter/issues/44), hidden Wayland window stalls | Disable glow VSync in Wayland sessions; suppress hidden-window periodic inspection | Configuration and visibility regressions pass; native Hyprland retest postponed, issue remains open |
+| [#44](https://github.com/blisspixel/noter/issues/44), hidden Wayland window stalls | Disable glow VSync in Wayland sessions; suppress hidden-window periodic inspection | Configuration and visibility regressions pass; [Subsequent native retest](https://github.com/blisspixel/noter/issues/44#issuecomment-8092241466) passed on Hyprland 0.57.2 at scale 1.5 on `80ca9b6` |
 | [#45](https://github.com/blisspixel/noter/issues/45), menu shortcut spacing | Shared minimum gap across File, Edit, View, and Markdown menus | Rendered geometry regression; native visual review at observed host scale; full display-scale matrix deferred to RC |
 | [#46](https://github.com/blisspixel/noter/issues/46), CRT strong emphasis | Distinct high-intensity strong text in both CRT themes | Layout/color/contrast tests; regenerated native captures; native theme retest |
 | [#47](https://github.com/blisspixel/noter/issues/47), Linux launcher and Open With | Desktop entry, icon, source-root documentation; selected-file argument and exact Exec escaping; install-root ownership on uninstall | Source/binary installer regressions; real GIO selected-file launch; interactive launcher retest deferred to beta.3 |

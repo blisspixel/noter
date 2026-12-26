@@ -6,8 +6,13 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Exercise Linux binary installer fixtures on ARM64 hosts and verify that
+  unsupported Linux ARM64 binary installs stop before downloading.
+- Confirm that clean and modified windows stay responsive on a hidden
+  Hyprland 0.57.2 workspace (#44).
+
 - Refresh the Rust toolchain to 1.101.0, libc to 0.2.192, rustix to 1.1.7,
-  thiserror to 2.0.24 and the pinned CI installer to v2.91.6. Regenerate
+  thiserror to 2.0.24 and the pinned CI installer to v2.91.7. Regenerate
   the license inventory and review the four native demo captures again.
 
 ## 0.1.0-beta.2.5 - 2026-12-22

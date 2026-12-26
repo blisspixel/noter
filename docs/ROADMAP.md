@@ -1,6 +1,6 @@
 # Noter Roadmap
 
-**Updated:** 2026-12-22
+**Updated:** 2026-12-26
 
 **Current checkpoint:** [0.1.0-beta.2.5](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
 was published on 2026-12-22 from `6de6c0542ccb8a990e5c774851b92d1a47ad0056`.
@@ -269,10 +269,16 @@ The next execution slices are deliberately bounded:
 
 Input preparation and pure library experiments may proceed while native M4
 environments are pending. M4-H1 remains a prerequisite for expanded UI file
-limits. Issue #44 awaits the postponed Omarchy test; it is not closed by
-ordinary Windows CI. The RC quality, packaging, and dogfood work remains in
+limits. The [Omarchy retest](https://github.com/blisspixel/noter/issues/44#issuecomment-8092241466)
+closed #44 on Hyprland 0.57.2 at scale 1.5. At `80ca9b6`, clean and dirty
+Wayland windows each answered all 80 compositor pings during two minutes
+off screen. The dirty window saved the edit after returning. The original
+scale 2 AMD configuration was unavailable.
+The RC quality, packaging, and dogfood work remains in
 #54 and #53 after these beta.3 gates.
 
+The [Linux ARM64 measurements](M5_EDITOR_EVIDENCE.md#linux-arm64-baseline-on-2026-12-26)
+show the cost of AccessKit updates at 1 and 8 MiB on Omarchy.
 The [recorded CPU baseline](M5_EDITOR_EVIDENCE.md#recorded-windows-baseline)
 identifies whole-document AccessKit updates as a current-adapter bottleneck;
 it does not pass the native M5 gate. [#60](https://github.com/blisspixel/noter/issues/60)
@@ -1301,7 +1307,7 @@ followed at `3f157a1`. Long warnings (#68) are on main at `fbfc786`.
   a normal Windows save, does not (#82).
 - M4-H1 (#50) still precedes the M5 decision (#51), continuous Markdown (#52),
   quality engine (#54), and RC platform/distribution/dogfood evidence (#53).
-  Hyprland verification (#44) and Unix retained-file cleanup (#59) stay open.
+  Unix retained-file cleanup (#59) remains open.
 
 ## Immediate backlog (maps to version train)
 
