@@ -94,6 +94,9 @@ The complete desktop-scale and compositor matrix remains a beta.3/RC gate.
   save, Save As, conflict
   reporting, bounded undo, and crash recovery are shared; idle external-change
   inspection and Reload are not yet available in the TUI.
+  On request the terminal must surface the shared Markdown diagnostics,
+  line navigation, explicit safe fixes and a reviewable Format diff. Neither
+  preview nor navigation edits source. Accepted edits use shared Undo.
 - **FR-012 Strict UTF-8:** Accept UTF-8 with or without a UTF-8 BOM. Reject
   invalid UTF-8 without replacement characters. A future explicit import flow
   may create a new untitled converted document, but it must never overwrite the

@@ -1,0 +1,22 @@
+# Rain on Paper. Original Noter example from issue 166.
+# SPDX-License-Identifier: Apache-2.0
+
+schema = 1
+name = "Rain on Paper"
+slot = "light"
+bg = "#f8f2e7"
+surface = "#f0e7d8"
+window = "#ebe2d3"
+raised = "#fffaf1"
+active = "#e1d2b8"
+outline = "#786a54"
+text = "#2b2923"
+strong_text = "#181d1a"
+muted = "#5f574c"
+accent = "#235a58"
+success = "#25453b"
+warning = "#704610"
+error = "#85382f"
+info = "#3b4e77"
+selection = "#d5e5dc"
+selected_text = "#1e2f29"

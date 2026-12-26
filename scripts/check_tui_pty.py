@@ -277,6 +277,72 @@ def check_split_escape(binary: str, state_directory: str) -> None:
         os.close(slave)
 
 
+def check_markdown_review(binary: str, state_directory: str) -> None:
+    """Drive both review panels, keeping document escapes inert and bytes exact."""
+
+    document = Path(state_directory, "review.md")
+    original = "\ufeffintro\r\n\r\n##Heading\r\n\r\n界é\x1b]52;c;abc\x07\u202e \r\nlast"
+    document.write_bytes(original.encode())
+    master, slave = pty.openpty()
+    set_window_size(slave, 100, 24)
+    process = subprocess.Popen(
+        [binary, "--tui", str(document)],
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        env=terminal_environment(state_directory),
+        close_fds=True,
+    )
+    try:
+        next_frame(master)
+        os.write(master, b"\x1bOR")
+        findings = read_until(master, b"Enter jump")
+        expect(b"MD018 L3" in findings, "missing heading diagnostic")
+        os.write(master, b"\r")
+        wait_for_drawn_text(master, b"Jumped to line 3")
+        os.write(master, b"\x1b[13~")
+        expect(b"f fix" in read_until(master, b"f fix"), "missing fix action")
+        os.write(master, b"f")
+        wait_for_drawn_text(master, b"## Heading")
+        os.write(master, b"\x1a")
+        wait_for_drawn_text(master, b"##Heading")
+        os.write(master, b"\x1bOS")
+        preview = read_until(master, b"a apply")
+        expect(b"- L5" in preview and b"+ L5" in preview, "missing preview lines")
+        expect(b"Add final newline" in preview, "missing newline in preview")
+        expect(
+            b"\x1b]" not in preview and "\u202e".encode() not in preview,
+            "unsafe preview",
+        )
+        os.write(master, b"\x1b[200~a\x1b[201~")
+        expect(b"a apply" in read_until(master, b"a apply"), "paste applied preview")
+        os.write(master, b"\x1b")
+        next_frame(master)
+        expect(document.read_bytes() == original.encode(), "preview wrote the file")
+        os.write(master, b"\x1b[14~")
+        expect(b"a apply" in read_until(master, b"a apply"), "missing apply action")
+        os.write(master, b"a")
+        next_frame(master)
+        os.write(master, b"\x1a")
+        wait_for_drawn_text(master, b"Undid 1 change")
+        os.write(master, b"\x19")
+        wait_for_drawn_text(master, b"Redid 1 change")
+        os.write(master, b"\x13")
+        saved = read_until_any(master, (b"Wrote", b"synced to disk"))
+        expect(b"Wrote" in saved or b"synced to disk" in saved, "save failed")
+        expected = original.replace(" \r\n", "\r\n") + "\r\n"
+        expect(document.read_bytes() == expected.encode(), "wrong Markdown bytes")
+        os.write(master, b"\x18")
+        read_until(master, b"\x1b[?1049l")
+        expect(process.wait(timeout=10) == 0, "Markdown session failed")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        os.close(master)
+        os.close(slave)
+
+
 def check_editing_session(binary: str, state_directory: str) -> None:
     """Type split UTF-8 and a paste, save, exit, and check the terminal."""
 
@@ -543,6 +609,7 @@ def main(arguments: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory() as state_directory:
         check_editing_session(options.binary, state_directory)
         check_split_escape(options.binary, state_directory)
+        check_markdown_review(options.binary, state_directory)
         check_hangup_recovery(options.binary, state_directory)
     with tempfile.TemporaryDirectory() as state_directory:
         check_sigterm_restores_the_terminal(options.binary, state_directory)
