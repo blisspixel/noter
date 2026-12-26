@@ -277,6 +277,8 @@ scale 2 AMD configuration was unavailable.
 The RC quality, packaging, and dogfood work remains in
 #54 and #53 after these beta.3 gates.
 
+The [Linux ARM64 measurements](M5_EDITOR_EVIDENCE.md#linux-arm64-baseline-on-2026-12-26)
+show the cost of AccessKit updates at 1 and 8 MiB on Omarchy.
 The [recorded CPU baseline](M5_EDITOR_EVIDENCE.md#recorded-windows-baseline)
 identifies whole-document AccessKit updates as a current-adapter bottleneck;
 it does not pass the native M5 gate. [#60](https://github.com/blisspixel/noter/issues/60)
