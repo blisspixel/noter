@@ -118,7 +118,7 @@ impl UndoHistory {
     }
 
     /// Returns whether an Undo command has a retained transaction.
-    pub fn can_undo(&self) -> bool {
+    pub const fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
@@ -128,12 +128,12 @@ impl UndoHistory {
     }
 
     /// Returns the number of retained transactions across both stacks.
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.undo.len() + self.redo.len()
     }
 
     /// Returns whether both history stacks are empty.
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.undo.is_empty() && self.redo.is_empty()
     }
 

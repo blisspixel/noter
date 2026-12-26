@@ -5818,14 +5818,11 @@ impl NoterApp {
         if !blocking_modal_at_start && self.blocking_modal_open() {
             self.discard_deferred_input();
         }
-        let menu_edit_executed = if commands_enabled {
-            edit_command.take().is_some_and(|command| {
+        let menu_edit_executed = commands_enabled
+            && edit_command.take().is_some_and(|command| {
                 self.execute_edit_command(command, ui.ctx());
                 true
-            })
-        } else {
-            false
-        };
+            });
         self.show_find_bar(ui);
         self.show_format_toolbar(ui, &mut view_command);
         if commands_enabled && let Some(command) = view_command {

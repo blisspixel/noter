@@ -35,7 +35,7 @@ SCREENSHOT_SOURCE_GLOBS = (
     "src/**/*.rs",
 )
 EXPECTED_SCREENSHOT_SOURCE_SHA256 = (
-    "dcd863dd35454e8e3d14af66b5ec8d5175608334642c0fe9f6d848c9de53177f"
+    "b8289f2fef64f9ad2cf74889f91c0f0652d66d1bf57efcca8b88e9a6c7eab5c9"
 )
 EXPECTED_SHA256 = {
     Path(
@@ -223,7 +223,9 @@ def validate(*, check_hashes: bool = True, check_source_freshness: bool = True) 
         else:
             if source_digest != EXPECTED_SCREENSHOT_SOURCE_SHA256:
                 failures.append(
-                    "README screenshots were not approved for the current native build inputs"
+                    "README screenshots were not approved for the current native build inputs. "
+                    "Run python scripts/update_readme_screenshots.py and review all four "
+                    "captures as described in docs/DEVELOPMENT.md before updating hashes."
                 )
     for relative_path in SCREENSHOTS:
         path = REPOSITORY_ROOT / relative_path
