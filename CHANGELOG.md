@@ -6,6 +6,10 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Stream terminal Find over rope chunks without copying the whole document
+  for each search. Preserve case folding, global match counts and wrapping
+  across chunk boundaries (#142).
+
 - Add local-font tests for RTL accessible text and Hebrew click placement
   (#60, #69). Both defects remain open.
 

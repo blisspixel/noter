@@ -690,7 +690,12 @@ explicit selection or whole-document Replace All scope. Query and replacement
 input payloads are bounded before focused widgets process text, paste, or IME
 commits, and an exact mutation-boundary byte ceiling covers Enter, Tab,
 selection changes, and replacements.
-Search caches are revision-keyed and retain counts rather than a document-sized
+Terminal Find Next streams UTF-8 rope chunks through bounded windows,
+preserving simple case folding and global non-overlap across chunks.
+Totals still require a synchronous full scan. Desktop migration, asynchronous
+counts and whole-word semantics remain open under #142.
+
+Desktop search caches are revision-keyed and retain counts rather than a document-sized
 match vector. Replacement calculates its BOM-aware bounded result before
 allocation and enters shared Undo as one explicit Replace transaction. Find
 field Undo remains local, and closing the bar restores immediate document input.
