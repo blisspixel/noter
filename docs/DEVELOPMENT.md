@@ -22,6 +22,17 @@ The repository pins Rust in [`rust-toolchain.toml`](../rust-toolchain.toml).
 Rustup selects and installs that toolchain when a Cargo command runs in the
 checkout.
 
+## Desktop code map
+
+Start in `src/app.rs` for the frame loop and document lifecycle. The
+`src/app/` modules own theme selection (`appearance.rs`), diagnostic and
+format dialogs (`quality.rs`), and status caching and rendering (`status.rs`).
+Markdown interaction and projection live in `src/markdown_ui.rs`. Source
+transformations live in `src/markdown_ui/commands.rs`. Both adapters keep
+their headless tests in the corresponding `tests.rs`. Run them with
+`cargo test --locked --bin noter app::tests` and
+`cargo test --locked --bin noter markdown_ui::tests`.
+
 ## Run from a checkout
 
 ```sh
