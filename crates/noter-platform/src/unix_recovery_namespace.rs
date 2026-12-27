@@ -69,7 +69,6 @@ impl UnixRecoveryNamespace {
         validate_entry_name(recovery_name)?;
         let user = User::current();
         let state = bind_state_directory(state_root, user)?;
-        require_recovery_file_system(&state.directory, &state.path)?;
         let state_status = fstat(&state.directory)?;
         let recovery = state.bind_private_child(recovery_name, user, &state_status)?;
         let records =
@@ -305,12 +304,21 @@ fn bind_state_directory(state_root: &Path, user: User) -> io::Result<UnixRecover
     let mut directory = open_directory_no_follow(CWD, OsStr::new("/"))?;
     let mut walked = PathBuf::from("/");
     verify_ancestor(&directory, user, &walked)?;
+    // Check each parent before creating a missing state path component.
+    // An existing prefix can resolve through a link onto another mount.
+    let bind_component = |parent: &File, name: &OsStr, index: usize| {
+        let create = index >= existing_count;
+        if create {
+            require_recovery_file_system(parent, state_root)?;
+        }
+        open_or_create_directory(parent, name, create)
+    };
     for (index, name) in ancestor_names.iter().enumerate() {
-        directory = open_or_create_directory(&directory, name, index >= existing_count)?;
+        directory = bind_component(&directory, name, index)?;
         walked.push(name);
         verify_ancestor(&directory, user, &walked)?;
     }
-    let directory = open_or_create_directory(&directory, state_name, names.len() > existing_count)?;
+    let directory = bind_component(&directory, state_name, ancestor_names.len())?;
     walked.push(state_name);
     let status = fstat(&directory)?;
     if status.st_uid != user.owner {
@@ -319,6 +327,9 @@ fn bind_state_directory(state_root: &Path, user: User) -> io::Result<UnixRecover
             walked.display()
         )));
     }
+    // Check the bound target before changing permissions, even if the
+    // existing prefix resolved through a link or a mount changed during open.
+    require_recovery_file_system(&directory, state_root)?;
     // The state directory is Noter's own, so it is made private rather than
     // refused when others could write it.
     #[cfg(target_os = "macos")]
@@ -913,6 +924,32 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn redirected_tmpfs_refusal_preserves_target_permissions() {
+        let temporary = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir_in("/dev/shm").unwrap();
+        assert_ne!(
+            std::fs::metadata(temporary.path()).unwrap().dev(),
+            std::fs::metadata(target.path()).unwrap().dev()
+        );
+        let link = temporary.path().join("state");
+        symlink(target.path(), &link).unwrap();
+        let directory = File::open(&link).unwrap();
+        assert_eq!(rustix::fs::fstatfs(&directory).unwrap().f_type, 0x0102_1994);
+        directory
+            .set_permissions(std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        assert_eq!(mode(&link), 0o750);
+        assert_eq!(open(&link).unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(mode(target.path()), 0o750);
+        assert_eq!(
+            open(&link.join("nested/state")).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn tmpfs_roots_are_refused_before_recovery_entries_are_created() {
         for existing in [false, true] {
             let temporary = tempfile::Builder::new()
@@ -972,7 +1009,7 @@ mod tests {
                     1
                 );
             } else {
-                assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+                assert!(!state.try_exists().unwrap());
             }
         }
     }

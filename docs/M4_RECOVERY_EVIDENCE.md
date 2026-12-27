@@ -156,7 +156,7 @@ The active native test
 `unix_recovery_namespace::tests::tmpfs_roots_are_refused_before_recovery_entries_are_created`
 uses an isolated directory on the existing `/dev/shm` mount. It independently
 requires tmpfs through `fstatfs`, then proves accessible control read/write.
-New-state refusal leaves the created state directory empty. Existing-state
+New-state refusal leaves the missing state directory absent. Existing-state
 refusal preserves the exact predecessor sentinel identity, length and bytes,
 its directory inventory, and unrelated control bytes without creating
 quarantine or other recovery entries. The test fails on the previous policy,
@@ -164,6 +164,17 @@ which explicitly classified tmpfs as acceptable local storage.
 
 ```sh
 cargo test --locked -p noter-platform --lib unix_recovery_namespace::tests::tmpfs_roots_are_refused_before_recovery_entries_are_created -- --exact --nocapture
+```
+
+The companion Linux test `redirected_tmpfs_refusal_preserves_target_permissions`
+checks a symlink from another device to an accessible tmpfs target. Before
+the fix on top of `45ed391`, refusal changed mode 0750 to 0700 and direct
+refusal created a state directory. The Unix binder now checks the parent
+before each mkdir and the opened target before restricting permissions.
+Run both tests with a disk-backed TMPDIR:
+
+```sh
+cargo test --locked -p noter-platform --lib tmpfs
 ```
 
 This establishes real tmpfs refusal and classifier-unit coverage for ramfs and

@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Check Unix recovery storage before creating missing state directories or
+  restricting permissions on a rejected target (#50).
+
 - Check Linux socket creation during terminal editing, offline update status
   and window startup. Reject selected network dependencies in CI (#153).
 
