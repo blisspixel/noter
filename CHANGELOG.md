@@ -6,6 +6,16 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Reuse match counts and sparse checkpoints for repeated desktop Find
+  navigation. Clear stale replacement feedback when the query changes (#142).
+
+- Avoid rescanning an unbroken prefix at every rope chunk during idle
+  Unicode word counting.
+
+- Page through terminal Markdown diagnostics by the number of visible
+  findings. Keep the format preview's first row number accurate after a
+  terminal resize.
+
 - Check Linux socket creation during terminal editing, offline update status
   and window startup. Reject selected network dependencies in CI (#153).
 
@@ -18,6 +28,9 @@ that candidate is frozen for publication.
 
 - Separate appearance, Markdown diagnostics, status, editing commands,
   and desktop test modules without changing the editor behavior (#145).
+
+- Reject ambiguous release responses, draft updates and repeated binary
+  markers in checksum filenames before installing an update (#53).
 
 ## 0.1.0-beta.2.6 - 2026-12-26
 

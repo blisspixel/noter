@@ -441,3 +441,24 @@ Targeted cargo-mutants 27.1.0 on the `src/core/search.rs` diff from
 `SearchNavigation` has no Default implementation (E0277). None survived or
 timed out. This local check used `--in-diff`, `--cargo-arg=--lib` and the
 `core::search` test filter. The full CI mutation gate remains separate.
+
+## Desktop Find and idle word counting on Linux ARM64
+
+Run `cargo bench --locked --bench m5_50mib_slice` for a side-by-side
+comparison of the core operations on the desktop text mirror. With 104,858
+matches in 8 MiB, counting and navigating to the first result from the
+midpoint took 12.68 ms with separate scans and 6.48 ms with a fresh index.
+Repeated navigation from that position took 6.70 ms with a full scan and
+3.16 microseconds with the index. These are medians of 31 samples, with
+64 indexed lookups per warm sample. The index stores at most one record
+per 4 KiB of match starts. The first scan still runs synchronously.
+
+Run `cargo bench --locked --bench word_count_latency` for the median of
+five idle scans at each unbroken input size. For a baseline, copy the same
+benchmark into a checkout of `45ed391`. An isolated release build of the
+counting functions on a 1 MiB rope of ASCII letters took 1.43 seconds
+before the change and 6.86 ms after it. The scanner now resumes at each
+chunk seam. It still buffers the longest span without a safe split.
+
+These local CPU measurements exclude painting and input dispatch. Build
+activity can affect timings. They do not establish end-to-end latency.

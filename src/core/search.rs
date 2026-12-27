@@ -71,6 +71,83 @@ impl SearchNavigation {
     }
 }
 
+// Group by match start, never by a slice cut through a potential match.
+// At the desktop's 8 MiB limit this retains at most 2,048 blocks.
+const INDEX_BLOCK_BYTES: usize = 4096;
+
+struct MatchBlock {
+    first: TextRange,
+    last: TextRange,
+    before: usize,
+}
+
+/// A sparse index for repeated navigation in one immutable source revision.
+///
+/// Discard when the document, revision or query changes. A block records
+/// only its outermost matches and the number of matches preceding it.
+pub struct LiteralSearchIndex {
+    search: LiteralSearch,
+    blocks: Vec<MatchBlock>,
+    count: usize,
+}
+
+impl LiteralSearchIndex {
+    /// Returns the exact number of non-overlapping matches in the indexed source.
+    pub const fn match_count(&self) -> usize {
+        self.count
+    }
+
+    /// Like [`LiteralSearch::navigate`], replaying at most one block of matches.
+    /// Pass the same unchanged source that was used to build the index.
+    pub fn navigate(
+        &self,
+        source: &str,
+        position: usize,
+        direction: SearchDirection,
+    ) -> Option<SearchNavigation> {
+        let candidate = match direction {
+            SearchDirection::Next => {
+                let index = self
+                    .blocks
+                    .partition_point(|block| block.last.start() < position);
+                self.blocks.get(index)
+            }
+            SearchDirection::Previous => {
+                let end = self
+                    .blocks
+                    .partition_point(|block| block.first.end() <= position);
+                self.blocks[..end].last()
+            }
+        };
+        let Some(block) = candidate else {
+            let (range, ordinal) = match direction {
+                SearchDirection::Next => (self.blocks.first()?.first, 1),
+                SearchDirection::Previous => (self.blocks.last()?.last, self.count),
+            };
+            return Some(SearchNavigation {
+                range,
+                ordinal,
+                match_count: self.count,
+                wrapped: true,
+            });
+        };
+        // Restart only at a match selected by the full scan. Starting at
+        // the caret or a fixed byte boundary can change the phase of "aa"
+        // in "aaaaa", even when every candidate is a valid UTF-8 range.
+        let start = block.first.start();
+        let segment = source.get(start..block.last.end())?;
+        let local = self
+            .search
+            .navigate(segment, position.saturating_sub(start), direction)?;
+        Some(SearchNavigation {
+            range: TextRange::new(start + local.range.start(), start + local.range.end()),
+            ordinal: block.before + local.ordinal,
+            match_count: self.count,
+            wrapped: false,
+        })
+    }
+}
+
 /// A complete replacement for one validated source scope.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LiteralReplacement {
@@ -179,6 +256,31 @@ impl LiteralSearch {
                 MatchCase::Insensitive => 4 * query.chars().count(),
             },
         })
+    }
+
+    /// Counts matches and saves sparse checkpoints for repeated navigation.
+    pub fn index(&self, source: &str) -> LiteralSearchIndex {
+        let mut blocks: Vec<MatchBlock> = Vec::new();
+        let mut count = 0;
+        for range in self.ranges(source) {
+            if let Some(block) = blocks.last_mut()
+                && block.first.start() / INDEX_BLOCK_BYTES == range.start() / INDEX_BLOCK_BYTES
+            {
+                block.last = range;
+            } else {
+                blocks.push(MatchBlock {
+                    first: range,
+                    last: range,
+                    before: count,
+                });
+            }
+            count += 1;
+        }
+        LiteralSearchIndex {
+            search: self.clone(),
+            blocks,
+            count,
+        }
     }
 
     /// Counts non-overlapping matches without retaining their ranges.
@@ -321,6 +423,9 @@ impl LiteralSearch {
         let Some(candidate) = source.get(range.start()..range.end()) else {
             return false;
         };
+        if candidate.len() > self.max_match_bytes {
+            return false;
+        }
         matcher
             .find(candidate)
             .is_some_and(|found| found.start() == 0 && found.end() == candidate.len())
@@ -588,6 +693,7 @@ mod tests {
             .expect("empty query should be a valid disabled search");
 
         assert_eq!(search.match_count("anything"), 0);
+        assert!(!search.matches_range("anything", TextRange::new(0, 0)));
         assert_eq!(search.navigate("anything", 0, SearchDirection::Next), None);
         assert_eq!(
             search
@@ -687,6 +793,64 @@ mod tests {
     }
 
     #[test]
+    fn index_preserves_nonoverlap_and_skips_empty_blocks() {
+        // Odd prefix makes "aa" straddle the first block boundary.
+        let source = format!("!{}{}aa", "a".repeat(4100), " ".repeat(9000));
+        let search = LiteralSearch::new("aa", MatchCase::Sensitive).unwrap();
+        let index = search.index(&source);
+        assert_eq!(index.match_count(), 2051);
+        assert_eq!(index.blocks.len(), 3);
+        assert_eq!(index.blocks[0].last, TextRange::new(4095, 4097));
+        assert_eq!(index.blocks[1].first, TextRange::new(4097, 4099));
+        for position in [
+            0,
+            1,
+            2,
+            3,
+            4095,
+            4096,
+            4097,
+            4098,
+            4099,
+            4100,
+            4101,
+            9000,
+            source.len(),
+            usize::MAX,
+        ] {
+            for direction in [SearchDirection::Next, SearchDirection::Previous] {
+                assert_eq!(
+                    index.navigate(&source, position, direction),
+                    search.navigate(&source, position, direction),
+                    "{position} {direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn index_replays_exact_folded_ranges_with_mixed_endings_and_long_literals() {
+        let long = format!("!{}", "x".repeat(5000));
+        let source = format!("k\r\n{long}\u{212A}\rk\n{long}K");
+        for query in ["", "missing", "k", "k\r", &long] {
+            for case in [MatchCase::Sensitive, MatchCase::Insensitive] {
+                let search = LiteralSearch::new(query, case).unwrap();
+                let index = search.index(&source);
+                assert_eq!(index.match_count(), search.match_count(&source));
+                for position in [0, 1, 5002, 5003, 5004, 5006, 5007, source.len(), usize::MAX] {
+                    for direction in [SearchDirection::Next, SearchDirection::Previous] {
+                        assert_eq!(
+                            index.navigate(&source, position, direction),
+                            search.navigate(&source, position, direction),
+                            "{case:?} {position} {direction:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rope_search_flushes_a_full_block_and_keeps_only_possible_starts() {
         let folded = LiteralSearch::new("kk", MatchCase::Insensitive).unwrap();
         // Two folded scalars may occupy eight source bytes. Retain seven
@@ -775,6 +939,15 @@ mod tests {
             let start = source.find(expected).expect("fixture");
             assert!(search.matches_range(source, TextRange::new(start, start + expected.len())));
         }
+    }
+
+    #[test]
+    fn exact_match_accepts_the_widest_source_spelling() {
+        let folded = LiteralSearch::new("\u{10400}", MatchCase::Insensitive).unwrap();
+        assert!(folded.matches_range("\u{10428}", TextRange::new(0, 4)));
+        let sensitive = LiteralSearch::new("aa", MatchCase::Sensitive).unwrap();
+        assert!(sensitive.matches_range("aa", TextRange::new(0, 2)));
+        assert!(!sensitive.matches_range("aaa", TextRange::new(0, 3)));
     }
 
     #[test]

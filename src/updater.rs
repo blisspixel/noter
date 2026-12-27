@@ -281,15 +281,14 @@ pub struct UpdateCheckReport {
     pub asset: Option<PlatformAsset>,
 }
 
-/// Parses the first `tag_name` string from a GitHub Releases JSON payload
-/// without requiring an external JSON crate.
+/// Reads one unambiguous top-level tag from the single-release GitHub response.
 ///
 /// # Errors
 ///
-/// Returns an error if no valid `SemVer` release tag is present.
+/// Rejects ambiguous responses, explicit drafts and invalid `SemVer` release tags.
 pub fn parse_latest_release_json(json: &str) -> Result<ReleaseInfo, String> {
-    let raw_tag = extract_first_json_string_field(json, "tag_name")
-        .ok_or_else(|| "GitHub release response did not contain a valid `tag_name`".to_owned())?;
+    let raw_tag = release_tag(json)
+        .ok_or_else(|| "Expected one GitHub release with a unique `tag_name`".to_owned())?;
     if !is_valid_release_tag(&raw_tag) {
         return Err(format!(
             "release tag `{}` is not a valid SemVer tag",
@@ -309,38 +308,85 @@ fn is_valid_release_tag(tag: &str) -> bool {
     tag.starts_with('v') && tag.len() <= 64 && SemVer::parse(tag).is_some()
 }
 
-fn extract_first_json_string_field(json: &str, field: &str) -> Option<String> {
-    let bytes = json.as_bytes();
-    let mut index = 0_usize;
-    let mut object_depth = 0_usize;
-
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' => {
-                object_depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                object_depth = object_depth.saturating_sub(1);
-                index += 1;
-            }
-            b'"' => {
-                let (token, end) = scan_json_string_token(json, index)?;
-                index = end;
-                if object_depth == 1 && token == field {
-                    let rest = json[index..].trim_start();
-                    if let Some(after_colon) = rest.strip_prefix(':') {
-                        let value_start = after_colon.trim_start();
-                        if let Some((parsed, _)) = scan_json_string_token(value_start, 0) {
-                            return Some(parsed);
-                        }
-                    }
+// The endpoint requests one release. Inspect the entire envelope before using
+// its tag so a later entry, duplicated key or truncated reply cannot select it.
+fn release_tag(json: &str) -> Option<String> {
+    let mut rest = json
+        .trim_matches(JSON_SPACE)
+        .strip_prefix('[')?
+        .trim_start_matches(JSON_SPACE)
+        .strip_prefix('{')?
+        .trim_start_matches(JSON_SPACE);
+    let mut tag = None;
+    let mut saw_draft = false;
+    loop {
+        let (key, value) = json_member(rest)?;
+        rest = match key.as_str() {
+            "tag_name" => {
+                if tag.is_some() {
+                    return None;
                 }
+                let (tag_name, end) = scan_json_string_token(value, 0)?;
+                tag = Some(tag_name);
+                &value[end..]
             }
-            _ => index += 1,
+            "draft" => {
+                if saw_draft {
+                    return None;
+                }
+                saw_draft = true;
+                value.strip_prefix("false")?
+            }
+            _ => skip_release_value(value, 32)?,
         }
+        .trim_start_matches(JSON_SPACE);
+        if let Some(after_object) = rest.strip_prefix('}') {
+            return tag.filter(|_| after_object.trim_start_matches(JSON_SPACE) == "]");
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(JSON_SPACE);
     }
-    None
+}
+
+const JSON_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+fn json_member(input: &str) -> Option<(String, &str)> {
+    let (key, end) = scan_json_string_token(input, 0)?;
+    let value = input[end..]
+        .trim_start_matches(JSON_SPACE)
+        .strip_prefix(':')?;
+    Some((key, value.trim_start_matches(JSON_SPACE)))
+}
+
+// Validate ignored values as well as the tag. Bound nesting independently
+// of the transport byte limit. GitHub's release objects are shallow.
+fn skip_release_value(value: &str, depth: usize) -> Option<&str> {
+    static SCALAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+        )
+        .expect("valid JSON scalar grammar")
+    });
+    let closer = match value.as_bytes().first()? {
+        b'"' => return Some(&value[scan_json_string_token(value, 0)?.1..]),
+        b'{' => '}',
+        b'[' => ']',
+        _ => return Some(&value[SCALAR.find(value)?.end()..]),
+    };
+    let remaining = depth.checked_sub(1)?;
+    let mut rest = value[1..].trim_start_matches(JSON_SPACE);
+    if let Some(end) = rest.strip_prefix(closer) {
+        return Some(end);
+    }
+    loop {
+        if closer == '}' {
+            rest = json_member(rest)?.1;
+        }
+        rest = skip_release_value(rest, remaining)?.trim_start_matches(JSON_SPACE);
+        if let Some(end) = rest.strip_prefix(closer) {
+            return Some(end);
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(JSON_SPACE);
+    }
 }
 
 fn scan_json_string_token(text: &str, start: usize) -> Option<(String, usize)> {
@@ -433,7 +479,7 @@ pub fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<Strin
         return Err("SHA-256 checksum file does not contain a 64-character hex digest".to_owned());
     }
     if let Some(raw_name) = parts.next() {
-        let listed = raw_name.trim_start_matches('*');
+        let listed = raw_name.strip_prefix('*').unwrap_or(raw_name);
         if listed != expected_filename {
             return Err(format!(
                 "SHA-256 checksum file targets `{}`, expected `{expected_filename}`",
@@ -1364,6 +1410,72 @@ mod tests {
 
         assert!(parse_latest_release_json(r#"[{"tag_name":"../evil"}]"#).is_err());
         assert!(parse_latest_release_json(r#"[{"tag_name":"main"}]"#).is_err());
+    }
+
+    #[test]
+    fn release_selection_requires_one_complete_unambiguous_release() {
+        for json in [
+            r#"[{"tag_name":"v1.0.0","draft":true}]"#,
+            r#"[{"draft":null,"tag_name":"v1.0.0"}]"#,
+            r#"[{},{"tag_name":"v1.0.0"}]"#,
+            r#"[{"tag_name":"v1.0.0"},{"tag_name":"v2.0.0"}]"#,
+            r#"[{"tag_name":"v1.0.0","tag\u005fname":"v2.0.0"}]"#,
+            r#"[{"tag_name":null,"tag_name":"v2.0.0"}]"#,
+            r#"[[{"tag_name":"v1.0.0"}]]"#,
+            r#"[{"tag_name":"v1.0.0""#,
+            r#"[{"tag_name":"v1.0.0","assets":[}]"#,
+            r#"[{"tag_name":"v1.0.0"}] trailing"#,
+            r#"[{"tag_name":"v1.0.0","id":}]"#,
+            r#"[{"tag_name":"v1.0.0","body":"x" "draft":true}]"#,
+            r#"[{"tag_name":"v1.0.0","id":45 "draft":true}]"#,
+            r#"[{"tag_name":"v1.0.0","assets":[] "draft":true}]"#,
+            r#"[{"tag_name":"v1.0.0","id":1"#,
+            r#"[{"tag_name":"v1.0.0","assets":[[{},{}]]]"#,
+            r#"[{"tag_name":"v1.0.0","body":"unfinished}]"#,
+        ] {
+            assert!(parse_latest_release_json(json).is_err(), "{json}");
+        }
+        let json = r#" [ { "assets":[{"tag_name":"v3.0.0","draft":true}],
+            "id":45, "draft":false,
+            "tag_name":"v1.0.0", "body":"界 closing ]} and \"tag_name\"" } ] "#;
+        assert_eq!(parse_latest_release_json(json).unwrap().tag, "v1.0.0");
+    }
+
+    #[test]
+    fn ignored_release_fields_require_bounded_json() {
+        let envelope = |value: &str| format!(r#"[{{"tag_name":"v1.0.0","extra":{value}}}]"#);
+        for invalid in [
+            "[1,]",
+            r#"{"x":}"#,
+            r#"[{"x":1 "y":2}]"#,
+            "01",
+            "+3",
+            "1.",
+            "1e",
+            "true\u{000c}",
+        ] {
+            assert!(
+                parse_latest_release_json(&envelope(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        let nested = |n| format!("{}null{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse_latest_release_json(&envelope(&nested(32))).is_ok());
+        assert!(parse_latest_release_json(&envelope(&nested(33))).is_err());
+        assert!(parse_latest_release_json(&envelope("[{},[],false,0,-1.2e+30]")).is_ok());
+        assert!(
+            parse_latest_release_json(r#"[{"tag_name":"v1.0.0","draft":false,"draft":false}]"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn checksum_accepts_at_most_one_binary_marker() {
+        let digest = "a".repeat(64);
+        for name in ["**noter.zip", "***noter.zip", "*", "*other.zip"] {
+            let text = format!("{digest} {name}\n");
+            assert!(parse_sha256_sidecar(&text, "noter.zip").is_err(), "{name}");
+        }
     }
 
     #[test]

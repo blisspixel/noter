@@ -160,7 +160,22 @@ fn bench_adversarial_fallback() {
     );
 }
 
+fn bench_unbroken_idle_scan(bytes: usize) {
+    let rope = ropey::Rope::from_str(&"a".repeat(bytes));
+    let mut elapsed = [Duration::ZERO; 5];
+    for sample in &mut elapsed {
+        let start = Instant::now();
+        assert_eq!(black_box(count_words_rope(&rope)), 1);
+        *sample = start.elapsed();
+    }
+    elapsed.sort_unstable();
+    println!("unbroken {bytes} B: idle count median {:?}", elapsed[2]);
+}
+
 fn main() {
+    for bytes in [65_536, 262_144, 1_048_576] {
+        bench_unbroken_idle_scan(bytes);
+    }
     for mebibytes in [1usize, 8] {
         bench_prose_incremental(mebibytes);
     }

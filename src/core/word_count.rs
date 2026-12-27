@@ -38,7 +38,7 @@ pub const WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES: usize = 16_384;
 /// [`WORD_COUNT_INCREMENTAL_CONTEXT_MAX_BYTES`].
 const INCREMENTAL_FAST_PROBE_BYTES: usize = 256;
 
-/// Bounded buffer size between flushes during chunked rope word counting.
+/// Minimum buffer size for probing a safe split. A single run can exceed it.
 const ROPE_SCAN_FLUSH_THRESHOLD: usize = 8_192;
 
 /// Idle interval before recounting documents or selections larger than
@@ -100,7 +100,14 @@ fn space_breaks_before(next_ch: char) -> bool {
 /// Returns the rightmost interior byte offset (`0 < pos < text.len()`) that is
 /// a safe UAX #29 synchronization boundary, if any exists.
 pub(crate) fn rightmost_uax29_sync_boundary(text: &str) -> Option<usize> {
-    for (pos, _) in text.char_indices().rev() {
+    rightmost_sync_from(text, 0)
+}
+
+// Include the seam itself and keep both sides available for CRLF, Unicode
+// newline suffixes and the scalar following a space.
+fn rightmost_sync_from(text: &str, start: usize) -> Option<usize> {
+    for (offset, _) in text[start..].char_indices().rev() {
+        let pos = start + offset;
         if is_uax29_sync_boundary(&text[..pos], &text[pos..]) {
             return Some(pos);
         }
@@ -125,7 +132,8 @@ pub fn count_words_str(text: &str) -> usize {
     text.unicode_words().count()
 }
 
-/// Counts words in a rope without materializing a contiguous copy.
+/// Counts words in a rope, buffering up to the next safe segmentation point.
+/// With no such point the buffer can grow to the size of the slice.
 #[must_use]
 pub fn count_words_rope(rope: &Rope) -> usize {
     count_words_rope_slice(rope.slice(..))
@@ -136,18 +144,30 @@ fn count_words_rope_slice(slice: RopeSlice<'_>) -> usize {
 }
 
 fn count_words_rope_slice_measured(slice: RopeSlice<'_>) -> (usize, usize) {
+    count_word_chunks(slice.chunks(), rightmost_sync_from)
+}
+
+fn count_word_chunks<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    mut probe: impl FnMut(&str, usize) -> Option<usize>,
+) -> (usize, usize) {
+    let mut checked = 0;
     let mut total = 0_usize;
     let mut flushes = 0_usize;
     let mut buf = String::new();
-    for chunk in slice.chunks() {
+    for chunk in chunks {
         buf.push_str(chunk);
-        if buf.len() >= ROPE_SCAN_FLUSH_THRESHOLD
-            && let Some(split) = rightmost_uax29_sync_boundary(&buf)
-        {
+        if buf.len() < ROPE_SCAN_FLUSH_THRESHOLD {
+            continue;
+        }
+        if let Some(split) = probe(&buf, checked) {
             total += count_words_str(&buf[..split]);
             buf.drain(..split);
             flushes += 1;
         }
+        // The rightmost search ruled out every interior split in the
+        // retained suffix. Only newly appended scalars need inspection.
+        checked = buf.len();
     }
     if !buf.is_empty() {
         total += count_words_str(&buf);
@@ -842,6 +862,29 @@ mod tests {
         let unbroken = format!("a{}b", "\u{0301}".repeat(ROPE_SCAN_FLUSH_THRESHOLD + 64));
         let unbroken_rope = Rope::from_str(&unbroken);
         assert_eq!(count_words_rope(&unbroken_rope), 1);
+    }
+
+    #[test]
+    fn long_runs_probe_each_byte_once_and_include_new_chunk_seams() {
+        let run = "a".repeat(ROPE_SCAN_FLUSH_THRESHOLD);
+        for (left, right, flushes) in [
+            (" ", "x", 1),
+            (" ", "\u{301}", 0),
+            ("\r", "\n", 1),
+            ("\r", "x", 1),
+            ("\u{2028}", "\u{301}", 1),
+            ("a", "b", 0),
+        ] {
+            let chunks = [run.as_str(), &run, left, right, &run];
+            let source = chunks.concat();
+            let mut probed = Vec::new();
+            let actual = count_word_chunks(chunks.into_iter(), |text, start| {
+                probed.push(text.len() - start);
+                rightmost_sync_from(text, start)
+            });
+            assert_eq!(actual, (count_words_str(&source), flushes));
+            assert_eq!(probed, chunks.map(str::len));
+        }
     }
 
     #[test]

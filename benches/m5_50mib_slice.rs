@@ -109,6 +109,52 @@ fn bench_find(label: &str, bytes: usize) {
     println!("{label} Find: snapshot {snapshot_us:.1} us | streaming {streaming_us:.1} us");
 }
 
+// The desktop keeps a contiguous source mirror. Compare its former count +
+// navigation path with building checkpoints, then reuse the same query and
+// revision for a warm navigation in each implementation.
+fn bench_desktop_find(label: &str, source: &str, query: &str) {
+    let search = LiteralSearch::new(query, MatchCase::Insensitive).expect("valid literal");
+    let position = source.len() / 2;
+    let expected = search.navigate(source, position, SearchDirection::Next);
+    let count = expected.map_or(0, noter::core::search::SearchNavigation::match_count);
+    let index = search.index(source);
+    assert_eq!(index.match_count(), count);
+    let baseline = measure_median_us(31, || {
+        assert_eq!(search.match_count(black_box(source)), count);
+        assert_eq!(
+            search.navigate(black_box(source), position, SearchDirection::Next),
+            expected
+        );
+    });
+    let build = measure_median_us(31, || {
+        let fresh = search.index(black_box(source));
+        assert_eq!(
+            fresh.navigate(source, position, SearchDirection::Next),
+            expected
+        );
+    });
+    let rescan = measure_median_us(31, || {
+        assert_eq!(
+            search.navigate(black_box(source), position, SearchDirection::Next),
+            expected
+        );
+    });
+    // A cached miss can finish within one timer tick. Batch warm lookups
+    // and report their median per-call cost.
+    let batch = 64;
+    let reuse = measure_median_us(31, || {
+        for _ in 0..batch {
+            assert_eq!(
+                black_box(&index).navigate(black_box(source), position, SearchDirection::Next),
+                expected
+            );
+        }
+    }) / f64::from(batch);
+    println!(
+        "{label} desktop Find ({count} matches): first {baseline:.3}/{build:.3} us | repeat {rescan:.3}/{reuse:.3} us"
+    );
+}
+
 fn main() {
     let prose_line =
         "Noter keeps ordinary plain text and Markdown files local, fast, and byte-exact.\n";
@@ -121,6 +167,11 @@ fn main() {
         ("50 MiB", 50 * 1024 * 1024),
     ] {
         bench_find(size_label, bytes);
+        if bytes <= 8 * 1024 * 1024 {
+            let prose = build_repeated(prose_line, bytes);
+            bench_desktop_find(size_label, &prose, "Markdown");
+            bench_desktop_find(size_label, &prose, "absent");
+        }
         bench_profile(
             &format!("{size_label} prose"),
             &build_repeated(prose_line, bytes),
