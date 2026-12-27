@@ -1,8 +1,11 @@
 # Noter Roadmap
 
-**Updated:** 2026-12-26
+**Updated:** 2026-12-27
 
-**Current checkpoint:** [0.1.0-beta.2.5](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+**Current checkpoint:** [0.1.0-beta.2.6](evidence/beta2.6-publication-2026-12-27.md)
+was published on 2026-12-27 from `1f2eca8b91d7e76b6b0aecdd953b1117d4724be1`.
+
+**Previous checkpoint:** [0.1.0-beta.2.5](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
 was published on 2026-12-22 from `6de6c0542ccb8a990e5c774851b92d1a47ad0056`.
 See the [publication checks](evidence/beta2.5-publication-2026-12-22.md) and
 [changelog](../CHANGELOG.md).
@@ -50,7 +53,7 @@ criteria and evidence land on one immutable green commit.
 | `0.1.0-beta.2.3` | **Scoped follow-up:** `eframe` 0.38 / Rust 1.100.1, per-file retained copies, Windows ESC wait, word count, themes overhaul + user theme files, explicit GitHub updater | No M4-H1, M5, or continuous-Markdown exit | **Published 2026-12-08**; [verification](evidence/beta2.3-publication-2026-12-08.md) |
 | `0.1.0-beta.2.4` | Scoped follow-up with Markdown diagnostics and formatting, M5 viewport prototype, sticky formatting and terminal grapheme widths | No M4-H1, M5 widget swap, or continuous-Markdown exit | **Published 2026-12-08** with [verification](evidence/beta2.4-publication-2026-12-08.md) |
 | `0.1.0-beta.2.5` | Scoped follow-up with UAX #29 word boundaries/navigation, Myers Format Markdown diff, inspect-only Unix retained siblings, ARM64 macOS baseline, and pre-release audit hardening | No M4-H1, M5 widget swap, or continuous-Markdown exit | **Published 2026-12-22** with [verification](evidence/beta2.5-publication-2026-12-22.md) |
-| `0.1.0-beta.2.6` | Terminal Markdown review, changed-row output, sparse formatting undo, optional paper theme | [Scoped verification](RELEASE_READINESS.md) | Candidate |
+| `0.1.0-beta.2.6` | Terminal Markdown review, changed-row output, sparse formatting undo, optional paper theme | [Scoped verification](RELEASE_READINESS.md) | [Published 2026-12-27](evidence/beta2.6-publication-2026-12-27.md) |
 | `0.1.0-beta.3` | Production editor foundation and continuous Markdown | Complete M4-H1 matrix, M5 gate, and M6 continuous editing | After beta.2.6 |
 | `0.1.0-rc.1` | Release candidate: install, update, full Markdown quality, matrices | M6 quality engine; M7 distribution; full platform matrices; dogfood window starts | After beta.3 |
 | `0.1.0` | First public-quality release | Every v0.1 requirement in REQUIREMENTS has evidence | After successful RC dogfood |

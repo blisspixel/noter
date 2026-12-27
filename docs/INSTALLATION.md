@@ -1,12 +1,12 @@
 # Installation and Updates
 
-**Reviewed:** 2026-12-26
+**Reviewed:** 2026-12-27
 
 **Guide version:** `0.1.0-beta.2.6`
 
-The commands below target the beta.2.6 candidate and require its published
-tag. Until then, build from source or use the [published beta.2.5 downloads](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
-and [verification record](evidence/beta2.5-publication-2026-12-22.md).
+The commands below target the published beta.2.6 prerelease.
+See the [verification record](evidence/beta2.6-publication-2026-12-27.md) for the source
+commit, native package checks and provenance.
 
 Keep backups during evaluation. On Linux and macOS, each in-place save
 retains the displaced previous version beside the destination. Saving
@@ -19,7 +19,7 @@ explicit request. See the [release process](RELEASING.md).
 
 ## Prerelease artifacts
 
-After publication, get the artifacts from the
+Get the artifacts from the
 [beta.2.6 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.6).
 Download an asset before executing it and verify its GitHub
 attestation.

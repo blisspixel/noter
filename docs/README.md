@@ -49,6 +49,7 @@ each topic.
 - [Release readiness](RELEASE_READINESS.md) records the current issue audit,
   automated evidence, native retest plan, and deferred checkpoint gates.
 - [Linux ARM64 native checks](evidence/linux-arm64-native-2026-12-26.md) cover recovery redirection, headless Wayland and the window size limit.
+- [Beta.2.6 publication verification](evidence/beta2.6-publication-2026-12-27.md) records the native smoke checks, exact CI run and 21 public downloads.
 - [Beta.2.5 publication verification](evidence/beta2.5-publication-2026-12-22.md)
   records the scoped `v0.1.0-beta.2.5` tag, public download checks, provenance, and Windows binary check.
 - [Beta.2.4 publication verification](evidence/beta2.4-publication-2026-12-08.md)
