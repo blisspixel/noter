@@ -19,16 +19,20 @@ background connection is a critical security defect.
 
 ## 2. Explicit external actions
 
-A link opens outside Noter only after the user selects it. The current
-`Help > Check for Updates` action and `noter update` command open a local status
-dialog; they perform no network request. The dialog can open Noter's GitHub
-releases page only after the user selects that link.
+A link opens outside Noter only after the user selects it. Opening
+`Help > Check for Updates` or running `noter update` shows local status
+without contacting GitHub. Pressing **Check for updates** in that dialog
+or running `noter update --check` uses the system
+`curl` to query the [GitHub releases API](https://api.github.com/repos/blisspixel/noter/releases?per_page=1).
+The request identifies the client as `noter-updater`. Noter compares the
+release version and chooses a compatible asset locally.
 
-A future updater may contact only the documented release channel after an
-explicit update action. Its request must contain only the information required
-to select a compatible release, such as current version, operating system, and
-architecture. It must not contain document content, document paths, search
-text, a stable installation identifier, or an analytics payload.
+Confirming an installation or running `noter update --install` can also
+download the selected archive and checksum from GitHub. The asset name
+identifies the requested platform and architecture. As with any direct
+download, the server can see the connection's IP address. Update requests
+must never include document content, paths, search text, a stable installation
+identifier, or analytics.
 
 ## 3. Files Noter may read
 
@@ -117,3 +121,21 @@ Release evidence includes dependency-capability review, locked advisory checks,
 build provenance, and runtime traffic inspection on Windows, macOS, X11, and
 Wayland. Report unexpected file access, outgoing traffic, or sensitive log data
 as a critical security issue.
+
+### Linux ARM64 spot check (#153)
+
+On 2026-12-26 at `576b669`, build with
+`cargo build --locked --release --features screenshot-qa`. In a private
+persistent temporary directory, trace the following commands separately
+with `strace -f -e trace=%network`, including child processes. Keep trace
+output private because it can include local paths and display data.
+
+- `python scripts/check_tui_pty.py target/release/noter` passed without
+  opening sockets.
+- Under Xvfb with TCP disabled, software rendering and no Wayland display,
+  `target/release/noter --theme dark --view markdown --screenshot "$TMPDIR/demo.png" docs/assets/noter-demo.md`
+  opened two sockets, both local (`AF_UNIX`).
+
+Neither run exercised the updater. This covers the terminal fixtures and
+one X11 startup and render. It leaves interactive window flows, native
+Wayland, Windows, macOS and continuous enforcement unverified.
