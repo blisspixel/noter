@@ -271,6 +271,32 @@ python scripts/generate_m5_corpus.py --scale full --output .agent/corpus
 python scripts/run_m5_cpu_baseline.py --corpus .agent/corpus --output .agent/repeat.json
 ```
 
+## Six more Linux ARM64 profiles on 2026-12-26
+
+All 48 cases completed on `5f5b41e` using the same optimized test binary.
+Repeat the preceding command with `--profiles PROFILE --samples 30 --warmup 5`
+and a fresh output file per profile. Results are headless Text Mode edit
+p95 in milliseconds. Each pair shows wrap off / on. The profile links
+include exact corpus and binary hashes, source tree and raw measurements.
+Machine load and OS caches were uncontrolled.
+
+| Profile | 1 MiB | 1 MiB with AccessKit | 8 MiB | 8 MiB with AccessKit |
+| --- | ---: | ---: | ---: | ---: |
+| [bidi-edge](evidence/m5-cpu-linux-arm64-2026-12-26-bidi-edge.json) | 6.04 / 6.79 | 15.54 / 15.79 | 53.08 / 53.97 | 153.04 / 156.30 |
+| [long-line](evidence/m5-cpu-linux-arm64-2026-12-26-long-line.json) | 120.06 / 119.34 | 125.01 / 124.74 | 904.72 / 867.89 | 928.79 / 913.75 |
+| [markdown](evidence/m5-cpu-linux-arm64-2026-12-26-markdown.json) | 7.72 / 8.05 | 25.11 / 25.72 | 68.49 / 67.26 | 195.64 / 196.56 |
+| [mixed-eol](evidence/m5-cpu-linux-arm64-2026-12-26-mixed-eol.json) | 14.72 / 14.97 | 27.68 / 26.43 | 123.27 / 123.28 | 221.36 / 220.73 |
+| [short-lines](evidence/m5-cpu-linux-arm64-2026-12-26-short-lines.json) | 10.68 / 10.61 | 39.35 / 38.02 | 92.11 / 90.63 | 456.93 / 462.92 |
+| [unicode-edge](evidence/m5-cpu-linux-arm64-2026-12-26-unicode-edge.json) | 5.97 / 7.02 | 15.92 / 16.36 | 56.75 / 56.29 | 143.22 / 146.52 |
+
+The 8 MiB long line exceeds 860 ms in every configuration. Disabling
+AccessKit alone cannot address that case. Short lines show a different
+pattern, exceeding 450 ms with AccessKit versus under 95 ms without it.
+Measure long-line shaping and accessible node generation separately.
+Completing a bidi timing case says nothing about text or caret correctness.
+The [Wayland size checks](evidence/linux-arm64-native-2026-12-26.md)
+confirm the existing 8 MiB refusal boundary on a 50 MiB fixture.
+
 ## Accessible text fidelity
 
 Active headless tests reconstruct the named editor's ordered child `TextRun`
