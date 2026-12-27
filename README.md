@@ -42,8 +42,7 @@ palette integration, and local color-only TOML themes.
 
 ## Install and quick start
 
-Until beta.2.6 is published, use the [beta.2.5 downloads](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5) or build from source.
-After publication, download a binary release for Windows, macOS, or Linux from
+Download a binary release for Windows, macOS, or Linux from
 [v0.1.0-beta.2.6](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.6)
 or install with the release script (inspect scripts before running, and back up
 any existing Windows `noter.exe.old` file first if `noter.exe` is present; see

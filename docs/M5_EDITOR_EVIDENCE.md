@@ -271,6 +271,32 @@ python scripts/generate_m5_corpus.py --scale full --output .agent/corpus
 python scripts/run_m5_cpu_baseline.py --corpus .agent/corpus --output .agent/repeat.json
 ```
 
+## Six more Linux ARM64 profiles on 2026-12-26
+
+All 48 cases completed on `5f5b41e` using the same optimized test binary.
+Repeat the preceding command with `--profiles PROFILE --samples 30 --warmup 5`
+and a fresh output file per profile. Results are headless Text Mode edit
+p95 in milliseconds. Each pair shows wrap off / on. The profile links
+include exact corpus and binary hashes, source tree and raw measurements.
+Machine load and OS caches were uncontrolled.
+
+| Profile | 1 MiB | 1 MiB with AccessKit | 8 MiB | 8 MiB with AccessKit |
+| --- | ---: | ---: | ---: | ---: |
+| [bidi-edge](evidence/m5-cpu-linux-arm64-2026-12-26-bidi-edge.json) | 6.04 / 6.79 | 15.54 / 15.79 | 53.08 / 53.97 | 153.04 / 156.30 |
+| [long-line](evidence/m5-cpu-linux-arm64-2026-12-26-long-line.json) | 120.06 / 119.34 | 125.01 / 124.74 | 904.72 / 867.89 | 928.79 / 913.75 |
+| [markdown](evidence/m5-cpu-linux-arm64-2026-12-26-markdown.json) | 7.72 / 8.05 | 25.11 / 25.72 | 68.49 / 67.26 | 195.64 / 196.56 |
+| [mixed-eol](evidence/m5-cpu-linux-arm64-2026-12-26-mixed-eol.json) | 14.72 / 14.97 | 27.68 / 26.43 | 123.27 / 123.28 | 221.36 / 220.73 |
+| [short-lines](evidence/m5-cpu-linux-arm64-2026-12-26-short-lines.json) | 10.68 / 10.61 | 39.35 / 38.02 | 92.11 / 90.63 | 456.93 / 462.92 |
+| [unicode-edge](evidence/m5-cpu-linux-arm64-2026-12-26-unicode-edge.json) | 5.97 / 7.02 | 15.92 / 16.36 | 56.75 / 56.29 | 143.22 / 146.52 |
+
+The 8 MiB long line exceeds 860 ms in every configuration. Disabling
+AccessKit alone cannot address that case. Short lines show a different
+pattern, exceeding 450 ms with AccessKit versus under 95 ms without it.
+Measure long-line shaping and accessible node generation separately.
+Completing a bidi timing case says nothing about text or caret correctness.
+The [Wayland size checks](evidence/linux-arm64-native-2026-12-26.md)
+confirm the existing 8 MiB refusal boundary on a 50 MiB fixture.
+
 ## Accessible text fidelity
 
 Active headless tests reconstruct the named editor's ordered child `TextRun`
@@ -310,6 +336,30 @@ Track the upstream
 [RTL shaping defect](https://github.com/emilk/egui/issues/8576) and proposed
 [cluster correction](https://github.com/emilk/egui/pull/8698); these remain open
 as of 2026-10-12, and no dependency switch or patch is accepted here.
+
+The per-script fixtures let Linux users supply separate Hebrew and Arabic
+fonts while the mixed fixture still requires both scripts. Each fixture
+checks coverage of its own sample. On Linux ARM64 with epaint 0.38.1, run
+these headless Text Mode checks with the corresponding local Noto fonts.
+
+```sh
+NOTER_M5_RTL_FONT=/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf cargo test --locked --bin noter --all-features app::measurement::local_font_hebrew -- --ignored --nocapture
+NOTER_M5_RTL_FONT=/usr/share/fonts/noto/NotoSansArabic-Regular.ttf cargo test --locked --bin noter --all-features app::measurement::local_font_arabic -- --ignored --nocapture
+```
+
+Both commands failed as expected on 2026-12-26. AccessKit exposed 7
+characters for 4 Hebrew letters and 10 for 5 Arabic letters (#60). The
+Hebrew click test (#69) used the painted boundary between the two rightmost
+letters of U+05E9 U+05DC U+05D5 U+05DD. The editor reported zero-based
+offset 3 instead of 1. It inserted Z after U+05D5 and Backspace removed
+U+05D5 instead of U+05E9. Undo restored the exact source after each edit.
+The active Latin control passed. These tests do not measure native caret
+painting, screen readers, Markdown Mode or saved files.
+
+The fixtures print the font BLAKE3 hashes. This run used Hebrew
+`b00fae67eaeac6f3429ae83a4590920f8efc6bc29ff93764cb98f38aa13773b7`
+and Arabic
+`2586f413a5775f03b2f2ed2a9c63cc97351ba6f6b4e8ad0cb042be1c7ddefec6`.
 
 An isolated local experiment applied only the proposed continuation-cluster
 change from upstream revision `27ded9ed3ccc6bdab5b1caef2fcec10fbf8c8985` to
@@ -363,3 +413,31 @@ The [before/after receipt](evidence/m5-rtl-word-delete-2026-10-12.json) records
 the exact test-only addition to the unguarded candidate, its overflow failure,
 the clean guarded source and binary, twelve passing event cases, and the
 unchanged 52-versus-59 accessibility failure in that same guarded binary.
+
+## Terminal rope search (#142)
+
+At `494501f` on Linux ARM64 with Rust 1.101.0, run
+`cargo bench --locked --bench m5_50mib_slice`. The Find fixture uses repeated
+CRLF lines with a single final Kelvin-sign match. The same precompiled
+case-insensitive literal searches from byte 1 in both paths. Each iteration
+checks the range, ordinal, wrap state and total against contiguous search.
+Medians of 11 iterations include snapshot construction on the old path.
+
+| Source | Snapshot (µs) | Streaming (µs) |
+| --- | ---: | ---: |
+| 1 MiB | 118.6 | 112.6 |
+| 8 MiB | 1052.4 | 957.8 |
+| 50 MiB | 24769.9 | 5827.0 |
+
+These are core scan times for one late match. Dense matches, query
+compilation, screen rendering and perceived latency are separate costs.
+The scan is still synchronous. The window retains possible partial matches
+using the maximum UTF-8 width of the query's scalar count for simple folding.
+The window flushes after 32 KiB plus that width, rounded up to a rope chunk.
+Committed matches advance the next scan beyond any overlap.
+
+Targeted cargo-mutants 27.1.0 on the `src/core/search.rs` diff from
+`7c15f80` to `b783bc1` caught 27 mutants. Three failed compilation because
+`SearchNavigation` has no Default implementation (E0277). None survived or
+timed out. This local check used `--in-diff`, `--cargo-arg=--lib` and the
+`core::search` test filter. The full CI mutation gate remains separate.

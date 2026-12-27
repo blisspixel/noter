@@ -282,7 +282,8 @@ Attach the reproducible benchmark report rather than estimating subjectively.
 ## 10. Privacy and security
 
 - [ ] SEC-01 Runtime traffic capture shows no unexpected background connection;
-  an explicit release-link action is separately identified.
+  an explicit release-link action is separately identified. See the
+  [Linux socket checks](PRIVACY.md#automated-linux-socket-checks-153) for partial coverage.
 - [ ] SEC-02 Opening one file causes no unrelated directory or document reads.
 - [ ] SEC-03 Recovery and configuration permissions match the platform policy.
 - [ ] SEC-04 Default logs contain no content, clipboard text, recovery bytes, or

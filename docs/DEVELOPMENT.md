@@ -22,6 +22,27 @@ The repository pins Rust in [`rust-toolchain.toml`](../rust-toolchain.toml).
 Rustup selects and installs that toolchain when a Cargo command runs in the
 checkout.
 
+## Desktop code map
+
+Start in `src/app.rs` for the frame loop and document lifecycle. The
+`src/app/` modules own theme selection (`appearance.rs`), diagnostic and
+format dialogs (`quality.rs`), and status caching and rendering (`status.rs`).
+Markdown interaction and projection live in `src/markdown_ui.rs`. Source
+transformations live in `src/markdown_ui/commands.rs`. Both adapters keep
+their headless tests in the corresponding `tests.rs`. Run them with
+`cargo test --locked --bin noter app::tests` and
+`cargo test --locked --bin noter markdown_ui::tests`.
+
+For #145, local Linux ARM64 incremental measurements compared the source
+before (`5a65c9e`) and after (`9119cff`) the split. Warm the build with
+`cargo test --locked --workspace --all-targets --all-features --no-run`.
+Time six more runs per edit, alternating a changed literal and its original
+value, and take the median of the last five. Adding an exclamation mark to
+the clean Markdown status label took 6.98 s before and 6.84 s after.
+Changing the Bold command marker from two stars to two underscores took
+6.96 s before and 3.98 s after. These are local rebuild measurements only.
+Restore both literals before running tests.
+
 ## Run from a checkout
 
 ```sh

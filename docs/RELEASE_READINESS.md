@@ -1,6 +1,6 @@
 # Beta.2 Hardening Readiness
 
-**Updated:** 2026-12-26
+**Updated:** 2026-12-27
 
 **Published checkpoint:** focused beta.2 prerelease, approved and published on
 2026-10-11 from `9cdaa3b8cef9a85259236302654cbf40c34e7339`.
@@ -21,10 +21,11 @@ native screenshots, and `blake3` 1.8.9 / `windows-sys` 0.101 dependency updates
 #59, #60, #69, or #112. First-release requirements remain in
 [REQUIREMENTS.md](REQUIREMENTS.md) and sequence in [ROADMAP.md](ROADMAP.md).
 
-## Candidate beta.2.6 (MSI `0.0.10`)
+## Published beta.2.6 (MSI `0.0.10`)
 
-Compare with beta.2.5 on disposable documents. Keep backups. The release
-decision remains pending until the [release checks](RELEASING.md) pass.
+Compare with beta.2.5 on disposable documents. Keep backups. The
+[publication record](evidence/beta2.6-publication-2026-12-27.md) binds the checks
+to the published tag.
 
 | Area | Required observation |
 | --- | --- |
@@ -41,8 +42,8 @@ Strict Clippy, rustdoc, the native PTY check, the pinned distribution plan
 and release configuration checks passed. The four native README captures
 matched the images at `fa98027` byte for byte. See the [terminal comparison](evidence/terminal-output-2026-12-26.md)
 and [format history measurements](evidence/sparse-format-2026-12-26.md).
-These results cover local source builds only. Hosted package inspection
-and the macOS split-arrow regression check remain required.
+Hosted package inspection and the macOS split-arrow regression check
+passed on the published source.
 
 This checkpoint leaves recovery evidence (#50), editor feasibility (#51),
 RTL editing and accessibility (#69, #60), continuous Markdown (#52), and

@@ -1,11 +1,10 @@
 # Playtest Brief
 
-**Updated:** 2026-12-22
+**Updated:** 2026-12-27
 
-**Build under test:** candidate `0.1.0-beta.2.6`, printing `noter 0.1.0-beta.2.6`.
-Prior published baseline: [beta.2.2](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.2),
-tag `v0.1.0-beta.2.2` at `e835efb9a7efd2f3d417d6e8558d90c59bed8259`, recorded in
-[beta2.2-publication-2026-10-13.md](evidence/beta2.2-publication-2026-10-13.md).
+**Build under test:** published prerelease `0.1.0-beta.2.6`, printing `noter 0.1.0-beta.2.6`.
+See the [beta.2.6 package checks](evidence/beta2.6-publication-2026-12-27.md)
+and [previous beta.2.5 baseline](evidence/beta2.5-publication-2026-12-22.md).
 Record the binary checksum for every report. Beta.1's terminal preview has
 known safety defects; do not use it for this round. The beta.2
 [publication record](evidence/beta2-publication-2026-10-11.md) identifies that

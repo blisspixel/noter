@@ -119,6 +119,19 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 scripts/check_tui_pty.py target/debug/noter
 
+      - name: Check Linux socket families in an isolated network namespace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends strace xvfb xauth libxkbcommon-x11-0 libegl1 libgl1-mesa-dri
+          # Drop privileges before running Xvfb or anything from this checkout.
+          sudo /usr/bin/unshare --net -- /usr/bin/setpriv \
+            --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+            /usr/bin/timeout -k 10s 180s /usr/bin/xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' \
+            /bin/sh scripts/check_local_sockets.sh target/debug/noter
+
       - name: Run Windows repository validation tests
         if: runner.os == 'Windows'
         run: python -m unittest discover -s scripts -p 'test_*.py'
