@@ -220,6 +220,23 @@ def wait_for_document(master: int, document: Path, expected: str) -> None:
     )
 
 
+def observe_escape(master: int, seconds: float) -> bytes:
+    """Observe a sub-deadline interval without a coalesced sleep.
+
+    Hosted macOS can resume a 40 ms timed select after 102 ms, too late
+    to send the rest of an arrow key. Poll only for these two short
+    intervals (90 ms total). Keep the editor's 100 ms contract unchanged.
+    """
+
+    deadline = time.monotonic() + seconds
+    output = bytearray()
+    while time.monotonic() < deadline:
+        output.extend(read_ready(master, 0))
+        if FRAME_END in output:
+            break
+    return bytes(output)
+
+
 def check_split_escape(binary: str, state_directory: str) -> None:
     """A sequence split after ESC moves the caret, and a bare ESC waits."""
 
@@ -240,12 +257,17 @@ def check_split_escape(binary: str, state_directory: str) -> None:
         next_frame(master)
         # One write: this Down is not the split under test.
         os.write(master, b"\x1b[B")
-        time.sleep(0.05)
-        # Under the 100 ms deadline, so the two writes must join into Up.
+        wait_for_drawn_text(master, b"Ln 2, Col 1")
+        # Drain the Down frame first. A sleeping reader can block the editor
+        # on macOS. Measure the actual split so a late writer is diagnosable.
+        started = time.monotonic()
         os.write(master, b"\x1b")
-        time.sleep(0.04)
+        early = observe_escape(master, 0.04)
         os.write(master, b"[A")
-        time.sleep(0.05)
+        elapsed = time.monotonic() - started
+        expect(elapsed < 0.1, f"split Up missed the ESC deadline ({elapsed:.3f}s)")
+        expect(FRAME_END not in early, "split Escape redrew before Up arrived")
+        wait_for_drawn_text(master, b"Ln 1, Col 1")
         os.write(master, b"Q")
         wait_for_drawn_text(master, b"Qalpha")
         os.write(master, b"\x13")
@@ -257,7 +279,7 @@ def check_split_escape(binary: str, state_directory: str) -> None:
         # A following byte before the deadline would be Alt+that key, not a
         # separate press. Hold the ESC alone and require no redraw yet.
         os.write(master, b"\x1b")
-        early = read_until(master, FRAME_END, 0.05)
+        early = observe_escape(master, 0.05)
         expect(FRAME_END not in early, "bare Escape closed help before the deadline")
         time.sleep(0.12)
         closed = read_until(master, FRAME_END, 1.0)
@@ -322,7 +344,7 @@ def check_markdown_review(binary: str, state_directory: str) -> None:
         os.write(master, b"\x1b[14~")
         expect(b"a apply" in read_until(master, b"a apply"), "missing apply action")
         os.write(master, b"a")
-        next_frame(master)
+        wait_for_drawn_text(master, b"Formatted Markdown")
         os.write(master, b"\x1a")
         wait_for_drawn_text(master, b"Undid 1 change")
         os.write(master, b"\x19")
