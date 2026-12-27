@@ -1,6 +1,6 @@
 # Beta.2 Hardening Readiness
 
-**Updated:** 2026-12-22
+**Updated:** 2026-12-26
 
 **Published checkpoint:** focused beta.2 prerelease, approved and published on
 2026-10-11 from `9cdaa3b8cef9a85259236302654cbf40c34e7339`.
@@ -20,6 +20,24 @@ native screenshots, and `blake3` 1.8.9 / `windows-sys` 0.101 dependency updates
 (MSI sequence `0.0.8`). It does not close issues #44, #50, #51, #52, #53, #54,
 #59, #60, #69, or #112. First-release requirements remain in
 [REQUIREMENTS.md](REQUIREMENTS.md) and sequence in [ROADMAP.md](ROADMAP.md).
+
+## Candidate beta.2.6 (MSI `0.0.10`)
+
+Compare with beta.2.5 on disposable documents. Keep backups. The release
+decision remains pending until the [release checks](RELEASING.md) pass.
+
+| Area | Required observation |
+| --- | --- |
+| Terminal Markdown (#144) | Jump from F3, fix and undo. Cancel F4 without edits, then apply and undo. Reject a stale preview. |
+| Painting (#155) | Compare styled rows and cursor with full repaint across typing, scrolling and resize. Repeat without color. Synchronized output remains open. |
+| Format history (#163) | Undo and redo sparse and dense changes byte for byte, including Unicode and CRLF. Check retained bytes against the benchmark. |
+| Theme (#166) | Validate Rain on Paper, check default and custom toolbars at normal and increased zoom, and confirm the default is unchanged. |
+| Delivery | Verify protected main CI, independent reviews, dry run, archives, unsigned MSI upgrade sequence and installed version before publication. |
+
+This checkpoint leaves recovery evidence (#50), editor feasibility (#51),
+RTL editing and accessibility (#69, #60), continuous Markdown (#52), and
+RC testing (#53, #54) open. Avoid editing RTL text until caret and deletion
+positions agree. Linux ARM64 requires a source build.
 
 ## Published beta.2.5 release (MSI `0.0.9`)
 

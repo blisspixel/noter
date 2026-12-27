@@ -42,8 +42,9 @@ palette integration, and local color-only TOML themes.
 
 ## Install and quick start
 
-Download a binary release for Windows, macOS, or Linux from
-[v0.1.0-beta.2.5](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+Until beta.2.6 is published, use the [beta.2.5 downloads](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5) or build from source.
+After publication, download a binary release for Windows, macOS, or Linux from
+[v0.1.0-beta.2.6](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.6)
 or install with the release script (inspect scripts before running, and back up
 any existing Windows `noter.exe.old` file first if `noter.exe` is present; see
 the [installation guide](docs/INSTALLATION.md#standalone-binary-install)):
@@ -51,15 +52,15 @@ the [installation guide](docs/INSTALLATION.md#standalone-binary-install)):
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.ps1 -OutFile install-noter.ps1
-powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.5
+Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.6/scripts/install.ps1 -OutFile install-noter.ps1
+powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.6
 ```
 
 macOS or Linux (`curl`, `tar`, `xz`, `sha256sum`/`shasum`):
 
 ```sh
-curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.sh
-sh install-noter.sh --version 0.1.0-beta.2.5
+curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.6/scripts/install.sh
+sh install-noter.sh --version 0.1.0-beta.2.6
 ```
 
 To build from a local checkout, run `.\scripts\install.ps1` on Windows or
@@ -83,7 +84,7 @@ verification, and clean uninstall steps live in
 
 ## Status and known issues
 
-**Source version:** `0.1.0-beta.2.5`
+**Source version:** `0.1.0-beta.2.6`
 
 Noter is in prerelease; keep backups of important files. Complete readiness
 criteria, milestone exit evidence, and change history live in

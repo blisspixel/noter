@@ -1,14 +1,12 @@
 # Installation and Updates
 
-**Reviewed:** 2026-12-22
+**Reviewed:** 2026-12-26
 
-**Guide version:** `0.1.0-beta.2.5`
+**Guide version:** `0.1.0-beta.2.6`
 
-The current [prerelease](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
-is beta.2.5. Its [publication record](evidence/beta2.5-publication-2026-12-22.md)
-identifies the verified downloads and source commit. Changes in the
-[Unreleased section](../CHANGELOG.md#unreleased) apply to the current
-checkout only. Both builds report the same version until the next release.
+The commands below target the beta.2.6 candidate and require its published
+tag. Until then, build from source or use the [published beta.2.5 downloads](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5)
+and [verification record](evidence/beta2.5-publication-2026-12-22.md).
 
 Keep backups during evaluation. On Linux and macOS, each in-place save
 retains the displaced previous version beside the destination. Saving
@@ -21,8 +19,8 @@ explicit request. See the [release process](RELEASING.md).
 
 ## Prerelease artifacts
 
-The artifacts are on the
-[beta.2.5 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.5).
+After publication, get the artifacts from the
+[beta.2.6 release page](https://github.com/blisspixel/noter/releases/tag/v0.1.0-beta.2.6).
 Download an asset before executing it and verify its GitHub
 attestation.
 Published SHA-256 sidecars and
@@ -37,7 +35,7 @@ not a supported stable installer.
 
 ## Standalone binary install
 
-The commands below download the scripts from the beta.2.5 tag. Inspect
+The commands below download the scripts from the beta.2.6 tag. Inspect
 the downloaded script before running it. You can also build the checkout.
 
 **Before updating on Windows**, close Noter and check the installation
@@ -50,16 +48,16 @@ Uninstall also removes the retained executable.
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.ps1 -OutFile install-noter.ps1
-powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.5
+Invoke-WebRequest https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.6/scripts/install.ps1 -OutFile install-noter.ps1
+powershell -ExecutionPolicy Bypass -File .\install-noter.ps1 -Version 0.1.0-beta.2.6
 ```
 
 macOS or Linux (`curl`, `tar`, and `xz` (`xz-utils` on Debian and Ubuntu),
 plus `sha256sum` or `shasum` for checksum verification):
 
 ```sh
-curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.5/scripts/install.sh
-sh install-noter.sh --version 0.1.0-beta.2.5
+curl -fsSLo install-noter.sh https://raw.githubusercontent.com/blisspixel/noter/v0.1.0-beta.2.6/scripts/install.sh
+sh install-noter.sh --version 0.1.0-beta.2.6
 ```
 
 The binary installer:
@@ -321,12 +319,12 @@ Examples:
 
 ```powershell
 .\scripts\install.ps1 -Check
-.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.5
+.\scripts\install.ps1 -Binary -Version 0.1.0-beta.2.6
 ```
 
 ```sh
 sh scripts/install.sh --check
-sh scripts/install.sh --binary --version 0.1.0-beta.2.5
+sh scripts/install.sh --binary --version 0.1.0-beta.2.6
 ```
 
 An explicit install root takes precedence, then `CARGO_INSTALL_ROOT` when set.
