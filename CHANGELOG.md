@@ -6,6 +6,14 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+## 0.1.0-beta.2.6 - 2026-12-26
+
+- Evaluation build with unsigned installers. Keep backups and avoid RTL
+  editing until caret and accessibility issues #69 and #60 are resolved.
+  Linux ARM64 requires a source build. Windows MSI sequence advances to
+  `0.0.10` with the same upgrade code. The native recovery matrix and
+  editor feasibility gate remain open for beta.3.
+
 - Send changed terminal rows between full repaints. At 200x60 the median
   typed character used 474 bytes of output in the local PTY comparison
   (#155). Successful Markdown fixes and formatting update the status line.
@@ -21,7 +29,6 @@ that candidate is frozen for publication.
   unsupported Linux ARM64 binary installs stop before downloading.
 - Confirm that clean and modified windows stay responsive on a hidden
   Hyprland 0.57.2 workspace (#44).
-
 - Refresh the Rust toolchain to 1.101.0, libc to 0.2.192, rustix to 1.1.7,
   thiserror to 2.0.24 and the pinned CI installer to v2.91.7. Regenerate
   the license inventory and review the four native demo captures again.
