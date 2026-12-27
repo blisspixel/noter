@@ -6,6 +6,10 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Page through terminal Markdown diagnostics by the number of visible
+  findings. Keep the format preview's first row number accurate after a
+  terminal resize.
+
 - Check Linux socket creation during terminal editing, offline update status
   and window startup. Reject selected network dependencies in CI (#153).
 
