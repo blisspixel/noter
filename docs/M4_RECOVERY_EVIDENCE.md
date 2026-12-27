@@ -208,6 +208,26 @@ volatile devices that present another filesystem type, prove power-loss
 durability, or complete M4-H1. The ordinary filesystem fixtures require a
 persistent temporary root; see [DEVELOPMENT.md](DEVELOPMENT.md).
 
+## Local Linux run (2026-12-27)
+
+Candidate `13a1a9c70898d715174e2a27f6b956915924aa25`, Linux aarch64
+7.3.8-26-omarchy, Btrfs scratch directory and tmpfs at `/dev/shm`.
+Run from the repository root with a private, disk-backed temporary directory.
+
+```sh
+mkdir -p .agent/tmp
+export TMPDIR="$PWD/.agent/tmp"
+cargo test --locked -p noter-platform --lib tmpfs
+for run in {1..20}; do
+  cargo test --locked --lib terminated_unix_writer || exit 1
+done
+```
+
+Both mount tests passed. All 20 runs passed (80 terminated children).
+Disposable directories were removed after each run. No recovery payloads
+were retained. This local result does not establish macOS behavior or
+replace the protected-main CI, mutation and independent review evidence.
+
 ## Next fixture protocol
 
 For each missing environment case, retain a bounded, reproducible fixture in
