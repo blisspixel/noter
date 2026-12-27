@@ -240,12 +240,17 @@ def check_split_escape(binary: str, state_directory: str) -> None:
         next_frame(master)
         # One write: this Down is not the split under test.
         os.write(master, b"\x1b[B")
-        time.sleep(0.05)
-        # Under the 100 ms deadline, so the two writes must join into Up.
+        wait_for_drawn_text(master, b"Ln 2, Col 1")
+        # Drain the Down frame first. A sleeping reader can block the editor
+        # on macOS. Measure the actual split so a late writer is diagnosable.
+        started = time.monotonic()
         os.write(master, b"\x1b")
-        time.sleep(0.04)
+        early = read_ready(master, 0.04)
         os.write(master, b"[A")
-        time.sleep(0.05)
+        elapsed = time.monotonic() - started
+        expect(elapsed < 0.1, f"split Up missed the ESC deadline ({elapsed:.3f}s)")
+        expect(FRAME_END not in early, "split Escape redrew before Up arrived")
+        wait_for_drawn_text(master, b"Ln 1, Col 1")
         os.write(master, b"Q")
         wait_for_drawn_text(master, b"Qalpha")
         os.write(master, b"\x13")
