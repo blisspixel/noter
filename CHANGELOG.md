@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Check Linux socket creation during terminal editing, offline update status
+  and window startup. Reject selected network dependencies in CI (#153).
+
 - Stream terminal Find over rope chunks without copying the whole document
   for each search. Preserve case folding, global match counts and wrapping
   across chunk boundaries (#142).

@@ -139,3 +139,19 @@ output private because it can include local paths and display data.
 Neither run exercised the updater. This covers the terminal fixtures and
 one X11 startup and render. It leaves interactive window flows, native
 Wayland, Windows, macOS and continuous enforcement unverified.
+
+### Automated Linux socket checks (#153)
+
+The Linux test job runs [the socket check](../scripts/check_local_sockets.sh)
+in a dedicated network namespace as an unprivileged user. The check first
+requires the classifier to reject a child IPv4 socket and accept a Unix
+socket. Neither control connects. It then traces socket creation by the PTY
+suite, offline update status and a Markdown window under Xvfb, including
+child processes. Only local Unix sockets are allowed. The job log records
+counts. Raw traces stay in a private temporary directory until cleanup.
+
+This detects new sockets on exercised paths. It cannot detect every use of
+an inherited descriptor or activity delegated to a local service. It does
+not install a startup filter or change update behavior. The dependency
+gate separately bans selected network clients, servers, TLS libraries
+and the egui inspection listener. Native traffic inspection remains required.

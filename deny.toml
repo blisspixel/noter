@@ -42,6 +42,31 @@ allow = [
 ]
 
 [bans]
+# Updates use the system curl only after an explicit user action (#153).
+deny = [
+    { name = "reqwest" },
+    { name = "hyper" },
+    { name = "hyper-util" },
+    { name = "ureq" },
+    { name = "curl" },
+    { name = "curl-sys" },
+    { name = "isahc" },
+    { name = "surf" },
+    { name = "attohttpc" },
+    { name = "awc" },
+    { name = "actix-web" },
+    { name = "axum" },
+    { name = "warp" },
+    { name = "tonic" },
+    { name = "quinn" },
+    { name = "tungstenite" },
+    { name = "tokio-tungstenite" },
+    { name = "rustls" },
+    { name = "native-tls" },
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "egui_inspection" },
+]
 multiple-versions = "warn"
 wildcards = "deny"
 
