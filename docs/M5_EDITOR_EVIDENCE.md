@@ -413,3 +413,31 @@ The [before/after receipt](evidence/m5-rtl-word-delete-2026-10-12.json) records
 the exact test-only addition to the unguarded candidate, its overflow failure,
 the clean guarded source and binary, twelve passing event cases, and the
 unchanged 52-versus-59 accessibility failure in that same guarded binary.
+
+## Terminal rope search (#142)
+
+At `494501f` on Linux ARM64 with Rust 1.101.0, run
+`cargo bench --locked --bench m5_50mib_slice`. The Find fixture uses repeated
+CRLF lines with a single final Kelvin-sign match. The same precompiled
+case-insensitive literal searches from byte 1 in both paths. Each iteration
+checks the range, ordinal, wrap state and total against contiguous search.
+Medians of 11 iterations include snapshot construction on the old path.
+
+| Source | Snapshot (µs) | Streaming (µs) |
+| --- | ---: | ---: |
+| 1 MiB | 118.6 | 112.6 |
+| 8 MiB | 1052.4 | 957.8 |
+| 50 MiB | 24769.9 | 5827.0 |
+
+These are core scan times for one late match. Dense matches, query
+compilation, screen rendering and perceived latency are separate costs.
+The scan is still synchronous. The window retains possible partial matches
+using the maximum UTF-8 width of the query's scalar count for simple folding.
+The window flushes after 32 KiB plus that width, rounded up to a rope chunk.
+Committed matches advance the next scan beyond any overlap.
+
+Targeted cargo-mutants 27.1.0 on the `src/core/search.rs` diff from
+`7c15f80` to `b783bc1` caught 27 mutants. Three failed compilation because
+`SearchNavigation` has no Default implementation (E0277). None survived or
+timed out. This local check used `--in-diff`, `--cargo-arg=--lib` and the
+`core::search` test filter. The full CI mutation gate remains separate.
