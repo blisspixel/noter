@@ -6,6 +6,12 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Reuse match counts and sparse checkpoints for repeated desktop Find
+  navigation. Clear stale replacement feedback when the query changes (#142).
+
+- Avoid rescanning an unbroken prefix at every rope chunk during idle
+  Unicode word counting.
+
 - Page through terminal Markdown diagnostics by the number of visible
   findings. Keep the format preview's first row number accurate after a
   terminal resize.
