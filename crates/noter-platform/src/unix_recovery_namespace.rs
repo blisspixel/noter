@@ -951,22 +951,35 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn tmpfs_roots_are_refused_before_recovery_entries_are_created() {
+        check_refused_mount(Path::new("/dev/shm"), 0x0102_1994);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a disposable writable FUSE mount in NOTER_TEST_FUSE_ROOT"]
+    fn fuse_roots_are_refused_before_recovery_entries_are_created() {
+        let root = std::env::var_os("NOTER_TEST_FUSE_ROOT").expect("set NOTER_TEST_FUSE_ROOT");
+        check_refused_mount(Path::new(&root), 0x6573_5546);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_refused_mount(root: &Path, expected_magic: u32) {
         for existing in [false, true] {
             let temporary = tempfile::Builder::new()
-                .prefix("noter-volatile-recovery-")
-                .tempdir_in("/dev/shm")
-                .expect("the native Linux fixture requires /dev/shm on tmpfs");
+                .prefix("noter-refused-recovery-")
+                .tempdir_in(root)
+                .expect("the native Linux fixture requires a writable mount");
             let directory = File::open(temporary.path()).unwrap();
             assert_eq!(
                 u32::try_from(rustix::fs::fstatfs(&directory).unwrap().f_type).unwrap(),
-                0x0102_1994,
-                "the adverse precondition must be a real tmpfs mount"
+                expected_magic,
+                "the fixture must run on the requested filesystem"
             );
             let control = temporary.path().join("control.txt");
-            std::fs::write(&control, b"accessible volatile control").unwrap();
+            std::fs::write(&control, b"accessible mount control").unwrap();
             assert_eq!(
                 std::fs::read(&control).unwrap(),
-                b"accessible volatile control"
+                b"accessible mount control"
             );
             let state = temporary.path().join("state");
             let retained = state.join("recovery/records/previous.rec");
@@ -988,7 +1001,7 @@ mod tests {
             );
             assert_eq!(
                 std::fs::read(&control).unwrap(),
-                b"accessible volatile control"
+                b"accessible mount control"
             );
             assert!(!state.join("recovery/quarantine").exists());
             if let Some(expected) = previous {

@@ -2057,7 +2057,15 @@ fn write_atomic_private_unix(
     instance_id: RecoveryInstanceId,
     bytes: &[u8],
 ) -> io::Result<()> {
-    write_atomic_private_unix_with(store, destination, instance_id, bytes, |_| Ok(()))
+    write_atomic_private_unix_with(
+        store,
+        destination,
+        instance_id,
+        bytes,
+        |_| Ok(()),
+        #[cfg(test)]
+        || Ok(()),
+    )
 }
 
 #[cfg(unix)]
@@ -2067,6 +2075,7 @@ fn write_atomic_private_unix_with(
     instance_id: RecoveryInstanceId,
     bytes: &[u8],
     before_commit: impl FnOnce(&Path) -> io::Result<()>,
+    #[cfg(test)] before_parent_sync: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let (directory, name) = store.unix_bound_entry(destination)?;
     let parent = directory.path();
@@ -2094,6 +2103,8 @@ fn write_atomic_private_unix_with(
     let receipt = commit_parent.replace_existing_consuming(&stage, &file)?;
     drop(file);
     let (_outcome, parent_sync) = receipt.into_parts();
+    #[cfg(test)]
+    before_parent_sync()?;
     parent_sync.sync().map(|_| ())
 }
 
@@ -3221,6 +3232,7 @@ mod tests {
                     "identity probe completed",
                 ))
             },
+            || unreachable!("identity probe stops before rename"),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         drop(lease);
@@ -3319,25 +3331,21 @@ mod tests {
             let _lease = store.try_hold_live_lease(replacement.instance_id())?;
             #[cfg(unix)]
             {
-                let before_rename = match case.as_str() {
-                    "before-rename" => true,
-                    "after-sync" => false,
-                    _ => panic!("unknown Unix interruption case"),
+                let pause = |point: &str| {
+                    if case == point {
+                        pause_at_boundary(&root)?;
+                    }
+                    Ok::<(), io::Error>(())
                 };
                 write_atomic_private_unix_with(
                     &store,
                     &store.record_path(replacement.instance_id()),
                     replacement.instance_id(),
                     &replacement.encode(),
-                    |_| {
-                        if before_rename {
-                            pause_at_boundary(&root)
-                        } else {
-                            Ok(())
-                        }
-                    },
+                    |_| pause("before-rename"),
+                    || pause("before-sync"),
                 )?;
-                pause_at_boundary(&root)?;
+                pause("after-sync")?;
             }
             #[cfg(windows)]
             write_atomic_private_windows_bound_with(
@@ -3372,7 +3380,11 @@ mod tests {
             ))
         }
 
-        fn interrupt_at_boundary(root: &Path, case: &str) -> io::Result<()> {
+        fn interrupt_at_boundary(
+            root: &Path,
+            case: &str,
+            while_paused: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
             let mut child = KillOnDrop(
                 Command::new(std::env::current_exe()?)
                     .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
@@ -3404,6 +3416,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            while_paused()?;
             child.0.kill()?;
             assert!(!child.0.wait()?.success(), "child must be forcibly stopped");
             Ok(())
@@ -3412,7 +3425,7 @@ mod tests {
         #[cfg(unix)]
         #[test]
         fn terminated_unix_writer_retains_exact_restart_candidates() -> io::Result<()> {
-            for case in ["before-rename", "after-sync"] {
+            for case in ["before-rename", "before-sync", "after-sync"] {
                 for existing in [false, true] {
                     let dir = tempdir()?;
                     let state_root = dir.path().join("state");
@@ -3427,10 +3440,21 @@ mod tests {
                     let id = latest.instance_id();
                     let record = store.record_path(id);
                     let stage = unix_recovery_stage_path(&store.records_dir(), id);
+                    interrupt_at_boundary(dir.path(), case, || {
+                        assert!(store.instance_is_live(id)?, "{case}");
+                        let visible = store.scan_startup()?;
+                        assert!(!visible.has_omissions(), "{case}");
+                        assert_eq!(visible.entries().len(), 1, "{case}");
+                        assert_eq!(
+                            offer(&visible.entries()[0]).metadata().instance_id(),
+                            other.instance_id()
+                        );
+                        Ok(())
+                    })?;
                     drop(store);
-                    interrupt_at_boundary(dir.path(), case)?;
 
                     let store = RecoveryStore::open(&state_root)?;
+                    assert!(!store.instance_is_live(id)?, "{case}");
                     let staged = case == "before-rename";
                     let check_files = || -> io::Result<()> {
                         assert_eq!(
@@ -3512,7 +3536,7 @@ mod tests {
                 fs::write(&outside, b"unrelated original file")?;
                 drop(store);
 
-                interrupt_at_boundary(dir.path(), case)?;
+                interrupt_at_boundary(dir.path(), case, || Ok(()))?;
 
                 let store = RecoveryStore::open(&state_root)?;
                 let retains_predecessor =
@@ -4073,6 +4097,7 @@ mod tests {
                 fs::write(active.join(&stage_name), b"rebound stage")?;
                 fs::write(active.join("record.bin"), b"rebound destination")
             },
+            || Ok(()),
         )?;
 
         assert_eq!(fs::read(moved.join("record.bin"))?, encoded);
