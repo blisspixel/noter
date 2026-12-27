@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Separate appearance, Markdown diagnostics, status, editing commands,
+  and desktop test modules without changing the editor behavior (#145).
+
 ## 0.1.0-beta.2.6 - 2026-12-26
 
 - Evaluation build with unsigned installers. Keep backups and avoid RTL

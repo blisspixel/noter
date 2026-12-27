@@ -33,6 +33,16 @@ their headless tests in the corresponding `tests.rs`. Run them with
 `cargo test --locked --bin noter app::tests` and
 `cargo test --locked --bin noter markdown_ui::tests`.
 
+For #145, local Linux ARM64 incremental measurements compared the source
+before (`5a65c9e`) and after (`9119cff`) the split. Warm the build with
+`cargo test --locked --workspace --all-targets --all-features --no-run`.
+Time six more runs per edit, alternating a changed literal and its original
+value, and take the median of the last five. Adding an exclamation mark to
+the clean Markdown status label took 6.98 s before and 6.84 s after.
+Changing the Bold command marker from two stars to two underscores took
+6.92 s before and 3.98 s after. These are local rebuild measurements only.
+Restore both literals before running tests.
+
 ## Run from a checkout
 
 ```sh
