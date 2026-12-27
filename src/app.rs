@@ -839,7 +839,7 @@ const ASYNC_QUALITY_THRESHOLD_BYTES: usize = 64 * 1024;
 /// Idle debounce before spawning a background Markdown quality check for large buffers.
 const MARKDOWN_STATUS_IDLE_DELAY: Duration = Duration::from_millis(200);
 
-fn format_quality_error(error: &QualityError) -> String {
+pub fn format_quality_error(error: &QualityError) -> String {
     match error {
         QualityError::SourceTooLarge { max_bytes, .. } => format!(
             "Document exceeds the {max_bytes}-byte Markdown quality limit. Text Mode editing and saving remain available."
@@ -864,7 +864,7 @@ enum DiagnosticRowAction {
 
 const MAX_FORMAT_DIFF_PREVIEW_CHARS: usize = 240;
 
-fn format_diff_preview_line(line: &str) -> String {
+pub fn escaped_diff_line(line: &str) -> String {
     if line.is_empty() {
         return "(blank line)".to_owned();
     }
@@ -878,6 +878,11 @@ fn format_diff_preview_line(line: &str) -> String {
             _ => preview.push(ch),
         }
     }
+    preview
+}
+
+fn format_diff_preview_line(line: &str) -> String {
+    let mut preview = escaped_diff_line(line);
     if preview.chars().count() > MAX_FORMAT_DIFF_PREVIEW_CHARS {
         let cutoff = preview
             .char_indices()
@@ -2867,7 +2872,14 @@ impl NoterApp {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Theme: {full_label}"))
         });
-        response.on_hover_text("Choose the application theme");
+        if matches!(
+            self.theme_prefs.active_choice(ui.ctx().theme()),
+            ThemeChoice::User(_)
+        ) {
+            response.on_hover_text(format!("Theme: {full_label}"));
+        } else {
+            response.on_hover_text("Choose the application theme");
+        }
     }
 
     fn show_file_menu(&self, ui: &mut egui::Ui, command: &mut Option<FileCommand>) {
@@ -3240,9 +3252,9 @@ impl NoterApp {
         match self.theme_prefs.active_choice(resolved) {
             ThemeChoice::BuiltIn(built_in) => built_in.compact_label().to_owned(),
             ThemeChoice::Omarchy => "Omarchy".to_owned(),
-            ThemeChoice::User(slug) => self
-                .find_user_theme(slug)
-                .map_or_else(|| slug.clone(), |theme| theme.name.clone()),
+            // The fixed-width toolbar cannot bound an arbitrary display name.
+            // The menu, tooltip and accessible label keep the full name.
+            ThemeChoice::User(_) => "Custom".to_owned(),
         }
     }
 
@@ -11967,6 +11979,33 @@ mod tests {
 
         assert_eq!(app.theme_prefs, AppTheme::Dark.into_preferences());
         assert_eq!(context.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn paper_example_passes_validation_and_keeps_the_theme_control_visible() {
+        let context = egui::Context::default();
+        theme::configure_styles(&context);
+        let mut app = NoterApp::default();
+        let theme = user_themes::load_user_theme_file(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("docs/themes/rain-on-paper.toml"),
+        )
+        .expect("the optional example must load through the public validator");
+        assert_eq!(theme.palette.validate(), Ok(()));
+        assert_eq!(theme.slot, ThemeSlot::Light);
+        app.theme_prefs.appearance = ThemeAppearance::Light;
+        app.theme_prefs.light_slot = ThemeChoice::User(theme.slug.clone());
+        app.user_themes.push(theme);
+        app.apply_active_themes(&context);
+        assert_eq!(app.active_theme_label(context.theme()), "Rain on Paper");
+        for width in [640.0, 900.0, 1200.0] {
+            let output = show_menu_frame(&mut app, &context, ui_input(width, 700.0, 0.1));
+            let label = app.active_theme_compact_label(context.theme());
+            assert!(
+                rendered_bounds(&output, &label).right() < width,
+                "{label} overflows {width}"
+            );
+        }
     }
 
     #[test]

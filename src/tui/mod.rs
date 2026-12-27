@@ -76,6 +76,7 @@ use crate::crash_recovery::{
 mod disk_conflict;
 mod input;
 mod paint;
+mod quality;
 mod save_warnings;
 
 use disk_conflict::ReviewedDisk;
@@ -239,6 +240,7 @@ pub struct TuiSession {
     terminal_color: TerminalColor,
     pub search_query: Option<String>,
     pub show_help: bool,
+    review: Option<quality::Review>,
     /// Bounded undo and redo, shared with the window through the core.
     pub history: UndoHistory,
     /// Private crash-recovery records, shared with the window's store.
@@ -325,6 +327,7 @@ impl TuiSession {
             terminal_color: TerminalColor::from_env(),
             search_query: None,
             show_help: false,
+            review: None,
             history,
             recovery,
             save_durability: SaveDurabilityRisk::Clear,
@@ -654,14 +657,18 @@ impl TuiSession {
             origin,
             EditTimestamp::new(self.started.elapsed()),
         );
-        match self.document.apply_transaction(&transaction) {
+        self.commit_edit(&transaction)
+    }
+
+    fn commit_edit(&mut self, transaction: &EditTransaction) -> bool {
+        match self.document.apply_transaction(transaction) {
             Ok(applied) => {
-                self.caret_byte = caret_after;
+                self.caret_byte = transaction.selection_after().active();
                 self.word_count.apply_transaction(
                     self.document_serial,
                     self.document.revision(),
                     self.document.rope(),
-                    &transaction,
+                    transaction,
                 );
                 if self.history.record(applied)
                     == HistoryRecordOutcome::ClearedForOversizedTransaction
@@ -1993,6 +2000,9 @@ pub fn render_frame(session: &TuiSession, cols: u16, rows: u16) -> String {
         return out;
     }
 
+    if let Some(review) = &session.review {
+        return review.render(columns, usize::from(rows), paint);
+    }
     if let PromptMode::ReconcileSave(index) = &session.prompt {
         return render_save_reconciliation(session, *index, cols, rows, paint);
     }
@@ -2372,6 +2382,7 @@ const HELP_PARAGRAPHS: &[&str] = &[
     "^W or ^F Find. ^K Cut line. ^U Paste.",
     "^Z Undo. ^Y Redo. ^J Jump line. ^E Markdown.",
     "^R Review warnings.",
+    "F3 Markdown diagnostics. F4 Format preview.",
     "Disk change: r reloads, k keeps, o overwrites after confirm.",
     "A disk change keeps this text until reload, save, or discard.",
     "Find ignores simple case differences. It does not normalize accents or match ß to ss.",
@@ -2593,7 +2604,13 @@ fn event_loop(session: &mut TuiSession) -> io::Result<()> {
         let (cols, rows) = noter_platform::terminal_size();
         if needs_frame || drawn_size != Some((cols, rows)) {
             session.scroll_to_caret(cols, rows);
+            if let Some(review) = &mut session.review {
+                review.resize(cols);
+            }
             stdout.write_all(render_frame(session, cols, rows).as_bytes())?;
+            if let Some(review) = &mut session.review {
+                review.mark_drawn(cols, rows);
+            }
             stdout.flush()?;
             drawn_size = Some((cols, rows));
             needs_frame = false;
@@ -2698,6 +2715,10 @@ fn osc52_copy(text: &str) -> String {
 
 #[allow(clippy::too_many_lines)]
 fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16) {
+    if let Some(review) = session.review.take() {
+        review.handle(session, &event, cols, rows);
+        return;
+    }
     if session.show_help {
         if matches!(
             event,
@@ -2996,6 +3017,8 @@ fn handle_event(session: &mut TuiSession, event: TuiEvent, cols: u16, rows: u16)
             TuiKey::Ctrl('y') => {
                 session.redo();
             }
+            TuiKey::F(3) => quality::open(session, false, cols),
+            TuiKey::F(4) => quality::open(session, true, cols),
             TuiKey::Ctrl('e') | TuiKey::F(2) => {
                 session.toggle_view();
             }
@@ -3270,6 +3293,137 @@ mod tests {
         assert!(error.starts_with("cannot load `"));
         assert!(error.contains("\\u{1b}]52;c;YQ==\\u{7}.md"));
         assert!(!error.chars().any(is_terminal_unsafe));
+    }
+
+    fn review_key(session: &mut TuiSession, key: TuiKey) {
+        handle_event(session, TuiEvent::Key(key), 80, 24);
+    }
+
+    fn draw_review(session: &mut TuiSession) -> String {
+        let frame = render_frame(session, 80, 24);
+        session.review.as_mut().unwrap().mark_drawn(80, 24);
+        frame
+    }
+
+    #[test]
+    fn markdown_diagnostics_navigate_jump_and_fix_one_finding() {
+        let mut session = untitled();
+        let source = "line\n\n##Heading\n\nsecond ";
+        session.insert_str(source);
+        review_key(&mut session, TuiKey::F(3));
+        let frame = draw_review(&mut session);
+        assert!(frame.contains("MD018 L3"), "{frame:?}");
+        assert!(frame.contains("Insert space after"));
+        review_key(&mut session, TuiKey::End);
+        review_key(&mut session, TuiKey::Home);
+        review_key(&mut session, TuiKey::Char('f'));
+        assert_eq!(session.text(), source);
+        draw_review(&mut session);
+        review_key(&mut session, TuiKey::Enter);
+        assert_eq!(session.caret_byte, 6);
+        review_key(&mut session, TuiKey::F(3));
+        draw_review(&mut session);
+        review_key(&mut session, TuiKey::Char('f'));
+        assert_eq!(session.text(), "line\n\n## Heading\n\nsecond ");
+        session.undo();
+        assert_eq!(session.text(), source);
+        assert_eq!(session.caret_byte, 6);
+    }
+
+    #[test]
+    fn markdown_review_requires_a_visible_current_explicit_confirmation() {
+        let mut session = untitled();
+        let source = "界é\u{1b}]52;c;abc\u{7}\u{85}\u{202e}\u{2028} \r\nlast";
+        session.insert_str(source);
+        review_key(&mut session, TuiKey::F(4));
+        review_key(&mut session, TuiKey::Char('a'));
+        let frame = draw_review(&mut session);
+        for bad in ["\u{1b}]", "\u{7}", "\u{85}", "\u{202e}", "\u{2028}"] {
+            assert!(!frame.contains(bad));
+        }
+        assert!(frame.contains("- L1 界é"));
+        assert!(frame.contains("+ L1 界é"));
+        assert!(frame.contains("Add final newline"));
+        handle_event(&mut session, TuiEvent::Paste("a".into()), 80, 24);
+        handle_event(&mut session, TuiEvent::Key(TuiKey::Char('a')), 10, 2);
+        review_key(&mut session, TuiKey::Enter);
+        review_key(&mut session, TuiKey::Escape);
+        assert_eq!(session.text(), source);
+        review_key(&mut session, TuiKey::F(4));
+        draw_review(&mut session);
+        review_key(&mut session, TuiKey::Char('a'));
+        assert_eq!(session.text(), source.replace(" \r\n", "\r\n") + "\r\n");
+        session.undo();
+        assert_eq!(session.text(), source);
+        review_key(&mut session, TuiKey::F(4));
+        draw_review(&mut session);
+        session.document_serial += 1;
+        review_key(&mut session, TuiKey::Char('a'));
+        assert!(session.review.is_none());
+        assert_eq!(session.text(), source);
+        review_key(&mut session, TuiKey::F(3));
+        draw_review(&mut session);
+        session.insert_str("new");
+        review_key(&mut session, TuiKey::Char('f'));
+        assert_eq!(session.text(), format!("{source}new"));
+    }
+
+    #[test]
+    fn markdown_review_respects_existing_endings_on_every_platform() {
+        for ending in ["\n", "\r\n", "\r"] {
+            let mut session = untitled();
+            let source = format!("first{ending}last");
+            session.insert_str(&source);
+            review_key(&mut session, TuiKey::F(4));
+            assert!(draw_review(&mut session).contains("Add final newline"));
+            review_key(&mut session, TuiKey::Char('a'));
+            assert_eq!(session.text(), format!("{source}{ending}"));
+            session.undo();
+            assert_eq!(session.text(), source);
+        }
+    }
+
+    #[test]
+    fn markdown_review_wraps_long_changes_and_handles_newline_only_and_limits() {
+        let mut session = untitled();
+        session.insert_str("hello");
+        review_key(&mut session, TuiKey::F(4));
+        assert!(draw_review(&mut session).contains("Add final newline"));
+        review_key(&mut session, TuiKey::Char('a'));
+        let expected = if cfg!(windows) {
+            "hello\r\n"
+        } else {
+            "hello\n"
+        };
+        assert_eq!(session.text(), expected);
+        for key in [TuiKey::F(3), TuiKey::F(4)] {
+            review_key(&mut session, key);
+            assert!(session.review.is_none());
+        }
+        assert_eq!(session.caret_byte, 5);
+        session.jump_to_line(2);
+        session.insert_str(&("long ".repeat(512) + "end \n"));
+        review_key(&mut session, TuiKey::F(4));
+        draw_review(&mut session);
+        review_key(&mut session, TuiKey::PageDown);
+        review_key(&mut session, TuiKey::End);
+        assert!(draw_review(&mut session).contains("end"));
+        session.review.as_mut().unwrap().resize(30);
+        assert!(render_frame(&session, 30, 8).contains("- L2"));
+        review_key(&mut session, TuiKey::Escape);
+        session.insert_str(&"x".repeat(1_048_576));
+        for key in [TuiKey::F(3), TuiKey::F(4)] {
+            review_key(&mut session, key);
+            assert!(session.review.is_none());
+            assert!(
+                session
+                    .status_message
+                    .as_ref()
+                    .unwrap()
+                    .0
+                    .contains("quality limit")
+            );
+        }
     }
 
     #[test]

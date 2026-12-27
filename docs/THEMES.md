@@ -72,6 +72,33 @@ Built-in accents are additionally tested to exclude saturated magenta or neon
 hues. An invalid palette fails closed to the slot's built-in (`Dark` or
 `Light`) with a one-line reason naming the failing role and measured ratio.
 
+## Try Rain on Paper
+
+[Rain on Paper](themes/rain-on-paper.toml) is an optional light palette.
+It pairs warm paper (`#f8f2e7`) with graphite text (`#2b2923`). Mineral
+teal (`#235a58`) marks links and accents. A pale moss selection
+(`#d5e5dc`) keeps selected text dark (`#1e2f29`). Body contrast is
+13.05:1 and selected text contrast is 10.76:1.
+
+From a checkout, run `noter theme check docs/themes/rain-on-paper.toml`.
+Choose **Theme > Open themes folder**, then copy just that file there.
+Reopen **Theme**, hover **Rain on Paper** to preview, and press Escape
+to cancel or click to select it. The toolbar shows **Custom** for local
+themes. Hover the button to see the full name. No sample is installed
+automatically.
+
+The original digital colors were proposed in
+[#166](https://github.com/blisspixel/noter/issues/166), inspired by
+Sanzō Wada's approach to color combinations. No plate or edition artwork
+is included. The TOML is covered by this repository's
+[Apache License 2.0](../LICENSE).
+
+On Linux ARM64, the validator accepted the palette. A native X11 comparison
+with Dark and Light at 100% and 120% editor zoom covered the same demo
+text in Markdown and Text modes, including a local link and emphasis,
+inline code, the focused Find field, selection and caret. Canceling the
+preview restored Dark. This comparison used an isolated preferences folder.
+
 ## Declarative user theme files
 
 User themes are plain local TOML files placed in the platform themes folder:

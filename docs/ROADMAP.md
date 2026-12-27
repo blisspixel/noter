@@ -1167,6 +1167,11 @@ with preview and Undo shipped in beta.2.4.
 cover #163 within the existing 1 MiB quality limit. Sparse transactions
 preserve the same verified candidate, preview and single Undo command.
 
+The terminal scope for [#144](https://github.com/blisspixel/noter/issues/144)
+includes on-demand diagnostics, jump, single fixes and explicit Format
+review within the same quality limits. Continuous Markdown and the native
+editor decision remain separate gates.
+
 To achieve rich-editor fluidity while preserving exact source files, M6 adopts
 two key architectural models:
 1. Caret-aware delimiter unfurl: delimiters (such as `**` or `` ` ``) are

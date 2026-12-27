@@ -232,6 +232,24 @@ GitHub Flavored Markdown subset. Rules cover structural consistency, ambiguous
 syntax, heading and list hygiene, fenced-code clarity, local link integrity,
 table structure, and formatter conflicts.
 
+### Terminal review
+
+In `noter --tui`, press **F3** to list Markdown diagnostics for the current
+source. Use Up, Down, Page Up, Page Down, Home or End to select a finding.
+Enter jumps to its line. When the footer offers **f**, that key applies
+only the selected safe fix.
+
+Press **F4** to review Format Markdown. Minus and plus rows show the old
+and new text at the original line number. Dots mark trailing spaces and
+arrows mark trailing tabs. A final newline also gets a separate notice.
+Use the same movement keys to scroll. Press **a** to apply the whole
+preview, or Escape to leave either panel without editing. Ctrl+Z reverses
+one accepted change. Ctrl+S remains a separate save.
+
+Both commands use the Portable GFM profile with all rules and a 1 MiB
+source ceiling. They are available in either terminal view. Bracketed
+paste cannot confirm a change. Changed documents require a fresh review.
+
 ### Format Document
 
 Whole-document formatting is always explicit. Before applying it, Noter must:

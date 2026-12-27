@@ -1640,7 +1640,8 @@ Current state:
 - **Shortcuts:** `Ctrl+S` Save, `Ctrl+O` Save As (prefilled with the current
   name), `Ctrl+X`, `Ctrl+Q`, or `Ctrl+C` Exit, `Ctrl+W` or `Ctrl+F` Find,
   `Ctrl+K` Cut Line, `Ctrl+U` Paste, `Ctrl+Z` Undo, `Ctrl+Y` Redo, `Ctrl+E`
-  Markdown styling, `Ctrl+R` Save Reconciliation,
+  Markdown styling, `F3` Diagnostics, `F4` Format preview,
+  `Ctrl+R` Save Reconciliation,
   `Ctrl+G` Help.
 - **Mouse:** click to place the caret, wheel to scroll, and clickable shortcut
   legend. There is no drag selection.

@@ -73,6 +73,10 @@ noter theme check FILE     # validate contrast and schema of a custom theme
 noter update               # explicit release check (zero background requests)
 ```
 
+In the terminal, press **F3** to review Markdown diagnostics or **F4** to
+[preview formatting](docs/MARKDOWN.md#terminal-review). Escape cancels
+either review.
+
 Full install destinations, CLI reference, SHA-256 + GitHub attestation
 verification, and clean uninstall steps live in
 [docs/INSTALLATION.md](docs/INSTALLATION.md).

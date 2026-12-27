@@ -6,6 +6,12 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Add an optional [Rain on Paper example](docs/THEMES.md#try-rain-on-paper).
+  Keep long local theme names inside the toolbar with a Custom button
+  and the full name on hover (#166).
+- Review Markdown findings with F3 in the terminal, jump to a line or
+  apply one safe fix. F4 previews formatting with explicit confirmation
+  and single-step Undo (#144).
 - Reduce Undo storage for sparse Markdown formatting by keeping up to 64
   separated source edits together in one verified transaction (#163).
 - Exercise Linux binary installer fixtures on ARM64 hosts and verify that
