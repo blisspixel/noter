@@ -85,6 +85,31 @@ environment and race rows above remain open in issue #50. Exact-commit test,
 CI, and review receipts belong with the implementing pull request before any
 matrix row is promoted to Verified.
 
+## Unix process-interruption fixture
+
+The [recovery store](../src/core/recovery_store.rs) shares the child process,
+readiness signal, timeout and forced termination harness with Windows.
+On Unix, the parent starts a fresh writer holding a live lease for each row.
+After termination it reopens the store and checks the normal startup offers.
+
+| Interruption | First write | Replacement |
+| --- | --- | --- |
+| File synced, before rename | Latest stage only | Latest stage and previous canonical record |
+| Directory sync completed | Latest canonical record | Latest canonical record |
+
+The parent checks exact encoded bytes before and after scanning, including an
+unrelated record. It loads the latest offer and the superseded record when
+present. The child pauses in test code using the existing pre-rename callback
+or after the real write returns. No production switch controls interruption.
+
+```sh
+cargo test --locked --lib process_interruption -- --nocapture
+```
+
+This leaves the interval between rename and directory sync untested by
+process termination. A process kill also leaves the kernel running, so these
+checks cannot establish power-loss durability.
+
 ## Linux distinct-identity fixture
 
 `scripts/check_recovery_identity.py` drives the test-only

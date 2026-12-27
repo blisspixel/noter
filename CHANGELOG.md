@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Test recovery after forced Unix writer termination before rename and after
+  directory sync, for both initial records and replacements (#50).
+
 - Check Unix recovery storage before creating missing state directories or
   restricting permissions on a rejected target (#50).
 
