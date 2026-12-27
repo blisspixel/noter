@@ -168,8 +168,12 @@ installation, or native-test path before updating the corresponding digest in
 
 From the clean candidate commit, dispatch the `Release` workflow with the input
 `dry-run`. That input builds and uploads temporary workflow artifacts but cannot
-run the host, attestation, or GitHub Release jobs. Inspect every archive and
-installer from the completed run on clean target systems.
+run the host, attestation, or GitHub Release jobs. The dry-run-only
+`inspect-packages` jobs revalidate the complete payload on fresh target
+runners. They check the archived binary version and theme validation,
+invoke installer help offline, and test a clean Windows MSI install and
+removal. Inspect every archive and installer from the completed run.
+These smoke tests do not cover upgrades or interactive editing.
 
 ## Publication
 
