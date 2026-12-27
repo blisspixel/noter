@@ -1498,18 +1498,21 @@ impl TuiSession {
     /// Matching uses the core literal search with Unicode case folding, and
     /// starts just after the caret so repeating the search advances.
     pub fn find_next(&mut self) {
-        let Some(query) = self.search_query.clone() else {
+        let Some(query) = self.search_query.as_deref() else {
             return;
         };
-        let search = match LiteralSearch::new(&query, MatchCase::Insensitive) {
+        let search = match LiteralSearch::new(query, MatchCase::Insensitive) {
             Ok(search) => search,
             Err(error) => {
                 self.set_status(format!("Cannot search: {error}"));
                 return;
             }
         };
-        let text = self.text();
-        match search.navigate(&text, self.caret_byte + 1, SearchDirection::Next) {
+        match search.navigate_rope(
+            self.document.rope().slice(..),
+            self.caret_byte + 1,
+            SearchDirection::Next,
+        ) {
             Some(found) => {
                 self.caret_byte = found.range().start();
                 self.follow_caret = true;
@@ -5453,12 +5456,13 @@ mod tests {
     #[test]
     fn search_uses_exact_ranges_when_case_folding_changes_length() {
         let mut session = untitled();
-        session.insert_str("\u{212A}elvin and kelvin");
+        let prefix = format!("\u{212A}elvin and {}", "text\n".repeat(10_000));
+        session.insert_str(&format!("{prefix}kelvin"));
         session.caret_byte = 0;
         session.search_query = Some("KELVIN".to_owned());
 
         session.find_next();
-        assert_eq!(session.caret_byte, 13);
+        assert_eq!(session.caret_byte, prefix.len());
         session.find_next();
         assert_eq!(session.caret_byte, 0);
         assert!(

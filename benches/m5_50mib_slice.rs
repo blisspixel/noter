@@ -1,5 +1,5 @@
 //! M5 vertical-slice benchmark: measures rope-backed viewport projection,
-//! bounded visible-window accessibility run generation, and core edits across
+//! bounded visible-window accessibility run generation, core edits and literal Find across
 //! 1 MiB, 8 MiB, and 50 MiB documents (prose, short-lines, and single long-line).
 
 use std::hint::black_box;
@@ -9,6 +9,7 @@ use noter::core::document::Document;
 use noter::core::edit::{
     EditOrigin, EditTimestamp, EditTransaction, Selection, TextEdit, TextRange,
 };
+use noter::core::search::{LiteralSearch, MatchCase, SearchDirection};
 use noter::core::viewport::{
     DEFAULT_HORIZONTAL_WINDOW_BYTES, ViewportSlice, ViewportSpec, line_col_to_source_byte,
 };
@@ -85,6 +86,29 @@ fn bench_profile(label: &str, source: &str) {
     );
 }
 
+// Compare the old TUI snapshot and streaming paths with the same precompiled
+// folded query and exact totals. Include snapshot creation in the old path.
+fn bench_find(label: &str, bytes: usize) {
+    let mut source = build_repeated("A short line of Markdown.\r\n", bytes);
+    source.replace_range(bytes - "\u{212A}elvin".len().., "\u{212A}elvin");
+    let rope = ropey::Rope::from_str(&source);
+    let search = LiteralSearch::new("kelvin", MatchCase::Insensitive).expect("valid literal");
+    let expected = search.navigate(&source, 1, SearchDirection::Next);
+    assert_eq!(expected.expect("late match").range().end(), bytes);
+    let snapshot_us = measure_median_us(11, || {
+        let text = black_box(&rope).to_string();
+        assert_eq!(search.navigate(&text, 1, SearchDirection::Next), expected);
+    });
+    let streaming_us = measure_median_us(11, || {
+        let slice = black_box(&rope).slice(..);
+        assert_eq!(
+            search.navigate_rope(slice, 1, SearchDirection::Next),
+            expected
+        );
+    });
+    println!("{label} Find: snapshot {snapshot_us:.1} us | streaming {streaming_us:.1} us");
+}
+
 fn main() {
     let prose_line =
         "Noter keeps ordinary plain text and Markdown files local, fast, and byte-exact.\n";
@@ -96,6 +120,7 @@ fn main() {
         ("8 MiB", 8 * 1024 * 1024),
         ("50 MiB", 50 * 1024 * 1024),
     ] {
+        bench_find(size_label, bytes);
         bench_profile(
             &format!("{size_label} prose"),
             &build_repeated(prose_line, bytes),
