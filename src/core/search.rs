@@ -1,6 +1,7 @@
 //! Bounded literal search and replacement policy.
 
 use regex::{Regex, RegexBuilder};
+use ropey::RopeSlice;
 use thiserror::Error;
 
 use super::edit::{TextEdit, TextRange};
@@ -12,6 +13,7 @@ pub const MAX_LITERAL_REPLACEMENT_BYTES: usize = 16_384;
 /// before collapsing into one minimal bounding-span replacement.
 pub const MAX_PER_MATCH_REPLACE_EDITS: usize = 65_536;
 const MAX_COMPILED_PATTERN_BYTES: usize = 4_194_304;
+const SEARCH_BLOCK_BYTES: usize = 32 * 1024;
 const MAX_DFA_CACHE_BYTES: usize = 2_097_152;
 
 /// Whether literal matching distinguishes Unicode letter case.
@@ -134,6 +136,7 @@ impl LiteralReplacementPlan {
 #[derive(Clone)]
 pub struct LiteralSearch {
     matcher: Option<Regex>,
+    max_match_bytes: usize,
 }
 
 impl LiteralSearch {
@@ -154,7 +157,10 @@ impl LiteralSearch {
             });
         }
         if query.is_empty() {
-            return Ok(Self { matcher: None });
+            return Ok(Self {
+                matcher: None,
+                max_match_bytes: 0,
+            });
         }
 
         let matcher = RegexBuilder::new(&regex::escape(query))
@@ -166,6 +172,12 @@ impl LiteralSearch {
             .map_err(|_| SearchError::PatternRejected)?;
         Ok(Self {
             matcher: Some(matcher),
+            // Simple folding preserves the scalar count, but each scalar
+            // in the source can occupy up to four bytes.
+            max_match_bytes: match match_case {
+                MatchCase::Sensitive => query.len(),
+                MatchCase::Insensitive => 4 * query.chars().count(),
+            },
         })
     }
 
@@ -200,16 +212,37 @@ impl LiteralSearch {
         position: usize,
         direction: SearchDirection,
     ) -> Option<SearchNavigation> {
+        self.navigate_chunks(std::iter::once(source), source.len(), position, direction)
+    }
+
+    /// Like [`Self::navigate`], using byte offsets relative to the given slice.
+    /// Counts all matches while buffering only a bounded window of rope chunks.
+    pub fn navigate_rope(
+        &self,
+        source: RopeSlice<'_>,
+        position: usize,
+        direction: SearchDirection,
+    ) -> Option<SearchNavigation> {
+        self.navigate_chunks(source.chunks(), source.len_bytes(), position, direction)
+    }
+
+    fn navigate_chunks<'a>(
+        &self,
+        chunks: impl Iterator<Item = &'a str>,
+        length: usize,
+        position: usize,
+        direction: SearchDirection,
+    ) -> Option<SearchNavigation> {
         let matcher = self.matcher.as_ref()?;
-        let position = position.min(source.len());
+        let position = position.min(length);
         let mut first = None;
         let mut last = None;
         let mut selected = None;
         let mut match_count = 0_usize;
 
-        for found in matcher.find_iter(source) {
+        let mut record = |found: TextRange| {
             match_count = match_count.saturating_add(1);
-            let candidate = (TextRange::new(found.start(), found.end()), match_count);
+            let candidate = (found, match_count);
             first.get_or_insert(candidate);
             last = Some(candidate);
             match direction {
@@ -221,6 +254,36 @@ impl LiteralSearch {
                 }
                 SearchDirection::Next | SearchDirection::Previous => {}
             }
+        };
+
+        let mut window = String::new();
+        let mut base = 0;
+        for chunk in chunks {
+            if chunk.len() == length {
+                self.ranges(chunk).for_each(&mut record);
+                break;
+            }
+            window.push_str(chunk);
+            let complete = base + window.len() == length;
+            if !complete && window.len() < SEARCH_BLOCK_BYTES + self.max_match_bytes {
+                continue;
+            }
+            // A partial match can start only in the last max_match_bytes - 1
+            // bytes. Simple folding preserves scalar count, so a complete
+            // match cannot hide an earlier start that still needs more input.
+            let mut resume = if complete {
+                window.len()
+            } else {
+                window.ceil_char_boundary(window.len() - self.max_match_bytes + 1)
+            };
+            for found in matcher.find_iter(&window) {
+                record(TextRange::new(base + found.start(), base + found.end()));
+                // A committed match can extend into the retained suffix.
+                // Never restart inside it, even for self-overlapping literals.
+                resume = resume.max(found.end());
+            }
+            window.drain(..resume);
+            base += resume;
         }
 
         let (range, ordinal, wrapped) = match (direction, selected) {
@@ -613,6 +676,66 @@ mod tests {
                 wrapped: true,
             })
         );
+    }
+
+    #[test]
+    fn streaming_matches_flat_navigation_at_every_split_of_a_folded_literal() {
+        // End the first window exactly at the scan threshold, independent
+        // of Ropey's current choice of leaf size.
+        let search = LiteralSearch::new("kkk", MatchCase::Insensitive).unwrap();
+        let run = "\u{212A}kK\u{212A}\u{212A}\u{212A}k\u{212A}K\u{212A}k";
+        let boundary = SEARCH_BLOCK_BYTES + search.max_match_bytes;
+        for (split, _) in run.char_indices() {
+            let start = boundary - split;
+            let source = format!("{}{run}x", " ".repeat(start));
+            let chunks = [&source[..boundary], &source[boundary..]];
+            for position in start..=start + run.len() {
+                for direction in [SearchDirection::Next, SearchDirection::Previous] {
+                    assert_eq!(
+                        search.navigate_chunks(
+                            chunks.into_iter(),
+                            source.len(),
+                            position,
+                            direction
+                        ),
+                        search.navigate(&source, position, direction),
+                        "split {split}, position {position}, {direction:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rope_navigation_matches_flat_offsets_for_subslices_and_long_literals() {
+        let long = format!("!{}", "界".repeat(MAX_LITERAL_QUERY_BYTES / 3));
+        let mixed = "café\r\nCAFE\u{301}\r\u{212A}elvin\nΣςσß.*[]".repeat(3_000);
+        let source = format!("{mixed}{long}{long}界\n{mixed}");
+        let rope = ropey::Rope::from_str(&format!("前{source}後"));
+        let slice = rope.byte_slice("前".len().."前".len() + source.len());
+        for query in [
+            "",
+            "é\r\nca",
+            "e\u{301}\rK",
+            "\u{212A}elvin",
+            "σσ",
+            "SS",
+            ".*[]",
+            &long,
+        ] {
+            for case in [MatchCase::Sensitive, MatchCase::Insensitive] {
+                let search = LiteralSearch::new(query, case).unwrap();
+                for position in [0, mixed.len() + 1, source.len(), usize::MAX] {
+                    for direction in [SearchDirection::Next, SearchDirection::Previous] {
+                        assert_eq!(
+                            search.navigate_rope(slice, position, direction),
+                            search.navigate(&source, position, direction),
+                            "{case:?}, {position}, {direction:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
