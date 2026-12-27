@@ -85,6 +85,34 @@ environment and race rows above remain open in issue #50. Exact-commit test,
 CI, and review receipts belong with the implementing pull request before any
 matrix row is promoted to Verified.
 
+## Unix process-interruption fixture
+
+The [recovery store](../src/core/recovery_store.rs) shares the child process,
+readiness signal, timeout and forced termination harness with Windows.
+On Unix, the parent starts a fresh writer holding a live lease for each row.
+While the child is paused, the parent verifies its live lease and confirms
+that startup offers only the unrelated record. After termination it reopens
+the store, checks lease release and verifies the normal startup offers.
+
+| Interruption | First write | Replacement |
+| --- | --- | --- |
+| File synced, before rename | Latest stage only | Latest stage and previous canonical record |
+| Rename completed, before directory sync | Latest canonical record | Latest canonical record |
+| Directory sync completed | Latest canonical record | Latest canonical record |
+
+The parent checks exact encoded bytes before and after scanning, including an
+unrelated record. It loads the latest offer and the superseded record when
+present. The child pauses before rename, at a test-only callback immediately
+before syncing the bound parent, or after the real write returns. No production
+switch controls interruption.
+
+```sh
+cargo test --locked --lib process_interruption -- --nocapture
+```
+
+A process kill leaves the kernel running, so these
+checks cannot establish power-loss durability.
+
 ## Linux distinct-identity fixture
 
 `scripts/check_recovery_identity.py` drives the test-only
@@ -156,7 +184,7 @@ The active native test
 `unix_recovery_namespace::tests::tmpfs_roots_are_refused_before_recovery_entries_are_created`
 uses an isolated directory on the existing `/dev/shm` mount. It independently
 requires tmpfs through `fstatfs`, then proves accessible control read/write.
-New-state refusal leaves the created state directory empty. Existing-state
+New-state refusal leaves the missing state directory absent. Existing-state
 refusal preserves the exact predecessor sentinel identity, length and bytes,
 its directory inventory, and unrelated control bytes without creating
 quarantine or other recovery entries. The test fails on the previous policy,
@@ -166,11 +194,72 @@ which explicitly classified tmpfs as acceptable local storage.
 cargo test --locked -p noter-platform --lib unix_recovery_namespace::tests::tmpfs_roots_are_refused_before_recovery_entries_are_created -- --exact --nocapture
 ```
 
+The companion Linux test `redirected_tmpfs_refusal_preserves_target_permissions`
+checks a symlink from another device to an accessible tmpfs target. Before
+the fix on top of `45ed391`, refusal changed mode 0750 to 0700 and direct
+refusal created a state directory. The Unix binder now checks the parent
+before each mkdir and the opened target before restricting permissions.
+Run both tests with a disk-backed TMPDIR:
+
+```sh
+cargo test --locked -p noter-platform --lib tmpfs
+```
+
 This establishes real tmpfs refusal and classifier-unit coverage for ramfs and
 hugetlbfs. It does not establish native ramfs/hugetlbfs observations, detect
 volatile devices that present another filesystem type, prove power-loss
 durability, or complete M4-H1. The ordinary filesystem fixtures require a
 persistent temporary root; see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+## Local Linux run (2026-12-27)
+
+Candidate `13a1a9c70898d715174e2a27f6b956915924aa25`, Linux aarch64
+7.3.8-26-omarchy, Btrfs scratch directory and tmpfs at `/dev/shm`.
+Run from the repository root with a private, disk-backed temporary directory.
+
+```sh
+mkdir -p .agent/tmp
+export TMPDIR="$PWD/.agent/tmp"
+cargo test --locked -p noter-platform --lib tmpfs
+for run in {1..20}; do
+  cargo test --locked --lib terminated_unix_writer || exit 1
+done
+```
+
+Both mount tests passed. All 20 runs passed (80 terminated children).
+Disposable directories were removed after each run. No recovery payloads
+were retained. This local result does not establish macOS behavior or
+replace the protected-main CI, mutation and independent review evidence.
+
+## Linux FUSE and interruption follow-up (2026-12-27)
+
+Candidate `9865cbfdf7ab36c9aa94bc3180969eaf55848e22`, same Linux host and
+Btrfs scratch storage as above. The 20-run loop now covers six cases per
+run. All 120 children reached their requested boundary. Live scans, forced
+termination, lease release and restart checks passed in every case.
+
+For the opt-in mount fixture, use a disposable, user-owned directory on local
+disk and an unprivileged fuse-overlayfs installation. The fixture writes
+synthetic controls only in fresh temporary subdirectories.
+
+```bash
+set -eu
+base=$(mktemp -d "$TMPDIR/noter-fuse.XXXXXXXX")
+mkdir "$base"/{lower,upper,work,mount}
+fuse-overlayfs -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" "$base/mount"
+trap 'fusermount3 -u "$base/mount"' EXIT
+NOTER_TEST_FUSE_ROOT="$base/mount" cargo test --locked -p noter-platform --lib \
+  unix_recovery_namespace::tests::fuse_roots_are_refused_before_recovery_entries_are_created \
+  -- --ignored --exact
+```
+
+With fuse-overlayfs 1.18, `findmnt` reported `fuse.fuse-overlayfs`. The fixture
+verified magic `0x65735546` on the opened directory and read back an independent
+control. Refusal left a missing state directory absent and preserved existing
+sentinel bytes, device, inode, length and recovery inventory. Pointing the same
+test at Btrfs instead failed the magic check as expected. The temporary mount
+was unmounted after testing. This covers this FUSE implementation only. NFS,
+SMB, removable media and cloud sync roots still need independent evidence.
 
 ## Next fixture protocol
 

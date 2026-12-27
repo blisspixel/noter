@@ -2057,7 +2057,15 @@ fn write_atomic_private_unix(
     instance_id: RecoveryInstanceId,
     bytes: &[u8],
 ) -> io::Result<()> {
-    write_atomic_private_unix_with(store, destination, instance_id, bytes, |_| Ok(()))
+    write_atomic_private_unix_with(
+        store,
+        destination,
+        instance_id,
+        bytes,
+        |_| Ok(()),
+        #[cfg(test)]
+        || Ok(()),
+    )
 }
 
 #[cfg(unix)]
@@ -2067,6 +2075,7 @@ fn write_atomic_private_unix_with(
     instance_id: RecoveryInstanceId,
     bytes: &[u8],
     before_commit: impl FnOnce(&Path) -> io::Result<()>,
+    #[cfg(test)] before_parent_sync: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let (directory, name) = store.unix_bound_entry(destination)?;
     let parent = directory.path();
@@ -2094,6 +2103,8 @@ fn write_atomic_private_unix_with(
     let receipt = commit_parent.replace_existing_consuming(&stage, &file)?;
     drop(file);
     let (_outcome, parent_sync) = receipt.into_parts();
+    #[cfg(test)]
+    before_parent_sync()?;
     parent_sync.sync().map(|_| ())
 }
 
@@ -3221,6 +3232,7 @@ mod tests {
                     "identity probe completed",
                 ))
             },
+            || unreachable!("identity probe stops before rename"),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
         drop(lease);
@@ -3262,7 +3274,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(any(unix, windows))]
     mod process_interruption {
         use super::*;
         use std::process::{Child, Command, Stdio};
@@ -3273,6 +3285,7 @@ mod tests {
         const CHILD_TEST: &str =
             "core::recovery_store::tests::process_interruption::interruption_child";
         const READY: &[u8] = b"recovery boundary reached";
+        #[cfg(windows)]
         const CASES: &[(&str, WindowsRecoveryBarrier, bool, bool)] = &[
             ("backup-before", WindowsRecoveryBarrier::Backup, false, true),
             ("backup-after", WindowsRecoveryBarrier::Backup, true, true),
@@ -3307,6 +3320,7 @@ mod tests {
                 return Ok(());
             };
             let case = std::env::var(CASE_ENV).expect("interruption case");
+            #[cfg(windows)]
             let &(_, boundary, after_sync, _) = CASES
                 .iter()
                 .find(|(name, ..)| *name == case)
@@ -3315,6 +3329,25 @@ mod tests {
             let store = RecoveryStore::open(root.join("state"))?;
             let replacement = snapshot_at(80, 2, 2, b"latest recovery");
             let _lease = store.try_hold_live_lease(replacement.instance_id())?;
+            #[cfg(unix)]
+            {
+                let pause = |point: &str| {
+                    if case == point {
+                        pause_at_boundary(&root)?;
+                    }
+                    Ok::<(), io::Error>(())
+                };
+                write_atomic_private_unix_with(
+                    &store,
+                    &store.record_path(replacement.instance_id()),
+                    replacement.instance_id(),
+                    &replacement.encode(),
+                    |_| pause("before-rename"),
+                    || pause("before-sync"),
+                )?;
+                pause("after-sync")?;
+            }
+            #[cfg(windows)]
             write_atomic_private_windows_bound_with(
                 &store,
                 &store.record_path(replacement.instance_id()),
@@ -3347,7 +3380,11 @@ mod tests {
             ))
         }
 
-        fn interrupt_at_boundary(root: &Path, case: &str) -> io::Result<()> {
+        fn interrupt_at_boundary(
+            root: &Path,
+            case: &str,
+            while_paused: impl FnOnce() -> io::Result<()>,
+        ) -> io::Result<()> {
             let mut child = KillOnDrop(
                 Command::new(std::env::current_exe()?)
                     .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
@@ -3379,11 +3416,96 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            while_paused()?;
             child.0.kill()?;
             assert!(!child.0.wait()?.success(), "child must be forcibly stopped");
             Ok(())
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn terminated_unix_writer_retains_exact_restart_candidates() -> io::Result<()> {
+            for case in ["before-rename", "before-sync", "after-sync"] {
+                for existing in [false, true] {
+                    let dir = tempdir()?;
+                    let state_root = dir.path().join("state");
+                    let store = RecoveryStore::open(&state_root)?;
+                    let previous = snapshot_at(80, 1, 1, b"previous recovery");
+                    let latest = snapshot_at(80, 2, 2, b"latest recovery");
+                    let other = snapshot_at(81, 7, 7, b"unrelated recovery");
+                    store.persist(&other)?;
+                    if existing {
+                        store.persist(&previous)?;
+                    }
+                    let id = latest.instance_id();
+                    let record = store.record_path(id);
+                    let stage = unix_recovery_stage_path(&store.records_dir(), id);
+                    interrupt_at_boundary(dir.path(), case, || {
+                        assert!(store.instance_is_live(id)?, "{case}");
+                        let visible = store.scan_startup()?;
+                        assert!(!visible.has_omissions(), "{case}");
+                        assert_eq!(visible.entries().len(), 1, "{case}");
+                        assert_eq!(
+                            offer(&visible.entries()[0]).metadata().instance_id(),
+                            other.instance_id()
+                        );
+                        Ok(())
+                    })?;
+                    drop(store);
+
+                    let store = RecoveryStore::open(&state_root)?;
+                    assert!(!store.instance_is_live(id)?, "{case}");
+                    let staged = case == "before-rename";
+                    let check_files = || -> io::Result<()> {
+                        assert_eq!(
+                            fs::read(store.record_path(other.instance_id()))?,
+                            other.encode()
+                        );
+                        if staged {
+                            assert_eq!(fs::read(&stage)?, latest.encode());
+                            if existing {
+                                assert_eq!(fs::read(&record)?, previous.encode());
+                            } else {
+                                assert!(!record.try_exists()?);
+                            }
+                        } else {
+                            assert!(!stage.try_exists()?);
+                            assert_eq!(fs::read(&record)?, latest.encode());
+                        }
+                        Ok(())
+                    };
+                    check_files()?;
+                    let scan = store.scan_startup()?;
+                    assert!(!scan.has_omissions(), "{case}");
+                    assert_eq!(scan.entries().len(), 2, "{case}");
+                    let recovered = scan
+                        .entries()
+                        .iter()
+                        .map(offer)
+                        .find(|item| item.metadata().instance_id() == id)
+                        .expect("interrupted writer must be recoverable");
+                    assert_eq!(recovered.metadata().revision(), latest.revision());
+                    assert_eq!(
+                        store.load_record(recovered.primary())?.content(),
+                        latest.content()
+                    );
+                    assert_eq!(
+                        recovered.superseded().len(),
+                        usize::from(staged && existing)
+                    );
+                    if staged && existing {
+                        assert_eq!(
+                            store.load_record(&recovered.superseded()[0])?.content(),
+                            previous.content()
+                        );
+                    }
+                    check_files()?;
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg(windows)]
         #[test]
         fn terminated_windows_writer_retains_exact_restart_candidates() -> io::Result<()> {
             for &(case, boundary, _, has_predecessor) in CASES {
@@ -3414,7 +3536,7 @@ mod tests {
                 fs::write(&outside, b"unrelated original file")?;
                 drop(store);
 
-                interrupt_at_boundary(dir.path(), case)?;
+                interrupt_at_boundary(dir.path(), case, || Ok(()))?;
 
                 let store = RecoveryStore::open(&state_root)?;
                 let retains_predecessor =
@@ -3975,6 +4097,7 @@ mod tests {
                 fs::write(active.join(&stage_name), b"rebound stage")?;
                 fs::write(active.join("record.bin"), b"rebound destination")
             },
+            || Ok(()),
         )?;
 
         assert_eq!(fs::read(moved.join("record.bin"))?, encoded);

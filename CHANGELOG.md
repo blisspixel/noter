@@ -6,6 +6,13 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Test live lease isolation and recovery after forced Unix writer termination
+  before rename, before directory sync and after sync. Exercise Linux recovery
+  refusal on a writable FUSE mount (#50).
+
+- Check Unix recovery storage before creating missing state directories or
+  restricting permissions on a rejected target (#50).
+
 - Check Linux socket creation during terminal editing, offline update status
   and window startup. Reject selected network dependencies in CI (#153).
 

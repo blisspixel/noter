@@ -847,7 +847,8 @@ before writing recovery content.
 The 2026-10-12 recovery-storage clarification in FR-062 also requires refusal
 of known volatile Linux tmpfs, ramfs and hugetlbfs roots before recovery payload
 writes. The classifier and active real tmpfs refusal fixture implement a
-bounded #50 safety slice; complete native matrix verification remains open.
+bounded #50 safety slice. Linux tests also cover redirected tmpfs targets and
+permission preservation on refusal; complete native matrix verification remains open.
 This does not claim power-loss durability or detection of
 every volatile backing device; the full native storage matrix remains open.
 
@@ -1281,6 +1282,35 @@ its non-Cargo runtime and ship the corresponding notices and SBOM evidence.
 - No critical or high data-safety or security issue is open.
 - Two people, including one non-primary developer and one non-Windows user, use
   the candidate for at least 14 days without data loss.
+
+## Open issue review (2026-12-27)
+
+1. **Restore passing checks.** PRs #172 and #173 fail the advisory audit.
+   [RUSTSEC-2026-0724](https://github.com/RustSec/advisory-db/blob/main/crates/zbus/RUSTSEC-2026-0724.md)
+   requires zbus 6.9 or later. The Linux AccessKit adapter still requires
+   5.19. Recheck [the adapter migration](https://github.com/AccessKit/accesskit/issues/881)
+   when a compatible version ships. Confirm the old dependency is absent
+   with `cargo tree -i zbus@5.19.0`, run audit and deny, and retest Linux
+   accessibility before merging. Keep the security and accessibility gates.
+2. **Recovery and Save (#50, #59).** The [fixture inventory](M4_RECOVERY_EVIDENCE.md)
+   now includes redirected tmpfs and FUSE refusal plus six Unix process
+   interruptions. Next verify the remaining native matrix, including real
+   remote storage and synchronization providers.
+   Keep process kills, simulated faults (#141), actual power loss (#154)
+   and nonlocal volume tests (#151) separate. Preserve manual Unix cleanup
+   until deletion can be tied to the verified file.
+3. **Editor feasibility (#51).** Reproduce accessible duplication (#60)
+   separately from caret and edit divergence (#69). Measure both alongside
+   IME, scale and large-file behavior before selecting the editor. Evaluate
+   #142 against the terminal implementation and PR #173 before adding more
+   search machinery.
+4. **After the editor decision.** Use the accepted source model for #52 and
+   #54. Require full-parser equivalence before adopting incremental parsing
+   (#143). Collect native packaging and dogfood evidence under #53.
+   The research sweep (#150), editing proposals (#146), Focus (#112) and
+   conflict comparison (#152) still require scope decisions. Linux socket
+   checks (#153) and changed-row rendering (#155) cover only part of their
+   proposals.
 
 ## Resumed backlog review (2026-11-03)
 
