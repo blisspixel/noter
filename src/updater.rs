@@ -285,7 +285,7 @@ pub struct UpdateCheckReport {
 ///
 /// # Errors
 ///
-/// Rejects ambiguous responses, drafts and invalid `SemVer` release tags.
+/// Rejects ambiguous responses, explicit drafts and invalid `SemVer` release tags.
 pub fn parse_latest_release_json(json: &str) -> Result<ReleaseInfo, String> {
     let raw_tag = release_tag(json)
         .ok_or_else(|| "Expected one GitHub release with a unique `tag_name`".to_owned())?;
@@ -312,79 +312,81 @@ fn is_valid_release_tag(tag: &str) -> bool {
 // its tag so a later entry, duplicated key or truncated reply cannot select it.
 fn release_tag(json: &str) -> Option<String> {
     let mut rest = json
-        .trim_ascii()
+        .trim_matches(JSON_SPACE)
         .strip_prefix('[')?
-        .trim_ascii_start()
+        .trim_start_matches(JSON_SPACE)
         .strip_prefix('{')?
-        .trim_ascii_start();
+        .trim_start_matches(JSON_SPACE);
     let mut tag = None;
+    let mut saw_draft = false;
     loop {
-        let (key, end) = scan_json_string_token(rest, 0)?;
-        rest = rest[end..]
-            .trim_ascii_start()
-            .strip_prefix(':')?
-            .trim_ascii_start();
+        let (key, value) = json_member(rest)?;
         rest = match key.as_str() {
             "tag_name" => {
                 if tag.is_some() {
                     return None;
                 }
-                let (value, end) = scan_json_string_token(rest, 0)?;
-                tag = Some(value);
-                &rest[end..]
+                let (tag_name, end) = scan_json_string_token(value, 0)?;
+                tag = Some(tag_name);
+                &value[end..]
             }
-            "draft" => rest.strip_prefix("false")?,
-            _ => skip_release_value(rest)?,
+            "draft" => {
+                if saw_draft {
+                    return None;
+                }
+                saw_draft = true;
+                value.strip_prefix("false")?
+            }
+            _ => skip_release_value(value, 32)?,
         }
-        .trim_ascii_start();
+        .trim_start_matches(JSON_SPACE);
         if let Some(after_object) = rest.strip_prefix('}') {
-            return tag.filter(|_| after_object.trim_ascii_start() == "]");
+            return tag.filter(|_| after_object.trim_start_matches(JSON_SPACE) == "]");
         }
-        rest = rest.strip_prefix(',')?.trim_ascii_start();
+        rest = rest.strip_prefix(',')?.trim_start_matches(JSON_SPACE);
     }
 }
 
-// Skip unrelated fields without interpreting arbitrary nested keys as release
-// metadata. The response byte limit bounds the non-recursive delimiter stack.
-fn skip_release_value(value: &str) -> Option<&str> {
-    let bytes = value.as_bytes();
-    match bytes.first()? {
+const JSON_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+fn json_member(input: &str) -> Option<(String, &str)> {
+    let (key, end) = scan_json_string_token(input, 0)?;
+    let value = input[end..]
+        .trim_start_matches(JSON_SPACE)
+        .strip_prefix(':')?;
+    Some((key, value.trim_start_matches(JSON_SPACE)))
+}
+
+// Validate ignored values as well as the tag. Bound nesting independently
+// of the transport byte limit. GitHub's release objects are shallow.
+fn skip_release_value(value: &str, depth: usize) -> Option<&str> {
+    static SCALAR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)",
+        )
+        .expect("valid JSON scalar grammar")
+    });
+    let closer = match value.as_bytes().first()? {
         b'"' => return Some(&value[scan_json_string_token(value, 0)?.1..]),
-        b'{' | b'[' => {}
-        _ => {
-            let end = value.find([',', '}'])?;
-            let scalar = value[..end].trim_ascii_end();
-            if !matches!(scalar, "true" | "false" | "null")
-                && !scalar.parse::<f64>().is_ok_and(f64::is_finite)
-            {
-                return None;
-            }
-            return Some(&value[end..]);
-        }
+        b'{' => '}',
+        b'[' => ']',
+        _ => return Some(&value[SCALAR.find(value)?.end()..]),
+    };
+    let remaining = depth.checked_sub(1)?;
+    let mut rest = value[1..].trim_start_matches(JSON_SPACE);
+    if let Some(end) = rest.strip_prefix(closer) {
+        return Some(end);
     }
-    let mut closers = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index = scan_json_string_token(value, index)?.1;
-                continue;
-            }
-            b'{' => closers.push(b'}'),
-            b'[' => closers.push(b']'),
-            b']' | b'}' => {
-                if closers.pop()? != bytes[index] {
-                    return None;
-                }
-                if closers.is_empty() {
-                    return Some(&value[index + 1..]);
-                }
-            }
-            _ => {}
+    loop {
+        if closer == '}' {
+            rest = json_member(rest)?.1;
         }
-        index += 1;
+        rest = skip_release_value(rest, remaining)?.trim_start_matches(JSON_SPACE);
+        if let Some(end) = rest.strip_prefix(closer) {
+            return Some(end);
+        }
+        rest = rest.strip_prefix(',')?.trim_start_matches(JSON_SPACE);
     }
-    None
 }
 
 fn scan_json_string_token(text: &str, start: usize) -> Option<(String, usize)> {
@@ -1437,6 +1439,34 @@ mod tests {
             "id":45, "draft":false,
             "tag_name":"v1.0.0", "body":"界 closing ]} and \"tag_name\"" } ] "#;
         assert_eq!(parse_latest_release_json(json).unwrap().tag, "v1.0.0");
+    }
+
+    #[test]
+    fn ignored_release_fields_require_bounded_json() {
+        let envelope = |value: &str| format!(r#"[{{"tag_name":"v1.0.0","extra":{value}}}]"#);
+        for invalid in [
+            "[1,]",
+            r#"{"x":}"#,
+            r#"[{"x":1 "y":2}]"#,
+            "01",
+            "+3",
+            "1.",
+            "1e",
+            "true\u{000c}",
+        ] {
+            assert!(
+                parse_latest_release_json(&envelope(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+        let nested = |n| format!("{}null{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse_latest_release_json(&envelope(&nested(32))).is_ok());
+        assert!(parse_latest_release_json(&envelope(&nested(33))).is_err());
+        assert!(parse_latest_release_json(&envelope("[{},[],false,0,-1.2e+30]")).is_ok());
+        assert!(
+            parse_latest_release_json(r#"[{"tag_name":"v1.0.0","draft":false,"draft":false}]"#)
+                .is_err()
+        );
     }
 
     #[test]
