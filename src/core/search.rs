@@ -226,6 +226,20 @@ impl LiteralSearch {
         self.navigate_chunks(source.chunks(), source.len_bytes(), position, direction)
     }
 
+    // When a window is ready for scanning, return the prefix we can discard
+    // afterwards even if we find no match. Always make at least one block
+    // of progress except on the final flush.
+    fn scan_prefix(&self, window: &str, complete: bool) -> Option<usize> {
+        if complete {
+            return Some(window.len());
+        }
+        if window.len() < SEARCH_BLOCK_BYTES + self.max_match_bytes {
+            return None;
+        }
+        // Only the last max_match_bytes - 1 bytes can start a partial match.
+        Some(window.ceil_char_boundary(window.len() - self.max_match_bytes + 1))
+    }
+
     fn navigate_chunks<'a>(
         &self,
         chunks: impl Iterator<Item = &'a str>,
@@ -265,17 +279,11 @@ impl LiteralSearch {
             }
             window.push_str(chunk);
             let complete = base + window.len() == length;
-            if !complete && window.len() < SEARCH_BLOCK_BYTES + self.max_match_bytes {
+            let Some(mut resume) = self.scan_prefix(&window, complete) else {
                 continue;
-            }
-            // A partial match can start only in the last max_match_bytes - 1
-            // bytes. Simple folding preserves scalar count, so a complete
-            // match cannot hide an earlier start that still needs more input.
-            let mut resume = if complete {
-                window.len()
-            } else {
-                window.ceil_char_boundary(window.len() - self.max_match_bytes + 1)
             };
+            // Simple folding preserves scalar count, so a complete match
+            // cannot hide an earlier start that still needs more input.
             for found in matcher.find_iter(&window) {
                 record(TextRange::new(base + found.start(), base + found.end()));
                 // A committed match can extend into the retained suffix.
@@ -676,6 +684,22 @@ mod tests {
                 wrapped: true,
             })
         );
+    }
+
+    #[test]
+    fn rope_search_flushes_a_full_block_and_keeps_only_possible_starts() {
+        let folded = LiteralSearch::new("kk", MatchCase::Insensitive).unwrap();
+        // Two folded scalars may occupy eight source bytes. Retain seven
+        // bytes at most and never retain a partial UTF-8 scalar.
+        let block = "a".repeat(32 * 1024);
+        let window = format!("{block}12345678");
+        assert_eq!(folded.scan_prefix(&window[..window.len() - 1], false), None);
+        assert_eq!(folded.scan_prefix(&window, false), Some(block.len() + 1));
+        assert_eq!(
+            folded.scan_prefix(&format!("{block}\u{10400}\u{10400}"), false),
+            Some(block.len() + 4)
+        );
+        assert_eq!(folded.scan_prefix("end", true), Some(3));
     }
 
     #[test]
