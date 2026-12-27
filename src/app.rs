@@ -2528,26 +2528,20 @@ impl NoterApp {
     }
 
     fn execute_find_navigation(&mut self, direction: SearchDirection) {
-        let search = match self
-            .find_bar
-            .prepared_search(self.document.revision(), &self.text)
-        {
-            Ok(search) => search,
+        let navigation = match self.find_bar.navigate(
+            self.document.revision(),
+            &self.text,
+            self.selection,
+            direction,
+        ) {
+            Ok(Some(navigation)) => navigation,
+            Ok(None) => return,
             Err(error) => {
                 self.error_msg = Some(format!(
                     "Find could not run: {error}. The document was not changed."
                 ));
                 return;
             }
-        };
-        let selected = self.selection.ordered_range();
-        let position = match (direction, search.matches_range(&self.text, selected)) {
-            (SearchDirection::Next, true) => selected.end(),
-            (SearchDirection::Previous, true) => selected.start(),
-            (SearchDirection::Next | SearchDirection::Previous, false) => self.selection.active(),
-        };
-        let Some(navigation) = search.navigate(&self.text, position, direction) else {
-            return;
         };
         let range = navigation.range();
         self.selection = Selection::new(range.start(), range.end());
@@ -2572,7 +2566,8 @@ impl NoterApp {
     fn replace_selected_match(&mut self, observed_at: EditTimestamp) {
         let search = match self
             .find_bar
-            .prepared_search(self.document.revision(), &self.text)
+            .prepared_search(self.document.revision())
+            .cloned()
         {
             Ok(search) => search,
             Err(error) => {
@@ -2634,7 +2629,8 @@ impl NoterApp {
     fn replace_all_matches(&mut self, observed_at: EditTimestamp) {
         let search = match self
             .find_bar
-            .prepared_search(self.document.revision(), &self.text)
+            .prepared_search(self.document.revision())
+            .cloned()
         {
             Ok(search) => search,
             Err(error) => {

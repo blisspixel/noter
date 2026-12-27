@@ -1,9 +1,11 @@
+use std::cell::OnceCell;
+
 use eframe::egui;
 use noter::core::edit::Selection;
 use noter::core::revision::Revision;
 use noter::core::search::{
-    LiteralSearch, MAX_LITERAL_QUERY_BYTES, MAX_LITERAL_REPLACEMENT_BYTES, MatchCase, SearchError,
-    SearchNavigation,
+    LiteralSearch, LiteralSearchIndex, MAX_LITERAL_QUERY_BYTES, MAX_LITERAL_REPLACEMENT_BYTES,
+    MatchCase, SearchDirection, SearchError, SearchNavigation,
 };
 
 use crate::bounded_text_input::{
@@ -36,13 +38,19 @@ enum FindFeedback {
     Replaced { count: usize, revision: Revision },
 }
 
-#[derive(Clone)]
 struct SearchCache {
     revision: Revision,
     query: String,
     match_case: MatchCase,
     search: Result<LiteralSearch, SearchError>,
-    match_count: usize,
+    index: OnceCell<LiteralSearchIndex>,
+}
+
+impl SearchCache {
+    fn index(&self, source: &str) -> Result<&LiteralSearchIndex, SearchError> {
+        let search = self.search.as_ref().map_err(Clone::clone)?;
+        Ok(self.index.get_or_init(|| search.index(source)))
+    }
 }
 
 #[derive(Default)]
@@ -124,7 +132,7 @@ impl FindBar {
         });
         let replace_on_enter = replacement_has_focus
             && self
-                .prepared_search(revision, source)
+                .prepared_search(revision)
                 .is_ok_and(|search| search.matches_range(source, selection.ordered_range()));
         let mut action = self.take_key_action(
             ui,
@@ -404,7 +412,7 @@ impl FindBar {
         );
         ui.selectable_value(&mut self.replace_scope, ReplaceScope::Document, "Document");
 
-        let search = self.prepared_search(revision, source).ok();
+        let search = self.prepared_search(revision).ok();
         let selected_match = search
             .as_ref()
             .is_some_and(|search| search.matches_range(source, selection.ordered_range()));
@@ -435,9 +443,29 @@ impl FindBar {
     pub(crate) fn prepared_search(
         &mut self,
         revision: Revision,
+    ) -> Result<&LiteralSearch, SearchError> {
+        self.ensure_cache(revision)
+            .search
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    pub(crate) fn navigate(
+        &mut self,
+        revision: Revision,
         source: &str,
-    ) -> Result<LiteralSearch, SearchError> {
-        self.ensure_cache(revision, source).search.clone()
+        selection: Selection,
+        direction: SearchDirection,
+    ) -> Result<Option<SearchNavigation>, SearchError> {
+        let cache = self.ensure_cache(revision);
+        let selected = selection.ordered_range();
+        let search = cache.search.as_ref().map_err(Clone::clone)?;
+        let position = match (direction, search.matches_range(source, selected)) {
+            (SearchDirection::Next, true) => selected.end(),
+            (SearchDirection::Previous, true) => selected.start(),
+            (SearchDirection::Next | SearchDirection::Previous, false) => selection.active(),
+        };
+        Ok(cache.index(source)?.navigate(source, position, direction))
     }
 
     pub(crate) fn replacement(&self) -> &str {
@@ -457,12 +485,17 @@ impl FindBar {
         self.feedback = Some(FindFeedback::Navigation(navigation));
     }
 
-    pub(crate) fn record_replacements(&mut self, replacement_count: usize, revision: Revision) {
+    pub(crate) const fn record_replacements(
+        &mut self,
+        replacement_count: usize,
+        revision: Revision,
+    ) {
         self.feedback = Some(FindFeedback::Replaced {
             count: replacement_count,
             revision,
         });
-        self.cache = None;
+        // ensure_cache invalidates changed revisions. A no-op replacement
+        // keeps the same revision and can reuse its exact count.
     }
 
     fn status_text(&mut self, revision: Revision, source: &str, selection: Selection) -> String {
@@ -472,12 +505,9 @@ impl FindBar {
         if self.query.is_empty() {
             return "Enter text to find".to_owned();
         }
-        let (search, match_count) = {
-            let cache = self.ensure_cache(revision, source);
-            (cache.search.clone(), cache.match_count)
-        };
-        let search = match search {
-            Ok(search) => search,
+        let cache = self.ensure_cache(revision);
+        let match_count = match cache.index(source) {
+            Ok(index) => index.match_count(),
             Err(error) => return error.to_string(),
         };
         if let Some(FindFeedback::Replaced {
@@ -493,7 +523,6 @@ impl FindBar {
         }
         if let Some(FindFeedback::Navigation(navigation)) = self.feedback
             && navigation.match_count() == match_count
-            && search.matches_range(source, selection.ordered_range())
             && navigation.range() == selection.ordered_range()
         {
             let wrap = if navigation.wrapped() {
@@ -515,36 +544,32 @@ impl FindBar {
     }
 
     fn cached_match_count(&mut self, revision: Revision, source: &str) -> Option<usize> {
-        let cache = self.ensure_cache(revision, source);
-        cache.search.as_ref().ok().map(|_| cache.match_count)
+        self.ensure_cache(revision)
+            .index(source)
+            .ok()
+            .map(LiteralSearchIndex::match_count)
     }
 
-    fn ensure_cache(&mut self, revision: Revision, source: &str) -> &SearchCache {
-        let cache_is_current = self.cache.as_ref().is_some_and(|cache| {
-            cache.revision == revision
-                && cache.query == self.query
-                && cache.match_case == self.match_case
-        });
-        if !cache_is_current {
-            if matches!(self.feedback, Some(FindFeedback::Navigation(_))) {
-                self.feedback = None;
+    fn ensure_cache(&mut self, revision: Revision) -> &SearchCache {
+        if let Some(cache) = &mut self.cache {
+            if cache.query != self.query || cache.match_case != self.match_case {
+                self.invalidate_query();
+            } else if cache.revision != revision {
+                // Edits invalidate positions but leave the compiled literal valid.
+                cache.revision = revision;
+                cache.index.take();
+                if !matches!(self.feedback, Some(FindFeedback::Replaced { revision: at, .. }) if at == revision)
+                {
+                    self.feedback = None;
+                }
             }
-            self.cache = None;
         }
-        let query = self.query.clone();
-        let match_case = self.match_case;
-        self.cache.get_or_insert_with(|| {
-            let search = LiteralSearch::new(&query, match_case);
-            let match_count = search
-                .as_ref()
-                .map_or(0, |search| search.match_count(source));
-            SearchCache {
-                revision,
-                query,
-                match_case,
-                search,
-                match_count,
-            }
+        self.cache.get_or_insert_with(|| SearchCache {
+            revision,
+            search: LiteralSearch::new(&self.query, self.match_case),
+            query: self.query.clone(),
+            match_case: self.match_case,
+            index: OnceCell::new(),
         })
     }
 
@@ -690,7 +715,52 @@ mod tests {
     }
 
     #[test]
-    fn cache_tracks_revision_query_and_case_without_retaining_match_ranges() {
+    fn navigation_and_status_share_one_index_while_selection_checks_stay_lazy() {
+        let mut bar = FindBar {
+            query: "k".to_owned(),
+            ..FindBar::default()
+        };
+        let rev = Revision::INITIAL;
+        let source = "k and \u{212A}";
+        let selection = Selection::new(1, 0);
+        assert!(
+            bar.prepared_search(rev)
+                .unwrap()
+                .matches_range(source, selection.ordered_range())
+        );
+        assert!(bar.cache.as_ref().unwrap().index.get().is_none());
+        let hit = bar
+            .navigate(rev, source, selection, SearchDirection::Next)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.range(), noter::core::edit::TextRange::new(6, 9));
+        bar.record_navigation(hit);
+        let selected = Selection::new(6, 9);
+        assert_eq!(bar.status_text(rev, source, selected), "2 of 2");
+        let prior = bar
+            .navigate(rev, source, selected, SearchDirection::Previous)
+            .unwrap()
+            .unwrap();
+        assert_eq!(prior.range(), selection.ordered_range());
+        bar.record_replacements(0, rev);
+        assert!(bar.cache.as_ref().unwrap().index.get().is_some());
+        assert_eq!(
+            bar.status_text(rev, source, selected),
+            "Replaced 0; 2 remain"
+        );
+        bar.query = "missing".to_owned();
+        assert_eq!(bar.status_text(rev, source, selected), "No matches");
+        assert!(
+            bar.navigate(rev, source, selected, SearchDirection::Next)
+                .unwrap()
+                .is_none()
+        );
+        bar.reset();
+        assert!(bar.cache.is_none());
+    }
+
+    #[test]
+    fn cache_tracks_revision_query_and_case() {
         let mut bar = FindBar {
             query: "rust".to_owned(),
             ..FindBar::default()
@@ -724,8 +794,10 @@ mod tests {
             query: "x".to_owned(),
             ..FindBar::default()
         };
-        bar.record_replacements(2, Revision::INITIAL);
-        let status = bar.status_text(Revision::INITIAL, "x", Selection::caret(0));
+        assert_eq!(bar.cached_match_count(Revision::INITIAL, "xxx"), Some(3));
+        let edited = Revision::INITIAL.checked_next().unwrap();
+        bar.record_replacements(2, edited);
+        let status = bar.status_text(edited, "x", Selection::caret(0));
 
         assert_eq!(status, "Replaced 2; 1 remain");
     }
