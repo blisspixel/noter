@@ -3335,6 +3335,39 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_page_by_the_rows_left_after_the_fix_description() {
+        for (cols, expected) in [(20, 2), (80, 3)] {
+            let mut session = untitled();
+            session.insert_str(&"##Heading\n".repeat(8));
+            for (key, selected) in [
+                (TuiKey::F(3), 1),
+                (TuiKey::PageDown, expected),
+                (TuiKey::PageUp, 1),
+            ] {
+                handle_event(&mut session, TuiEvent::Key(key), cols, 5);
+                let frame = strip_own_sequences(&render_frame(&session, cols, 5));
+                assert!(
+                    frame.contains(&format!("> MD018 L{selected} ")),
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_review_title_tracks_visible_start_after_height_increases() {
+        let mut session = untitled();
+        session.insert_str(&"line \n".repeat(8));
+        handle_event(&mut session, TuiEvent::Key(TuiKey::F(4)), 80, 5);
+        handle_event(&mut session, TuiEvent::Key(TuiKey::End), 80, 5);
+        let short = render_frame(&session, 80, 5);
+        assert!(!short.contains("- L1 "), "{short:?}");
+        let tall = render_frame(&session, 80, 24);
+        assert!(tall.contains("- L1 "), "{tall:?}");
+        assert!(tall.contains("Format Markdown  1 /"), "{tall:?}");
+    }
+
+    #[test]
     fn markdown_review_requires_a_visible_current_explicit_confirmation() {
         let mut session = untitled();
         let source = "界é\u{1b}]52;c;abc\u{7}\u{85}\u{202e}\u{2028} \r\nlast";

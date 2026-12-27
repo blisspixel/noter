@@ -130,8 +130,29 @@ impl Review {
             usize::from(cols) >= super::MIN_COLUMNS && usize::from(rows) > super::CHROME_ROWS;
     }
 
+    // Reserve the same rows for the selected action when painting and paging.
+    fn page_layout(&self, columns: usize, rows: usize) -> (usize, Vec<String>) {
+        let mut details = Vec::new();
+        if let Content::Findings(report) = &self.content {
+            let current = &report.diagnostics()[self.position];
+            let action = current
+                .fix()
+                .map_or("No automatic fix", |fix| fix.description());
+            save_warnings::append_diagnostic(&mut details, action, columns);
+            details.truncate(rows.saturating_sub(3));
+        }
+        let height = rows.saturating_sub(2 + details.len()).max(1);
+        (height, details)
+    }
+
     pub(super) fn render(&self, columns: usize, rows: usize, paint: Paint) -> String {
         let mut out = String::from("\x1b[?25l\x1b[H");
+        let (height, details) = self.page_layout(columns, rows);
+        let start = match self.content {
+            Content::Findings(_) => self.position.saturating_sub(height / 2),
+            Content::Format(_) => self.position,
+        }
+        .min(self.lines.len().saturating_sub(height));
         let (title, hint) = match &self.content {
             Content::Findings(report) => {
                 let suffix = if report.is_truncated() {
@@ -154,30 +175,11 @@ impl Review {
                 )
             }
             Content::Format(_) => (
-                format!(
-                    " Format Markdown  {} / {}",
-                    self.position + 1,
-                    self.lines.len()
-                ),
+                format!(" Format Markdown  {} / {}", start + 1, self.lines.len()),
                 " a apply | Esc cancel | Up/Down scroll | PgUp/PgDn",
             ),
         };
         push_bar(&mut out, &title, columns, paint, Role::BarStrong);
-        let mut details = Vec::new();
-        if let Content::Findings(report) = &self.content {
-            let current = &report.diagnostics()[self.position];
-            let action = current
-                .fix()
-                .map_or("No automatic fix", |fix| fix.description());
-            save_warnings::append_diagnostic(&mut details, action, columns);
-            details.truncate(rows - 3);
-        }
-        let height = rows - 2 - details.len();
-        let start = match self.content {
-            Content::Findings(_) => self.position.saturating_sub(height / 2),
-            Content::Format(_) => self.position,
-        }
-        .min(self.lines.len().saturating_sub(height));
         for row in start..start + height {
             out.push_str("\r\n");
             let text = self.lines.get(row).map_or("", String::as_str);
@@ -228,7 +230,7 @@ impl Review {
             session.set_status("Document changed. Reopen Markdown review.");
             return;
         }
-        let page = usize::from(rows).saturating_sub(2).max(1);
+        let (page, _) = self.page_layout(usize::from(cols), usize::from(rows));
         let last = match self.content {
             Content::Findings(_) => self.lines.len() - 1,
             Content::Format(_) => self.lines.len().saturating_sub(page),
