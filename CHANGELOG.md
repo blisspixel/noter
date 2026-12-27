@@ -23,6 +23,9 @@ that candidate is frozen for publication.
 - Separate appearance, Markdown diagnostics, status, editing commands,
   and desktop test modules without changing the editor behavior (#145).
 
+- Reject ambiguous release responses, draft updates and repeated binary
+  markers in checksum filenames before installing an update (#53).
+
 ## 0.1.0-beta.2.6 - 2026-12-26
 
 - Evaluation build with unsigned installers. Keep backups and avoid RTL
