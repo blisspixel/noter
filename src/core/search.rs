@@ -229,7 +229,7 @@ impl LiteralSearch {
     // When a window is ready for scanning, return the prefix we can discard
     // afterwards even if we find no match. Always make at least one block
     // of progress except on the final flush.
-    fn scan_prefix(&self, window: &str, complete: bool) -> Option<usize> {
+    const fn scan_prefix(&self, window: &str, complete: bool) -> Option<usize> {
         if complete {
             return Some(window.len());
         }
