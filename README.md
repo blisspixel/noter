@@ -71,7 +71,8 @@ noter notes.md             # open in native window (Markdown Mode for .md)
 noter --tui notes.txt      # edit directly in the terminal
 noter theme list           # list built-in and local user themes
 noter theme check FILE     # validate contrast and schema of a custom theme
-noter update               # explicit release check (zero background requests)
+noter update               # local status only
+noter update --check       # explicitly check GitHub releases
 ```
 
 In the terminal, press **F3** to review Markdown diagnostics or **F4** to

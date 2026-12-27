@@ -36,7 +36,7 @@ PINNED_RELEASE_TOOL_DIGESTS = {
 }
 PINNED_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 REVIEWED_RELEASE_WORKFLOW_SHA256 = (
-    "b3deef6f91ba326a3f3098947cd3406958864013fe965cc31d5768930ef199bf"
+    "2c91ee33ee34bfded59832fe3dd6eab405f8a62c6ff76ead71efd2fc67d36c96"
 )
 REVIEWED_WIX_SHA256 = "aa5652e1812d1e0bfe9ecf6422a3498263a47ca4edcdd78c9934a0bac38c03d8"
 REVIEWED_CI_WORKFLOW_SHA256 = (
@@ -491,7 +491,7 @@ def validate_workflow(text: str) -> list[str]:
         errors.append("initial main-tip gate must appear exactly once")
     if text.count('[ "$RELEASE_COMMIT" != "$(git rev-parse origin/main)" ]') != 1:
         errors.append("final main-tip gate must appear exactly once")
-    if text.count("merge-multiple: false") != 3:
+    if text.count("merge-multiple: false") != 4:
         errors.append("every multi-artifact download must preserve source directories")
     if text.count("if-no-files-found: error") != 5:
         errors.append(

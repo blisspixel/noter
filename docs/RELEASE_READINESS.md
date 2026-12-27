@@ -39,7 +39,7 @@ locked all-target, all-feature workspace suite passed 1,255 tests with two
 ignored. Python discovery ran 308 tests with eight skips and no failures.
 Strict Clippy, rustdoc, the native PTY check, the pinned distribution plan
 and release configuration checks passed. The four native README captures
-matched the previous images byte for byte. See the [terminal comparison](evidence/terminal-output-2026-12-26.md)
+matched the images at `fa98027` byte for byte. See the [terminal comparison](evidence/terminal-output-2026-12-26.md)
 and [format history measurements](evidence/sparse-format-2026-12-26.md).
 These results cover local source builds only. Hosted package inspection
 and the macOS split-arrow regression check remain required.

@@ -20,8 +20,9 @@ background connection is a critical security defect.
 ## 2. Explicit external actions
 
 A link opens outside Noter only after the user selects it. Opening
-`Help > Check for Updates` displays a local dialog. Pressing **Check for
-updates** in that dialog or running `noter update` uses the system
+`Help > Check for Updates` or running `noter update` shows local status
+without contacting GitHub. Pressing **Check for updates** in that dialog
+or running `noter update --check` uses the system
 `curl` to query the [GitHub releases API](https://api.github.com/repos/blisspixel/noter/releases?per_page=1).
 The request identifies the client as `noter-updater`. Noter compares the
 release version and chooses a compatible asset locally.
