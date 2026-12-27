@@ -288,7 +288,9 @@ source-equality checks pass; the additional identified local-font fixture
 reproduces 52-versus-59 TextRun characters. The
 [negative evidence](M5_EDITOR_EVIDENCE.md#accessible-text-fidelity) distinguishes
 that headless reproduction from native accessibility and keeps #60 open for a
-repair. [#59](https://github.com/blisspixel/noter/issues/59) tracks actionable
+repair. The same evidence records separate Hebrew and Arabic TextRun
+failures and a Hebrew click at offset 1 that edited offset 3 (#69).
+[#59](https://github.com/blisspixel/noter/issues/59) tracks actionable
 retained-save warnings and safe explicit cleanup. Cleanup must preserve raced
 external revisions and cannot delete files by a guessed name or glob.
 The terminal now retains the latest committed save's complete warning messages

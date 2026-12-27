@@ -305,10 +305,25 @@ fn rtl_accessible_text_runs_match_source_projection() {
 #[test]
 #[ignore = "Local RTL font fixture for known #60; requires NOTER_M5_RTL_FONT"]
 fn local_font_rtl_accessible_text_runs_match_source_projection() {
-    assert_accessible_source(RTL_SOURCE, Some(local_rtl_font()));
+    assert_accessible_source(RTL_SOURCE, Some(local_rtl_font(RTL_SOURCE)));
 }
 
-fn local_rtl_font() -> Vec<u8> {
+const HEBREW_WORD: &str = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+
+#[test]
+#[ignore = "Local Hebrew font fixture for #60; requires NOTER_M5_RTL_FONT"]
+fn local_font_hebrew_accessible_source() {
+    assert_accessible_source(HEBREW_WORD, Some(local_rtl_font(HEBREW_WORD)));
+}
+
+#[test]
+#[ignore = "Local Arabic font fixture for #60; requires NOTER_M5_RTL_FONT"]
+fn local_font_arabic_accessible_source() {
+    let word = "\u{645}\u{631}\u{62d}\u{628}\u{627}";
+    assert_accessible_source(word, Some(local_rtl_font(word)));
+}
+
+fn local_rtl_font(sample: &str) -> Vec<u8> {
     use skrifa::MetadataProvider as _;
 
     // This local fixture retains source equality as the repair criterion. It
@@ -319,7 +334,7 @@ fn local_rtl_font() -> Vec<u8> {
         .expect("the fixture must be an ordinary bounded font file");
     let font = skrifa::FontRef::from_index(&bytes, 0).expect("the fixture must parse");
     let charmap = font.charmap();
-    for character in RTL_SOURCE
+    for character in sample
         .chars()
         .filter(|ch| ('\u{590}'..='\u{6ff}').contains(ch))
     {
@@ -339,7 +354,7 @@ fn local_rtl_font() -> Vec<u8> {
 #[test]
 #[ignore = "Local RTL input fixture; requires NOTER_M5_RTL_FONT"]
 fn local_font_rtl_word_delete_preserves_source_and_undo() {
-    let font = local_rtl_font();
+    let font = local_rtl_font("\u{628}");
     for (os, modifiers, key) in [
         (
             egui::os::OperatingSystem::Windows,
@@ -359,25 +374,11 @@ fn local_font_rtl_word_delete_preserves_source_and_undo() {
     ] {
         for batched in [false, true] {
             for source in ["Aurora beta", "Aurora \u{628}\u{628}"] {
-                let (mut app, context) = local_font_input_app(source, &font, os);
+                let (mut app, context) = local_font_input_app(source, Some(&font), os);
                 let mut sequence = 0;
                 frame(&mut app, &context, &mut sequence, Vec::new());
                 let pos = egui::pos2(600.0, 12.0);
-                let mut click = vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ];
+                let mut click = primary_click(pos);
                 let delete = || egui::Event::Key {
                     key,
                     physical_key: None,
@@ -443,20 +444,22 @@ fn local_font_rtl_word_delete_preserves_source_and_undo() {
 
 fn local_font_input_app(
     source: &str,
-    font: &[u8],
+    font: Option<&[u8]>,
     os: egui::os::OperatingSystem,
 ) -> (NoterApp, egui::Context) {
     let context = egui::Context::default();
     context.set_os(os);
     theme::configure_styles(&context);
-    context.add_font(egui::epaint::text::FontInsert::new(
-        "m5-local-rtl-input-fixture",
-        egui::FontData::from_owned(font.to_vec()),
-        vec![egui::epaint::text::InsertFontFamily {
-            family: egui::FontFamily::Monospace,
-            priority: egui::epaint::text::FontPriority::Lowest,
-        }],
-    ));
+    if let Some(font) = font {
+        context.add_font(egui::epaint::text::FontInsert::new(
+            "m5-local-rtl-input-fixture",
+            egui::FontData::from_owned(font.to_vec()),
+            vec![egui::epaint::text::InsertFontFamily {
+                family: egui::FontFamily::Monospace,
+                priority: egui::epaint::text::FontPriority::Lowest,
+            }],
+        ));
+    }
     let app = NoterApp {
         document: Document::from_bytes(source.as_bytes()).expect("the source loads"),
         text: source.to_owned(),
@@ -465,4 +468,103 @@ fn local_font_input_app(
     };
     context.memory_mut(|memory| memory.request_focus(app.editor_id()));
     (app, context)
+}
+
+fn primary_click(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn latin_click_after_first_letter_edits_and_undoes() {
+    check_first_boundary("abcd", None, false);
+}
+
+#[test]
+#[ignore = "Local Hebrew font fixture for #69; requires NOTER_M5_RTL_FONT"]
+fn local_font_hebrew_click_after_first_letter_edits_and_undoes() {
+    check_first_boundary(HEBREW_WORD, Some(&local_rtl_font(HEBREW_WORD)), true);
+}
+
+fn check_first_boundary(source: &str, font: Option<&[u8]>, rtl: bool) {
+    let (mut app, context) = local_font_input_app(source, font, egui::os::OperatingSystem::Nix);
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 760.0),
+        )),
+        time: Some(0.0),
+        ..Default::default()
+    };
+    let mut output = context.run_ui(input, |ui| app.show_editor(ui));
+    output.textures_delta.clear();
+    // Locate the visual boundary independently of egui's cursor mapping.
+    // Both samples contain four distinct, uncombined letters.
+    let text = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == source => Some(text),
+            _ => None,
+        })
+        .expect("editor painted the word");
+    let row = &text.galley.rows[0];
+    let mut letters = row
+        .glyphs
+        .iter()
+        .filter(|g| g.advance_width > 0.0)
+        .collect::<Vec<_>>();
+    letters.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+    assert_eq!(letters.len(), 4);
+    let first = if rtl { letters[3] } else { letters[0] };
+    assert_eq!(Some(first.chr), source.chars().next());
+    let x = if rtl { first.pos.x } else { letters[1].pos.x };
+    let pos = text.pos + row.pos.to_vec2() + egui::vec2(x, row.size.y * 0.5);
+    let mut sequence = 1;
+    let mut results = Vec::new();
+    for event in [
+        egui::Event::Text("Z".to_owned()),
+        egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ] {
+        frame(&mut app, &context, &mut sequence, primary_click(pos));
+        let cursor = egui::TextEdit::load_state(&context, app.editor_id())
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_eq!(cursor.primary, cursor.secondary);
+        frame(&mut app, &context, &mut sequence, vec![event]);
+        assert!(app.document.rope().bytes().eq(app.text.bytes()));
+        results.push((usize::from(cursor.primary.index), app.text.clone()));
+        app.execute_edit_command(EditCommand::Undo, &context);
+        assert_eq!(app.text, source);
+        assert!(app.document.rope().bytes().eq(source.bytes()));
+        frame(&mut app, &context, &mut sequence, Vec::new());
+        // Avoid converting the next click into a double-click.
+        sequence += 60;
+    }
+    let (head, tail) = source.split_at(first.chr.len_utf8());
+    assert_eq!(
+        results,
+        [(1, format!("{head}Z{tail}")), (1, tail.to_owned())]
+    );
 }

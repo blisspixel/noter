@@ -6,6 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
+- Add local-font tests for RTL accessible text and Hebrew click placement
+  (#60, #69). Both defects remain open.
+
 - Separate appearance, Markdown diagnostics, status, editing commands,
   and desktop test modules without changing the editor behavior (#145).
 

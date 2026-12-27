@@ -311,6 +311,30 @@ Track the upstream
 [cluster correction](https://github.com/emilk/egui/pull/8698); these remain open
 as of 2026-10-12, and no dependency switch or patch is accepted here.
 
+The per-script fixtures let Linux users supply separate Hebrew and Arabic
+fonts while the mixed fixture still requires both scripts. Each fixture
+checks coverage of its own sample. On Linux ARM64 with epaint 0.38.1, run
+these headless Text Mode checks with the corresponding local Noto fonts.
+
+```sh
+NOTER_M5_RTL_FONT=/usr/share/fonts/noto/NotoSansHebrew-Regular.ttf cargo test --locked --bin noter --all-features app::measurement::local_font_hebrew -- --ignored --nocapture
+NOTER_M5_RTL_FONT=/usr/share/fonts/noto/NotoSansArabic-Regular.ttf cargo test --locked --bin noter --all-features app::measurement::local_font_arabic -- --ignored --nocapture
+```
+
+Both commands failed as expected on 2026-12-26. AccessKit exposed 7
+characters for 4 Hebrew letters and 10 for 5 Arabic letters (#60). The
+Hebrew click test (#69) used the painted boundary between the two rightmost
+letters of U+05E9 U+05DC U+05D5 U+05DD. The editor reported zero-based
+offset 3 instead of 1. It inserted Z after U+05D5 and Backspace removed
+U+05D5 instead of U+05E9. Undo restored the exact source after each edit.
+The active Latin control passed. These tests do not measure native caret
+painting, screen readers, Markdown Mode or saved files.
+
+The fixtures print the font BLAKE3 hashes. This run used Hebrew
+`b00fae67eaeac6f3429ae83a4590920f8efc6bc29ff93764cb98f38aa13773b7`
+and Arabic
+`2586f413a5775f03b2f2ed2a9c63cc97351ba6f6b4e8ad0cb042be1c7ddefec6`.
+
 An isolated local experiment applied only the proposed continuation-cluster
 change from upstream revision `27ded9ed3ccc6bdab5b1caef2fcec10fbf8c8985` to
 registry epaint 0.35.0. With the same identified font, it reduced the accessible
