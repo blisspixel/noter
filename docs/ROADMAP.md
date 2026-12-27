@@ -1293,8 +1293,9 @@ its non-Cargo runtime and ship the corresponding notices and SBOM evidence.
    with `cargo tree -i zbus@5.19.0`, run audit and deny, and retest Linux
    accessibility before merging. Keep the security and accessibility gates.
 2. **Recovery and Save (#50, #59).** The [fixture inventory](M4_RECOVERY_EVIDENCE.md)
-   now includes redirected tmpfs refusal and four Unix process interruptions.
-   Next cover the rename-to-sync interval and the remaining native matrix.
+   now includes redirected tmpfs and FUSE refusal plus six Unix process
+   interruptions. Next verify the remaining native matrix, including real
+   remote storage and synchronization providers.
    Keep process kills, simulated faults (#141), actual power loss (#154)
    and nonlocal volume tests (#151) separate. Preserve manual Unix cleanup
    until deletion can be tied to the verified file.

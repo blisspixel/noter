@@ -90,24 +90,27 @@ matrix row is promoted to Verified.
 The [recovery store](../src/core/recovery_store.rs) shares the child process,
 readiness signal, timeout and forced termination harness with Windows.
 On Unix, the parent starts a fresh writer holding a live lease for each row.
-After termination it reopens the store and checks the normal startup offers.
+While the child is paused, the parent verifies its live lease and confirms
+that startup offers only the unrelated record. After termination it reopens
+the store, checks lease release and verifies the normal startup offers.
 
 | Interruption | First write | Replacement |
 | --- | --- | --- |
 | File synced, before rename | Latest stage only | Latest stage and previous canonical record |
+| Rename completed, before directory sync | Latest canonical record | Latest canonical record |
 | Directory sync completed | Latest canonical record | Latest canonical record |
 
 The parent checks exact encoded bytes before and after scanning, including an
 unrelated record. It loads the latest offer and the superseded record when
-present. The child pauses in test code using the existing pre-rename callback
-or after the real write returns. No production switch controls interruption.
+present. The child pauses before rename, at a test-only callback immediately
+before syncing the bound parent, or after the real write returns. No production
+switch controls interruption.
 
 ```sh
 cargo test --locked --lib process_interruption -- --nocapture
 ```
 
-This leaves the interval between rename and directory sync untested by
-process termination. A process kill also leaves the kernel running, so these
+A process kill leaves the kernel running, so these
 checks cannot establish power-loss durability.
 
 ## Linux distinct-identity fixture
@@ -227,6 +230,36 @@ Both mount tests passed. All 20 runs passed (80 terminated children).
 Disposable directories were removed after each run. No recovery payloads
 were retained. This local result does not establish macOS behavior or
 replace the protected-main CI, mutation and independent review evidence.
+
+## Linux FUSE and interruption follow-up (2026-12-27)
+
+Candidate `9865cbfdf7ab36c9aa94bc3180969eaf55848e22`, same Linux host and
+Btrfs scratch storage as above. The 20-run loop now covers six cases per
+run. All 120 children reached their requested boundary. Live scans, forced
+termination, lease release and restart checks passed in every case.
+
+For the opt-in mount fixture, use a disposable, user-owned directory on local
+disk and an unprivileged fuse-overlayfs installation. The fixture writes
+synthetic controls only in fresh temporary subdirectories.
+
+```bash
+set -eu
+base=$(mktemp -d "$TMPDIR/noter-fuse.XXXXXXXX")
+mkdir "$base"/{lower,upper,work,mount}
+fuse-overlayfs -o "lowerdir=$base/lower,upperdir=$base/upper,workdir=$base/work" "$base/mount"
+trap 'fusermount3 -u "$base/mount"' EXIT
+NOTER_TEST_FUSE_ROOT="$base/mount" cargo test --locked -p noter-platform --lib \
+  unix_recovery_namespace::tests::fuse_roots_are_refused_before_recovery_entries_are_created \
+  -- --ignored --exact
+```
+
+With fuse-overlayfs 1.18, `findmnt` reported `fuse.fuse-overlayfs`. The fixture
+verified magic `0x65735546` on the opened directory and read back an independent
+control. Refusal left a missing state directory absent and preserved existing
+sentinel bytes, device, inode, length and recovery inventory. Pointing the same
+test at Btrfs instead failed the magic check as expected. The temporary mount
+was unmounted after testing. This covers this FUSE implementation only. NFS,
+SMB, removable media and cloud sync roots still need independent evidence.
 
 ## Next fixture protocol
 
