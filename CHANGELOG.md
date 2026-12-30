@@ -6,8 +6,9 @@ that candidate is frozen for publication.
 
 ## Unreleased
 
-- Upgrade locked `zbus` and `zbus_macros` from 5.19.0 to 5.19.1 for
-  RUSTSEC-2026-0724. Regenerate the third-party license inventory and
+- Upgrade locked `zbus` and `zbus_macros` from 5.19.0 to 5.19.2 and
+  `zvariant` to 5.15.2 for RUSTSEC-2026-0724, RUSTSEC-2026-0740, and
+  RUSTSEC-2026-0741. Regenerate the third-party license inventory and
   refresh the README screenshot input hash after reviewing native recaptures.
 
 - Check Linux socket creation during terminal editing, offline update status
