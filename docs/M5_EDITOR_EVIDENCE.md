@@ -361,6 +361,33 @@ The fixtures print the font BLAKE3 hashes. This run used Hebrew
 and Arabic
 `2586f413a5775f03b2f2ed2a9c63cc97351ba6f6b4e8ad0cb042be1c7ddefec6`.
 
+**2026-12-27 follow-up on epaint 0.38.1 (#60, #69).** Linux ARM64,
+Noter `9865cbfdf7ab36c9aa94bc3180969eaf55848e22`, the two fonts and
+commands above. The locked build repeated both count failures and the
+offset-3 Hebrew edit. The Latin click and Undo control passed.
+
+A disposable source archive used a local Cargo override for epaint 0.38.1.
+Only the three cluster-range changes inside `layout_shaped_run` from
+[egui PR 8698](https://github.com/emilk/egui/pull/8698) at
+`47158b2d385ccf657a85dc94f74feb2cd6954165` were applied. The current buffer
+API supplies direction through `glyph_buffer.direction()`. The resulting
+`text_layout.rs` SHA-256 was
+`8ce714112404186a84760a840afabdc057a7e805d137c716db45e1e4dd2610df`.
+The experiment excluded the unrelated word-navigation changes. A second
+run logged decimal Unicode scalars immediately after collecting the synthetic
+editor text, before comparing it with the source projection.
+
+| Sample | Source scalars | Experimental accessible scalars | Locked count | Experimental count |
+| --- | --- | --- | --- | --- |
+| Hebrew | 1513 1500 1493 1501 | 1501 1493 1500 1513 | 7 | 4 |
+| Arabic | 1605 1585 1581 1576 1575 | 1575 1576 1576 1581 1585 1605 | 10 | 6 |
+
+The Hebrew run reversed logical order despite matching the expected length.
+Arabic repeated U+0628. Insertion and Backspace still used offset 3 at the
+painted Hebrew boundary for offset 1. Keep both failures open. Evaluate
+logical text order and visual hit testing independently on the next candidate.
+No patch or font is shipped.
+
 An isolated local experiment applied only the proposed continuation-cluster
 change from upstream revision `27ded9ed3ccc6bdab5b1caef2fcec10fbf8c8985` to
 registry epaint 0.35.0. With the same identified font, it reduced the accessible
