@@ -26,14 +26,14 @@ jobs:
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
       - name: Install cargo-audit
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-audit@0.23.0
           fallback: none
       - name: Audit locked dependencies
         run: cargo audit --deny warnings
       - name: Install cargo-deny
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.19.8
           fallback: none
