@@ -35,21 +35,21 @@ SCREENSHOT_SOURCE_GLOBS = (
     "src/**/*.rs",
 )
 EXPECTED_SCREENSHOT_SOURCE_SHA256 = (
-    "17fd0d53de702e53e5a1eb197614bfd0de6cf48681b93bc2061f741e252b6c88"
+    "f4e8538b46dedf52a746b38b8f01aa396913b589e5385ef19499580f9e7c24b4"
 )
 EXPECTED_SHA256 = {
     Path(
         "docs/assets/noter-dark.png"
-    ): "373101db584d36c4db2b3256d92fbbbc3d62e1a09e4bed178269835ab4af777e",
+    ): "266fdc987380fd15f9ef986a5ee0911281c5329d951c358bc7698717124ce114",
     Path(
         "docs/assets/noter-light.png"
-    ): "222112761be6d0f9e0fffaf95d2eb52f3f34becbd59805fc202c0169ed4ba571",
+    ): "8bc8798e21269fd7f0d7f28d078154189f819e63f60fe9fc97a9d197ea46f382",
     Path(
         "docs/assets/noter-light-text.png"
-    ): "27ce76c30a2f0cdbdfe5ad81a02e94494a24c038fdee703c802c787ed4c6256b",
+    ): "998ffed16c64753492dbe93788e6960799640728d08e197d84ba160dd9bd22ef",
     Path(
         "docs/assets/noter-green-screen.png"
-    ): "7c4e55679f29a3693e0c879389f6b381fb943b28d0e9a8135d1b3cd266fd96ae",
+    ): "039bce588b6c9c2171d12667fcde12181462f386bbd79e7ff5fe2125861dbf4b",
 }
 
 
